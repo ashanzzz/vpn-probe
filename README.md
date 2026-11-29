@@ -2,7 +2,7 @@
 
 自包含的代理链接检测、送中研判、双模 MCP 与 SubStore 4分组自愈系统。
 
-> **当前版本：v1.0.3**（2026-11-30）
+> **当前版本：v1.0.4**（2026-11-30）
 > 版本策略与查询方式见 [docs/VERSIONING.md](docs/VERSIONING.md)，变更历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---

@@ -3,6 +3,16 @@
 所有重要变更记录在此。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.0.4] - 2026-11-30
+
+### 修复
+
+- **「已自动接管 / 活跃分发中」属于无条件假告警**：旧逻辑只要该主机直连全断且 CF-WS 节点在线，
+  就宣称流量已切到救援通道。但流量是否切换由客户端决定，后端拿不到这个证据。改为只陈述可证事实：
+  `🔴 直连全断 (CF-WS 在线)`、`直连全断 · 救援在线`、`可切至 CF-WS`。
+- **线路 chip 与 tooltip 双数据源**：chip 读 `last_result.online`，tooltip 读 `diagnostic.status_text`，
+  探测结果不同步时会出现「离线」chip 配「正常双向互通」提示。tooltip 改为以同一状态优先，离线时统一前置「离线」。
+
 ## [1.0.3] - 2026-11-30
 
 ### 修复

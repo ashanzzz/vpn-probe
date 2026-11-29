@@ -239,7 +239,9 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
       } else if (allDirectDown) {
         if (isRescueActive) {
           status = 'all_blocked';
-          status_label = '🔴 全部阻断 (CF救活接管)';
+          // 只能断言「直连全断 + 救援节点在线」，不能断言「已接管」：
+          // 流量是否真的切到 CF-WS 由客户端决定，后端拿不到这个证据。
+          status_label = '🔴 直连全断 (CF-WS 在线)';
         } else if (isPortBlocked) {
           status = 'port_blocked';
           status_label = '🟠 端口阻断';
@@ -541,7 +543,11 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
                                       : 'bg-white border-slate-200 text-slate-400'
                                   }`}
                                   title={`${l.name} · ${
-                                    l.status_text || (lineState === 'down' ? '离线' : lineState === 'up' ? '在线' : '待测')
+                                    lineState === 'down'
+                                      ? l.status_text
+                                        ? `离线（${l.status_text}）`
+                                        : '离线'
+                                      : l.status_text || (lineState === 'up' ? '在线' : '待测')
                                   }`}
                                 >
                                   <span
@@ -632,8 +638,8 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
                             </span>
                           </div>
                           {host.is_rescue_active ? (
-                            <span className="px-2 py-0.5 rounded text-2xs font-bold bg-emerald-600 text-white animate-pulse">
-                              🚨 已自动接管
+                            <span className="px-2 py-0.5 rounded text-2xs font-bold bg-amber-500 text-white">
+                              直连全断 · 救援在线
                             </span>
                           ) : (
                             <span className="px-1.5 py-0.2 rounded text-2xs font-mono bg-slate-200 text-slate-600">
@@ -644,7 +650,7 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
 
                         <div className="flex items-center justify-between text-xs pt-1 font-mono text-slate-500">
                           <span>端口: 443 (Cloudflare)</span>
-                          <span>{host.is_rescue_active ? '活跃分发中' : '直连正常时隐藏'}</span>
+                          <span>{host.is_rescue_active ? '可切至 CF-WS' : '直连正常时隐藏'}</span>
                         </div>
                       </div>
                     )}

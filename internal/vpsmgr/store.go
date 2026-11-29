@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -68,10 +69,21 @@ func (s *InstanceStore) Save(insts []*VPSInstance) error {
 	return os.Rename(tmp, s.path)
 }
 
-// defaultStorePath 与 config.yaml 同目录，容器里落在挂载卷上，重启不丢。
+// defaultStorePath 选择实例落盘位置：
+//  1. 显式 VPS_STORE_PATH 优先；
+//  2. 配置目录下存在 data/ 时写进 data/（容器里 /app/data 是挂载卷，重建不丢）；
+//  3. 否则与 config.yaml 同目录。
 func defaultStorePath(configPath string) string {
-	if configPath == "" {
-		return "data/vps_instances.json"
+	if p := strings.TrimSpace(os.Getenv("VPS_STORE_PATH")); p != "" {
+		return p
 	}
-	return filepath.Join(filepath.Dir(configPath), "vps_instances.json")
+	base := "."
+	if configPath != "" {
+		base = filepath.Dir(configPath)
+	}
+	dataDir := filepath.Join(base, "data")
+	if fi, err := os.Stat(dataDir); err == nil && fi.IsDir() {
+		return filepath.Join(dataDir, "vps_instances.json")
+	}
+	return filepath.Join(base, "vps_instances.json")
 }

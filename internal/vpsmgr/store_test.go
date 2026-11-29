@@ -46,3 +46,22 @@ func TestInstanceStore_MissingFileIsEmpty(t *testing.T) {
 		t.Fatalf("want empty, got %v", out)
 	}
 }
+
+func TestDefaultStorePath_PrefersVolumeDataDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got := defaultStorePath(filepath.Join(dir, "config.yaml"))
+	want := filepath.Join(dir, "data", "vps_instances.json")
+	if got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+func TestDefaultStorePath_EnvOverride(t *testing.T) {
+	t.Setenv("VPS_STORE_PATH", "/tmp/custom-instances.json")
+	if got := defaultStorePath("/app/config.yaml"); got != "/tmp/custom-instances.json" {
+		t.Fatalf("env override ignored: %q", got)
+	}
+}

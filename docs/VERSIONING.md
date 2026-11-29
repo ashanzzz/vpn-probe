@@ -11,12 +11,13 @@
 - `MINOR`：向后兼容的新能力（新接口、新面板、新同步维度）
 - `PATCH`：向后兼容的缺陷修复、文案与判定口径修正
 
-镜像标签由 CI 自动派生，**不手工打 tag**：
+镜像标签由 CI 自动派生，**不手工打 tag**。注意 git tag 带 `v` 前缀（`v1.0.2`），
+镜像标签由 `docker/metadata-action` 的 semver 规则去掉前缀（`1.0.2`），两者不是同一个字符串：
 
-| 标签 | 含义 |
+| 镜像标签 | 含义 |
 | :--- | :--- |
-| `vX.Y.Z` | 精确版本，生产固定用这个 |
-| `X.Y` / `X` | 浮动小版本 / 大版本 |
+| `1.0.2` | 精确版本（由 git tag `v1.0.2` 派生），生产固定用这个 |
+| `1.0` / `1` | 浮动小版本 / 大版本 |
 | `sha-<short>` | 每次 master 推送的提交快照 |
 | `latest` | master 最新构建 |
 
@@ -40,18 +41,19 @@ git push origin vX.Y.Z
 ```
 
 CI 在 tag 推送时以 `GITHUB_REF_NAME` 作为构建版本注入 `-ldflags`，
-产出 `vX.Y.Z` / `X.Y` / `X` / `sha-<short>` 四类标签。
+产出 `X.Y.Z` / `X.Y` / `X` / `sha-<short>` / `latest` 五类镜像标签。
 
 ## 4. 部署基线
 
-生产容器固定跟踪 `ghcr.io/ashanzzz/vpn-probe:latest`，
-每次发布后必须记录「版本 / commit / digest / 部署时间」到本节，作为回滚依据。
+生产容器固定跟踪**精确版本 tag**（当前 `ghcr.io/ashanzzz/vpn-probe:1.0.2`），
+每次发布显式升级；`latest` 只用于临时验证，不作为生产基线。
+每次发布后必须把「版本 / commit / digest / 部署时间」写进下表，作为回滚依据。
 
 | 版本 | commit | 镜像 digest | 部署时间 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| v1.0.2 | `da237a3` + 端口漂移校验 | 见发布记录 | 2026-11-30 | 修正线路机大盘两处假告警，新增 `[CONFIG-DRIFT]` 校验 |
-| v1.0.1 | `266c256` | — | 2026-11-29 | 同宿主多实例按 `vps_id`+端口匹配 |
-| v1.0.0 | `c5a565b` 之前 | — | 2026-11-29 | 首个语义化版本，版本元数据与 `/api/version` |
+| v1.0.2 | `be5e5a1` | `sha256:95465557bb8b17a35c5dee5926aa53ef66d46117aa1c1abd8e38458e2013c2b1` | 2026-11-30 00:32 | 修正线路机大盘两处假告警，新增 `[CONFIG-DRIFT]` 端口漂移校验 |
+| v1.0.1 | `266c256` | — | 2026-11-29 19:10 | 同宿主多实例按 `vps_id` + 端口匹配 |
+| v1.0.0 | `c5a565b` 之前 | — | 2026-11-29 18:07 | 首个语义化版本，版本元数据与 `/api/version` |
 
 ## 5. 回滚
 
@@ -61,7 +63,7 @@ docker run -d --name vpn-probe --restart no -p 33335:8080 \
   -e TZ=Asia/Shanghai \
   -v /mnt/cache/appdata/vpn-probe/config.yaml:/app/config.yaml \
   -v /mnt/cache/appdata/vpn-probe/data:/app/data \
-  ghcr.io/ashanzzz/vpn-probe:vX.Y.Z
+  ghcr.io/ashanzzz/vpn-probe:X.Y.Z
 ```
 
-回滚镜像必须用精确版本 tag，禁止用 `latest` 回滚。
+回滚镜像必须用精确版本 tag（`1.0.2`，不带 v 前缀），禁止用 `latest` 回滚。

@@ -526,3 +526,25 @@ func TestLazyCat_ResidentialVsFixedExitIsolation(t *testing.T) {
 		t.Fatalf("expected non-empty 4001 diagnostic in DeployVLESS response for 10674, got resp=%+v err=%v", resp10674, err10674)
 	}
 }
+
+// 自动上线必须装最新版 sing-box，且 musl 主机要选 -musl 包。
+func TestBuildNativeSingBoxInstallCmd_LatestAndMusl(t *testing.T) {
+	script, err := buildNativeSingBoxInstallCmd(30021, "uuid-x", "sid01", "aws.amazon.com", "x86_64")
+	if err != nil {
+		t.Fatalf("build failed: %v", err)
+	}
+	for _, want := range []string{
+		"WANT_VERSION='1.14.6'",
+		"LIBC_SUFFIX=\"-musl\"",
+		"sing-box-${WANT_VERSION}-linux-amd64${LIBC_SUFFIX}.tar.gz",
+		"CUR_VERSION",
+		"sing-box check -c /etc/sing-box/config.json.new",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("installer script missing %q", want)
+		}
+	}
+	if strings.Contains(script, "%!") {
+		t.Errorf("format string mismatch: %s", script[:200])
+	}
+}

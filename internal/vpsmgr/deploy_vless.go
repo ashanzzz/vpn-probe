@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	defaultSingBoxVersion = "1.11.15"
+	defaultSingBoxVersion = "1.14.6"
 	defaultRealitySNI     = "aws.amazon.com"
 )
 
@@ -431,8 +431,6 @@ func buildNativeSingBoxInstallCmd(port int, uuid, sid, sni, arch string) (string
 	if arch == "aarch64" || arch == "arm64" {
 		dlArch = "arm64"
 	}
-	dlURL := fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/sing-box-%s-linux-%s.tar.gz",
-		defaultSingBoxVersion, defaultSingBoxVersion, dlArch)
 
 	cfgTemplate := map[string]any{
 		"log": map[string]any{"level": "warn", "timestamp": true},
@@ -464,9 +462,20 @@ func buildNativeSingBoxInstallCmd(port int, uuid, sid, sni, arch string) (string
 	script := fmt.Sprintf(`
 set -eu
 mkdir -p /etc/sing-box /var/log
-if [ ! -x /usr/local/bin/sing-box ]; then
+WANT_VERSION='%s'
+CUR_VERSION=""
+if [ -x /usr/local/bin/sing-box ]; then
+  CUR_VERSION="$(/usr/local/bin/sing-box version 2>/dev/null | awk '{print $3}' | head -n1)"
+fi
+if [ "$CUR_VERSION" != "$WANT_VERSION" ]; then
+  # musl 主机（Alpine 等）必须用 -musl 包，否则二进制无法执行
+  LIBC_SUFFIX=""
+  if ldd --version 2>&1 | head -n1 | grep -qi musl || ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+    LIBC_SUFFIX="-musl"
+  fi
+  DL_URL="https://github.com/SagerNet/sing-box/releases/download/v${WANT_VERSION}/sing-box-${WANT_VERSION}-linux-%s${LIBC_SUFFIX}.tar.gz"
   rm -rf /tmp/sb-dl && mkdir -p /tmp/sb-dl
-  if command -v curl >/dev/null 2>&1; then curl -fsSL -o /tmp/sb-dl/sb.tar.gz '%s'; else wget -q -O /tmp/sb-dl/sb.tar.gz '%s'; fi
+  if command -v curl >/dev/null 2>&1; then curl -fsSL -o /tmp/sb-dl/sb.tar.gz "$DL_URL"; else wget -q -O /tmp/sb-dl/sb.tar.gz "$DL_URL"; fi
   tar -xzf /tmp/sb-dl/sb.tar.gz -C /tmp/sb-dl
   SB_BIN="$(find /tmp/sb-dl -type f -name sing-box | head -n1)"
   [ -n "$SB_BIN" ] || exit 1
@@ -518,7 +527,7 @@ UNITEOF
 fi
 echo "UUID=%s"
 echo "PUBLIC_KEY=${PUB_KEY}"
-`, dlURL, dlURL, b64, port, port, uuid)
+`, defaultSingBoxVersion, dlArch, b64, port, port, uuid)
 	return script, nil
 }
 

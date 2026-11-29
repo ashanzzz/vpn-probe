@@ -488,9 +488,7 @@ func (m *Manager) RefreshVPSInstances(ctx context.Context) []*SoftwareInfo {
 	}
 	boundedCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	infos := m.inspectAndCacheVPS(boundedCtx)
-	m.maybeAutoProvision(infos)
-	return infos
+	return m.inspectAndCacheVPS(boundedCtx)
 }
 
 func (m *Manager) inspectAndCacheVPS(ctx context.Context) []*SoftwareInfo {
@@ -1273,6 +1271,9 @@ func (m *Manager) DailyCheckUpdates(ctx context.Context) []*SoftwareInfo {
 				info.InstanceName, info.IP, info.CurrentVersion)
 		}
 	}
+	// 所有巡检路径（同步刷新 / 异步后台刷新）最终都汇到这里，
+	// 自动上线钩子必须挂在这里，否则异步路径永远不会触发部署。
+	m.maybeAutoProvision(infos)
 	return infos
 }
 

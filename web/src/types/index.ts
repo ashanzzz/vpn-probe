@@ -350,6 +350,8 @@ export interface SoftwareInfo {
   backups?: BackupSnapshot[];
   last_smoke_test?: SmokeTestResult;
   managed_apps?: ManagedAppInfo[];
+  vless_url?: string;
+  node_name?: string;
 }
 
 export interface DeployVLESSRequest {

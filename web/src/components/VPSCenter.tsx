@@ -15,7 +15,8 @@ import {
   Undo2,
   HardDrive,
   X,
-  Play
+  Play,
+  Copy
 } from 'lucide-react';
 import { api } from '../api/client';
 import { ConfirmActionButton } from './ConfirmActionButton';
@@ -51,6 +52,12 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
   const [deploySNI, setDeploySNI] = useState('aws.amazon.com');
   const [deploying, setDeploying] = useState(false);
   const [deployResult, setDeployResult] = useState<DeployVLESSResponse | null>(null);
+
+  // VLESS 链接复制反馈与独立安装软件弹窗状态
+  const [copiedVless, setCopiedVless] = useState<string | null>(null);
+  const [installTarget, setInstallTarget] = useState<SoftwareInfo | null>(null);
+  const [installSoftware, setInstallSoftware] = useState<'sing-box' | '3x-ui'>('sing-box');
+  const [installing, setInstalling] = useState(false);
 
   // 配置快照模态框状态
   const [activeBackupVPS, setActiveBackupVPS] = useState<SoftwareInfo | null>(null);
@@ -273,6 +280,34 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
     }
   };
 
+  // 7. 一键复制 VLESS 链接与安装代理软件（sing-box / 3x-ui）
+  const handleCopyVless = (vlessUrl: string, ip: string) => {
+    navigator.clipboard.writeText(vlessUrl).then(() => {
+      setCopiedVless(ip);
+      setTimeout(() => setCopiedVless(null), 2000);
+      pushActivity({ level: 'success', source: 'VPSCenter', title: '已复制 VLESS 链接', detail: ip });
+    }).catch((err) => {
+      setMessage({ type: 'error', text: `复制失败: ${err?.message || '剪贴板权限受限'}` });
+    });
+  };
+
+  const handleInstall = async () => {
+    if (!installTarget) return;
+    setInstalling(true);
+    setMessage(null);
+    try {
+      const res = await api.installVPSProxy(installTarget.instance_id || installTarget.ip, installSoftware);
+      setMessage({ type: 'success', text: res.message || `${installSoftware} 安装成功` });
+      pushActivity({ level: 'success', source: 'VPSCenter', title: `已安装 ${installSoftware}`, detail: installTarget.ip });
+      setInstallTarget(null);
+      await fetchData(true);
+    } catch (err: any) {
+      setMessage({ type: 'error', text: `安装失败: ${err.message}` });
+    } finally {
+      setInstalling(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header bar */}
@@ -427,6 +462,24 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
               </span>
             </div>
           </div>
+          {deployResult.vless_url && (
+            <div className="mt-3 bg-white/90 px-3 py-2 rounded-lg border border-blue-200/80 flex items-center justify-between gap-3 text-xs">
+              <div className="font-mono text-slate-700 truncate flex-1" title={deployResult.vless_url}>
+                <span className="text-slate-400 mr-2">VLESS:</span>
+                {deployResult.vless_url}
+              </div>
+              <button
+                onClick={() => handleCopyVless(deployResult.vless_url, deployResult.ip)}
+                className="inline-flex items-center px-2.5 py-1 text-2xs font-semibold rounded bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 shrink-0 transition"
+              >
+                {copiedVless === deployResult.ip ? (
+                  <><CheckCircle2 className="w-3 h-3 mr-1 text-emerald-500" />已复制</>
+                ) : (
+                  <><Copy className="w-3 h-3 mr-1" />复制 VLESS</>
+                )}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -598,6 +651,7 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
                 <th scope="col" className="px-4 py-2.5">部署模式</th>
                 <th scope="col" className="px-4 py-2.5">当前版本 / 上游最新</th>
                 <th scope="col" className="px-4 py-2.5">活跃端口</th>
+                <th scope="col" className="px-4 py-2.5">VLESS 链接</th>
                 <th scope="col" className="px-4 py-2.5">状态</th>
                 <th scope="col" className="px-4 py-2.5 text-right">生命周期与安全升级</th>
               </tr>
@@ -695,6 +749,29 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
                             ? inst.active_ports.join(', ')
                             : '-'}
                         </td>
+                        <td className="px-4 py-3 text-left whitespace-nowrap">
+                          {inst.vless_url ? (
+                            <button
+                              onClick={() => handleCopyVless(inst.vless_url!, inst.ip)}
+                              title={inst.vless_url}
+                              className="inline-flex items-center px-2 py-0.5 text-2xs font-mono rounded bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition max-w-[140px] truncate"
+                            >
+                              {copiedVless === inst.ip ? (
+                                <>
+                                  <CheckCircle2 className="w-3 h-3 mr-1 text-emerald-500 shrink-0" />
+                                  已复制
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3 mr-1 shrink-0" />
+                                  <span className="truncate">{inst.node_name || '复制链接'}</span>
+                                </>
+                              )}
+                            </button>
+                          ) : (
+                            <span className="text-slate-300 text-2xs">—</span>
+                          )}
+                        </td>
                         <td className="px-4 py-3 whitespace-nowrap">
                           {inst.status === 'running' ? (
                             <span className="inline-flex items-center text-emerald-700">
@@ -723,19 +800,35 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center space-x-2">
                             {!isResidential && (
-                              <button
-                                onClick={() => handleOpenDeploy(inst)}
-                                disabled={deploying}
-                                title="一键部署 VLESS+Reality 并接入线路机监控与 Sub-Store"
-                                className={`inline-flex items-center px-2.5 py-1 text-2xs font-semibold rounded transition shadow-2xs ${
-                                  isUninstalled
-                                    ? 'bg-blue-600 hover:bg-blue-700 text-white'
-                                    : 'bg-white border border-blue-200 text-blue-700 hover:bg-blue-50'
-                                }`}
-                              >
-                                <Play className="w-3 h-3 mr-1" />
-                                {isUninstalled ? '部署 VLESS 线路机' : '重装/接入 VLESS'}
-                              </button>
+                              <>
+                                <button
+                                  onClick={() => handleOpenDeploy(inst)}
+                                  disabled={deploying}
+                                  title="一键部署 VLESS+Reality 并接入线路机监控与 Sub-Store"
+                                  className={`inline-flex items-center px-2.5 py-1 text-2xs font-semibold rounded transition shadow-2xs ${
+                                    isUninstalled
+                                      ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                                      : 'bg-white border border-blue-200 text-blue-700 hover:bg-blue-50'
+                                  }`}
+                                >
+                                  <Play className="w-3 h-3 mr-1" />
+                                  {isUninstalled ? '部署 VLESS 线路机' : '重装/接入 VLESS'}
+                                </button>
+                                {isUninstalled && (
+                                  <button
+                                    onClick={() => {
+                                      setInstallTarget(inst);
+                                      setInstallSoftware('sing-box');
+                                    }}
+                                    disabled={installing}
+                                    title="选择安装 sing-box 或 3x-ui 代理软件"
+                                    className="inline-flex items-center px-2.5 py-1 text-2xs font-semibold rounded bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 transition shadow-2xs"
+                                  >
+                                    <Download className="w-3 h-3 mr-1 text-slate-500" />
+                                    安装软件
+                                  </button>
+                                )}
+                              </>
                             )}
 
                             {isResidential && (
@@ -834,6 +927,7 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
                             <td className="px-4 py-2 font-mono text-slate-400">
                               {app.config_path ? app.config_path : '-'}
                             </td>
+                            <td className="px-4 py-2 text-slate-300">—</td>
                             <td className="px-4 py-2 whitespace-nowrap">
                               <span className={app.status === 'running' ? 'text-emerald-700' : 'text-amber-700'}>
                                 {app.status || 'unknown'}
@@ -887,7 +981,7 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
                 })
               ) : (
                 <tr>
-                  <td colSpan={8} className="px-4 py-8 text-center text-slate-400">
+                  <td colSpan={9} className="px-4 py-8 text-center text-slate-400">
                     暂未配置 VPS 远程 SSH 实例（可在 config.yaml 的 vps_instances 中添加）
                   </td>
                 </tr>
@@ -1102,6 +1196,83 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* 5. 独立安装代理软件模态框 (sing-box / 3x-ui) */}
+      {installTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-sm w-full overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+              <div className="flex items-center space-x-2">
+                <Download className="w-4 h-4 text-blue-600" />
+                <h3 className="text-sm font-bold text-slate-900">
+                  安装代理软件 · {installTarget.instance_name || installTarget.ip}
+                </h3>
+              </div>
+              <button
+                onClick={() => setInstallTarget(null)}
+                disabled={installing}
+                className="text-slate-400 hover:text-slate-600 p-1 rounded-md"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-2">选择代理软件</label>
+                <div className="grid grid-cols-2 gap-2">
+                  {(['sing-box', '3x-ui'] as const).map((sw) => (
+                    <button
+                      key={sw}
+                      type="button"
+                      onClick={() => setInstallSoftware(sw)}
+                      className={`px-3 py-2 rounded-lg border text-xs font-semibold transition ${
+                        installSoftware === sw
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {sw === 'sing-box' ? 'sing-box (推荐)' : '3x-ui (WebUI)'}
+                    </button>
+                  ))}
+                </div>
+                <p className="mt-2 text-slate-500">
+                  {installSoftware === 'sing-box'
+                    ? '轻量原生代理内核（无 WebUI），安装后可用于 Reality 线路机部署与自动升级。'
+                    : '带 WebUI 管理面板，支持多协议配置，适合可视化手动管理。'}
+                </p>
+              </div>
+              <div className="pt-2 flex justify-end space-x-2">
+                <button
+                  type="button"
+                  onClick={() => setInstallTarget(null)}
+                  disabled={installing}
+                  className="px-3 py-1.5 rounded-lg text-slate-700 bg-white border border-slate-200 hover:bg-slate-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={handleInstall}
+                  disabled={installing}
+                  className="inline-flex items-center px-4 py-1.5 rounded-lg font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {installing ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+                      安装中...
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-3.5 h-3.5 mr-1.5" />
+                      开始安装
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

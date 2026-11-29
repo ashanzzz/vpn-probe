@@ -80,6 +80,10 @@ type SoftwareInfo struct {
 	Backups        []*BackupSnapshot `json:"backups,omitempty"`
 	LastSmokeTest  *SmokeTestResult  `json:"last_smoke_test,omitempty"`
 	ManagedApps    []*ManagedAppInfo `json:"managed_apps,omitempty"`
+	// VLESSUrl 由 config.yaml monitor.nodes 按 IP 匹配回填，仅对线路机生效
+	VLESSUrl       string            `json:"vless_url,omitempty"`
+	// NodeName 由 config.yaml monitor.nodes 匹配得到的节点名（用于前端标识）
+	NodeName       string            `json:"node_name,omitempty"`
 }
 
 // ReleaseInfo 上游 GitHub Release 信息

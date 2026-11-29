@@ -440,12 +440,83 @@ func (m *Manager) inspectAndCacheVPS(ctx context.Context) []*SoftwareInfo {
 
 	wg.Wait()
 
+	// 从 config.yaml monitor.nodes 按 IP 匹配回填 VLESS URL 与节点名
+	m.backfillVLESSURLs(results)
+
 	m.vpsCacheMu.Lock()
 	m.vpsCache = cloneSoftwareInfos(results)
 	m.vpsCacheTime = time.Now()
 	m.vpsCacheMu.Unlock()
 
 	return results
+}
+
+// backfillVLESSURLs 从 config.yaml monitor.nodes 中按 IP 地址匹配，
+// 将 VLESS URL 和节点名回填到 SoftwareInfo（零 SSH 开销，仅读本地配置）。
+func (m *Manager) backfillVLESSURLs(infos []*SoftwareInfo) {
+	if m.configPath == "" {
+		return
+	}
+	cfg, err := config.LoadConfig(m.configPath)
+	if err != nil || cfg == nil {
+		return
+	}
+	// 构建 IP -> (name, url) 索引
+	type nodeEntry struct{ name, url string }
+	nodesByIP := make(map[string]nodeEntry)
+	for _, n := range cfg.Monitor.Nodes {
+		if n.URL == "" {
+			continue
+		}
+		// 解析 host，兼容 vless://uuid@host:port?... 格式
+		host := extractHostFromVLESS(n.URL)
+		if host != "" {
+			nodesByIP[host] = nodeEntry{name: n.Name, url: n.URL}
+		}
+	}
+	for _, info := range infos {
+		if info == nil || info.IP == "" {
+			continue
+		}
+		if entry, ok := nodesByIP[info.IP]; ok {
+			info.VLESSUrl = entry.url
+			info.NodeName = entry.name
+		}
+	}
+}
+
+// extractHostFromVLESS 从 vless://uuid@host:port?... 格式中提取 host 部分
+func extractHostFromVLESS(rawURL string) string {
+	if rawURL == "" {
+		return ""
+	}
+	// 去掉 scheme（vless:// / ss:// 等）
+	s := rawURL
+	if idx := strings.Index(s, "@"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	// 去掉 path/query/fragment（取 host:port 部分）
+	if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	// 去掉端口
+	host := s
+	if strings.Contains(s, ":") && !strings.HasPrefix(s, "[") {
+		// IPv4:port 或 host:port
+		if h, _, err := splitHostPort(s); err == nil {
+			host = h
+		}
+	}
+	return strings.TrimSpace(host)
+}
+
+// splitHostPort 简单拆分 host:port，不引入 net 包（避免循环依赖）
+func splitHostPort(hostport string) (host, port string, err error) {
+	i := strings.LastIndex(hostport, ":")
+	if i < 0 {
+		return hostport, "", nil
+	}
+	return hostport[:i], hostport[i+1:], nil
 }
 
 func cloneSoftwareInfos(in []*SoftwareInfo) []*SoftwareInfo {

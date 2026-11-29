@@ -168,13 +168,18 @@ func (d *Detector) InspectVPS(ctx context.Context, inst *VPSInstance) *SoftwareI
 			})
 		} else if strings.Contains(cImage, "3x-ui") || cName == "3x-ui" {
 			seenType["3x-ui"] = true
+			// 多路径探测 3x-ui 版本（优先级：VERSION 文件 → x-ui -v → xray version → docker 镜像 tag）
+			xui3VerCmd := fmt.Sprintf(
+				"(docker exec %s cat /app/VERSION 2>/dev/null || docker exec %s /app/x-ui -v 2>/dev/null || docker exec %s /app/bin/xray-linux-amd64 version 2>/dev/null | head -1 || docker inspect --format '{{index .Config.Image}}' %s 2>/dev/null | grep -oP '(?<=:)[^:]+$' || echo unknown)",
+				cName, cName, cName, cName,
+			)
 			specs = append(specs, &detectedSpec{
 				appType:       "3x-ui",
 				deployMode:    "docker",
 				containerName: cName,
 				configPath:    "/etc/x-ui/x-ui.db",
 				repoName:      "MHSanaei/3x-ui",
-				verCmd:        fmt.Sprintf("docker exec %s /app/x-ui -v 2>/dev/null || docker exec %s /app/bin/xray-linux-amd64 version 2>/dev/null", cName, cName),
+				verCmd:        xui3VerCmd,
 			})
 		} else if strings.Contains(cImage, "xray") || cName == "v2ray-agent-docker" {
 			seenType["xray"] = true

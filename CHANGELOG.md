@@ -3,6 +3,13 @@
 所有重要变更记录在此。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.0.5] - 2026-11-30
+
+### 修复
+
+- 救援态主机状态徽标 `🔴 直连全断 (CF-WS 在线)` 在 116px 盒内折成两行（第二行只剩「线)」），
+  正常态单行为 18px 高，观感不一致。状态徽标加 `whitespace-nowrap shrink-0`。
+
 ## [1.0.4] - 2026-11-30
 
 ### 修复

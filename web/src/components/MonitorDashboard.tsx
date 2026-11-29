@@ -573,7 +573,7 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
                       </div>
                     </div>
                     <span
-                      className={`px-2 py-0.5 rounded text-2xs font-semibold ${
+                      className={`px-2 py-0.5 rounded text-2xs font-semibold whitespace-nowrap shrink-0 ${
                         host.status === 'healthy'
                           ? 'bg-emerald-100 text-emerald-800'
                           : host.status === 'china'

@@ -548,26 +548,66 @@ func (m *Manager) backfillVLESSURLs(infos []*SoftwareInfo) {
 	if err != nil || cfg == nil {
 		return
 	}
-	// 构建 IP -> (name, url) 索引
-	type nodeEntry struct{ name, url string }
-	nodesByIP := make(map[string]nodeEntry)
+	// 建立三套索引：vps_id（最权威）> host:port > host（仅当该主机只有一个节点时才用）。
+	// 懒猫云同一 IP 上可以有多台 NAT 实例（216.236.60.76 上的 #10674/#10919），
+	// 只按 IP 匹配会让两台机器都显示同一个节点名与链接。
+	type nodeEntry struct {
+		name string
+		url  string
+		port int
+	}
+	byVPSID := make(map[string]nodeEntry)
+	byHostPort := make(map[string]nodeEntry)
+	byHost := make(map[string][]nodeEntry)
 	for _, n := range cfg.Monitor.Nodes {
 		if n.URL == "" {
 			continue
 		}
-		// 解析 host，兼容 vless://uuid@host:port?... 格式
-		host := extractHostFromVLESS(n.URL)
-		if host != "" {
-			nodesByIP[host] = nodeEntry{name: n.Name, url: n.URL}
+		host, port, _ := parseHostPortFromURL(n.URL)
+		if host == "" {
+			host = extractHostFromVLESS(n.URL)
 		}
+		if host == "" {
+			continue
+		}
+		entry := nodeEntry{name: n.Name, url: n.URL, port: n.PublicPort}
+		if entry.port == 0 {
+			entry.port = port
+		}
+		if n.VPSID != "" {
+			byVPSID[n.VPSID] = entry
+		}
+		if port > 0 {
+			byHostPort[fmt.Sprintf("%s:%d", host, port)] = entry
+		}
+		byHost[host] = append(byHost[host], entry)
 	}
+
 	for _, info := range infos {
 		if info == nil || info.IP == "" {
 			continue
 		}
-		if entry, ok := nodesByIP[info.IP]; ok {
+		if entry, ok := byVPSID[info.InstanceID]; ok {
 			info.VLESSUrl = entry.url
 			info.NodeName = entry.name
+			continue
+		}
+		matched := false
+		for _, p := range info.ActivePorts {
+			if entry, ok := byHostPort[fmt.Sprintf("%s:%d", info.IP, p)]; ok {
+				info.VLESSUrl = entry.url
+				info.NodeName = entry.name
+				matched = true
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		// 兜底：只有该 IP 上确实只有一个节点时才回填，避免张冠李戴
+		if list := byHost[info.IP]; len(list) == 1 {
+			info.VLESSUrl = list[0].url
+			info.NodeName = list[0].name
 		}
 	}
 }

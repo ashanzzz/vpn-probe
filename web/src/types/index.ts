@@ -241,7 +241,16 @@ export interface TransitHostGroup {
   primary_reality: NodeProbeResult; // 仅采用 VLESS Reality (淘汰 SS2022)
   rescue_cf_ws?: NodeProbeResult;   // CF-WS 443 应急救活节点
   is_rescue_active: boolean;        // 直连阻断时自动点亮为 true
-  lines?: Array<{ name: string; vps_id?: string; port?: number }>; // 同主机多实例：实例ID + 公网端口
+  lines?: Array<{
+    name: string;
+    vps_id?: string;
+    port?: number;
+    // 同主机多实例必须逐条带自己的状态：只展示主力线路 RTT 会让另一台实例的
+    // 掉线变成静默漏报（例如懒猫 HKG #10919 单独断开时页面上毫无提示）。
+    online?: boolean;
+    latency_ms?: number | null;
+    status_text?: string;
+  }>; // 同主机多实例：实例ID + 公网端口 + 逐条状态
   line_count?: number;
 }
 

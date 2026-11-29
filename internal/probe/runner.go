@@ -150,8 +150,32 @@ func (m *SandboxManager) Launch(ctx context.Context, outbound map[string]any) (*
 	return m.LaunchWithOutbounds(ctx, []map[string]any{outbound}, tagStr)
 }
 
-// LaunchWithOutbounds 启动包含多个 outbound（支持 detour 链式两跳拨号）的隔离 sing-box 进程
+// LaunchWithOutbounds 启动包含多个 outbound（支持 detour 链式两跳拨号）的隔离 sing-box 进程。
+// 高并发巡检时多台沙箱同时起停，sing-box 偶发来不及在窗口内监听端口（实测懒猫 HKG 两台实例
+// 同时报 launch proxy sandbox failed），因此对「端口未就绪」这类瞬时错误换端口重试一次。
 func (m *SandboxManager) LaunchWithOutbounds(ctx context.Context, outbounds []map[string]any, finalTag string) (*SandboxInstance, error) {
+	const attempts = 2
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		inst, err := m.launchOnce(ctx, outbounds, finalTag)
+		if err == nil {
+			return inst, nil
+		}
+		lastErr = err
+		transient := strings.Contains(err.Error(), "wait for proxy port")
+		if !transient || i == attempts-1 || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, lastErr
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	return nil, lastErr
+}
+
+func (m *SandboxManager) launchOnce(ctx context.Context, outbounds []map[string]any, finalTag string) (*SandboxInstance, error) {
 	if len(outbounds) == 0 {
 		return nil, fmt.Errorf("no outbounds provided")
 	}

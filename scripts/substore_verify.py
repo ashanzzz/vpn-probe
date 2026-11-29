@@ -57,13 +57,22 @@ def load_substore(path=CFG):
     return sub
 
 
-def fetch(url, headers, timeout=45):
-    r = urllib.request.Request(url)
-    r.add_header("User-Agent", UA)
-    for k, v in headers.items():
-        r.add_header(k, v)
-    with urllib.request.urlopen(r, timeout=timeout) as resp:
-        return resp.status, resp.read()
+def fetch(url, headers, timeout=45, attempts=3):
+    """带重试的 GET：Sub-Store 走 Cloudflare，源站 TTFB 会抖到 30s+，单次请求不可靠。"""
+    last = None
+    for i in range(attempts):
+        r = urllib.request.Request(url)
+        r.add_header("User-Agent", UA)
+        for k, v in headers.items():
+            r.add_header(k, v)
+        try:
+            with urllib.request.urlopen(r, timeout=timeout) as resp:
+                return resp.status, resp.read()
+        except Exception as e:
+            last = e
+            if i + 1 < attempts:
+                time.sleep(2 + 3 * i)
+    raise RuntimeError(f"fetch failed after {attempts} attempts: {last!r}")
 
 
 def sh(cmd, timeout=120):
@@ -85,7 +94,12 @@ def main():
     enc = quote(SUB_NAME)
     ok = True
 
-    st, body = fetch(f"{base}/download/{enc}", auth)
+    try:
+        st, body = fetch(f"{base}/download/{enc}", auth)
+    except Exception as e:
+        print(f"[1] share/base64 FAIL {e}")
+        print("RESULT: FAIL")
+        return 1
     nodes = []
     if st == 200:
         txt = body.decode("utf-8", "replace").strip()
@@ -104,7 +118,12 @@ def main():
         m = re.search(r"@([^@/]+?)(\?|$)", n)
         print(f"    - {tag:32s} {m.group(1) if m else '?'}")
 
-    st2, body2 = fetch(f"{base}/download/{enc}?target=mihomo", auth)
+    try:
+        st2, body2 = fetch(f"{base}/download/{enc}?target=mihomo", auth)
+    except Exception as e:
+        print(f"[2] share/mihomo FAIL {e}")
+        print("RESULT: FAIL")
+        return 1
     print(f"[2] share/mihomo http={st2} bytes={len(body2)}")
     if st2 != 200:
         print("FAIL mihomo target not available")

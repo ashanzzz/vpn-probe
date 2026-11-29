@@ -95,7 +95,14 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
       realityNode?: NodeProbeResult;
       rescueNode?: NodeProbeResult;
       directNodes: NodeProbeResult[];
-      lines: Array<{ name: string; vps_id?: string; port?: number }>;
+      lines: Array<{
+        name: string;
+        vps_id?: string;
+        port?: number;
+        online?: boolean;
+        latency_ms?: number | null;
+        status_text?: string;
+      }>;
     }>();
 
     // Helper: determine country & flag from name or country code
@@ -169,14 +176,6 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
         hostMap.set(hostKey, entry);
       }
 
-      // 记录该主机上的每一条线路：懒猫云同一 IP 上有多台 NAT 实例，靠实例 ID + 公网端口区分
-      const portMatch = node.original_url?.match(/@[^:]+:(\d+)/);
-      entry.lines.push({
-        name: node.name,
-        vps_id: config?.vps_id || undefined,
-        port: portMatch ? Number(portMatch[1]) : undefined,
-      });
-
       // Identify node purpose
       // 只认显式标记 / CF-WS 命名 / 真正的 ws 传输参数。
       // 严禁用 original_url.includes('ws') 这类子串匹配：所有自建线路机的 SNI 都是
@@ -191,6 +190,17 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
         if (!entry.rescueNode) entry.rescueNode = node;
       } else {
         entry.directNodes.push(node);
+        // 逐条线路登记自己的在线状态与 RTT：懒猫云同一 IP 上有多台 NAT 实例，
+        // 只靠实例 ID + 公网端口区划分不清「哪台挂了」，必须每条带状态。
+        const portMatch = node.original_url?.match(/@[^:]+:(\d+)/);
+        entry.lines.push({
+          name: node.name,
+          vps_id: config?.vps_id || undefined,
+          port: portMatch ? Number(portMatch[1]) : undefined,
+          online: node.online,
+          latency_ms: node.latency_ms ?? null,
+          status_text: node.diagnostic?.status_text,
+        });
         // 展示用的主力线路：优先在线且不送中的那条，其次任意在线，最后退回第一条
         const better =
           !entry.realityNode ||
@@ -405,7 +415,7 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
               <div className="text-xl font-bold font-mono text-red-700 mt-1">
                 {macroStats.transit.all_blocked}
               </div>
-              <div className="text-2xs text-slate-400">应急热备/排查</div>
+              <div className="text-2xs text-slate-400">全断才切救援</div>
             </div>
           </div>
         </div>
@@ -476,7 +486,7 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
           <div className="flex items-center space-x-2">
             <Radio className="w-5 h-5 text-blue-600" />
             <h2 className="text-sm font-bold text-slate-900 tracking-tight">
-              自建线路机大盘（按主机/IP动态聚合 · VLESS Reality 主力 + CF-WS 自动救援）
+              自建线路机大盘（按主机/IP 动态聚合 · 主力直连优先，全断才切 CF-WS 救援）
             </h2>
           </div>
           <span className="text-2xs text-slate-400">
@@ -517,16 +527,41 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
                         <div className="text-2xs font-mono text-slate-500 mt-0.5">IP: {host.ip}</div>
                         {host.lines && host.lines.length > 0 && (
                           <div className="flex flex-wrap gap-1 mt-1">
-                            {host.lines.map((l, idx) => (
-                              <span
-                                key={`${l.name}-${idx}`}
-                                className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-mono text-slate-600"
-                                title={l.name}
-                              >
-                                {l.vps_id ? `#${l.vps_id}` : l.name}
-                                {l.port ? `:${l.port}` : ''}
-                              </span>
-                            ))}
+                            {host.lines.map((l, idx) => {
+                              const lineState =
+                                l.online === false ? 'down' : l.online ? 'up' : 'unknown';
+                              return (
+                                <span
+                                  key={`${l.name}-${idx}`}
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono ${
+                                    lineState === 'down'
+                                      ? 'bg-red-50 border-red-200 text-red-700'
+                                      : lineState === 'up'
+                                      ? 'bg-white border-slate-200 text-slate-600'
+                                      : 'bg-white border-slate-200 text-slate-400'
+                                  }`}
+                                  title={`${l.name} · ${
+                                    l.status_text || (lineState === 'down' ? '离线' : lineState === 'up' ? '在线' : '待测')
+                                  }`}
+                                >
+                                  <span
+                                    className={`w-1.5 h-1.5 rounded-full ${
+                                      lineState === 'down'
+                                        ? 'bg-red-500'
+                                        : lineState === 'up'
+                                        ? 'bg-emerald-500'
+                                        : 'bg-slate-300'
+                                    }`}
+                                  />
+                                  {l.vps_id ? `#${l.vps_id}` : l.name}
+                                  {l.port ? `:${l.port}` : ''}
+                                  {lineState === 'up' && typeof l.latency_ms === 'number'
+                                    ? ` ${l.latency_ms}ms`
+                                    : ''}
+                                  {lineState === 'down' ? ' 离线' : ''}
+                                </span>
+                              );
+                            })}
                           </div>
                         )}
                       </div>

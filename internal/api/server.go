@@ -1407,6 +1407,13 @@ func (s *APIServer) setupRoutes() {
 
 	// 7. VPS 节点生命周期、深度墙况分析与换端口自愈 API
 	s.app.Get("/api/vps/manage", s.handleVPSManage)
+	s.app.Get("/api/vps/instances", s.handleListManagedInstances)
+	s.app.Post("/api/vps/instances", s.handleCreateManagedInstance)
+	s.app.Put("/api/vps/instances/:id", s.handleUpdateManagedInstance)
+	s.app.Delete("/api/vps/instances/:id", s.handleDeleteManagedInstance)
+	s.app.Get("/api/vps/hub/candidates", s.handleHubCandidates)
+	s.app.Post("/api/vps/hub/import", s.handleHubImport)
+	s.app.Get("/api/vps/hub/status", s.handleHubStatus)
 	s.app.Post("/api/vps/manage/install", s.handleVPSInstall)
 	s.app.Post("/api/vps/deploy-vless", s.handleVPSDeployVLESS)
 	s.app.Post("/api/vps/manage/update", s.handleVPSUpdate)

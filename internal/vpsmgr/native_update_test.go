@@ -14,7 +14,7 @@ func TestNativeUpdateScript_AlpineUsesStaticTarball(t *testing.T) {
 		t.Fatal("must never use deb-install.sh on musl hosts")
 	}
 	for _, want := range []string{
-		`sing-box-${VERSION}-linux-${ARCH}.tar.gz`,
+		`sing-box-${VERSION}-linux-${ARCH}-musl.tar.gz`,
 		`VERSION="1.12.0"`,
 		`ARCH="amd64"`,
 		`"$NEW" check -c /etc/sing-box/config.json`,

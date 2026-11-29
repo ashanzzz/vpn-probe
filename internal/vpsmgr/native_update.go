@@ -53,10 +53,14 @@ func NativeUpdateScript(version, arch string, listenPort int) string {
 VERSION="%s"; ARCH="%s"; PORT="%d"
 TMP=$(mktemp -d /tmp/sbupd.XXXXXX) || exit 10
 cd "$TMP" || exit 10
-URL="https://github.com/SagerNet/sing-box/releases/download/v${VERSION}/sing-box-${VERSION}-linux-${ARCH}.tar.gz"
-wget -qO sb.tar.gz "$URL" || { echo "DOWNLOAD_FAILED $URL"; exit 11; }
+BASE="https://github.com/SagerNet/sing-box/releases/download/v${VERSION}"
+# Alpine 是 musl：官方默认 tarball 是 glibc 动态链接（还带 libcronet.so），
+# 在 musl 上 exec 直接 "not found"。必须优先取 -musl 构建，并保留 glibc 兜底。
+wget -qO sb.tar.gz "${BASE}/sing-box-${VERSION}-linux-${ARCH}-musl.tar.gz" \
+  || wget -qO sb.tar.gz "${BASE}/sing-box-${VERSION}-linux-${ARCH}.tar.gz" \
+  || { echo "DOWNLOAD_FAILED"; exit 11; }
 tar -xzf sb.tar.gz || { echo "EXTRACT_FAILED"; exit 12; }
-NEW="$TMP/sing-box-${VERSION}-linux-${ARCH}/sing-box"
+NEW=$(find "$TMP" -type f -name sing-box | head -n1)
 [ -x "$NEW" ] || { echo "BINARY_NOT_FOUND $NEW"; exit 13; }
 "$NEW" version >/dev/null 2>&1 || { echo "NEW_BINARY_UNUSABLE"; exit 14; }
 "$NEW" check -c /etc/sing-box/config.json >/dev/null 2>&1 || { echo "CONFIG_CHECK_FAILED"; exit 15; }

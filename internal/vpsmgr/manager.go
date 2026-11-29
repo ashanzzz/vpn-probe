@@ -525,6 +525,8 @@ func (m *Manager) inspectAndCacheVPS(ctx context.Context) []*SoftwareInfo {
 	m.vpsCacheTime = time.Now()
 	m.vpsCacheMu.Unlock()
 
+	// 同步刷新与异步后台刷新最终都汇到这里：托管即自动上线只能挂在这个唯一出口。
+	m.maybeAutoProvision(results)
 	return results
 }
 
@@ -1271,9 +1273,6 @@ func (m *Manager) DailyCheckUpdates(ctx context.Context) []*SoftwareInfo {
 				info.InstanceName, info.IP, info.CurrentVersion)
 		}
 	}
-	// 所有巡检路径（同步刷新 / 异步后台刷新）最终都汇到这里，
-	// 自动上线钩子必须挂在这里，否则异步路径永远不会触发部署。
-	m.maybeAutoProvision(infos)
 	return infos
 }
 

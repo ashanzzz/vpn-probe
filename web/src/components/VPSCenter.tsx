@@ -866,10 +866,12 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
                   const targetKey = appTargetKey(inst, primaryApp?.app_type, primaryApp?.container_name);
                   const isUpdating = updatingNode === targetKey;
                   const isRestarting = operatingNode === `${targetKey}:restart`;
+                  // 与后端 IsLazyCatResidential 保持一致：以控制面分类为准；
+                  // 名字兜底只认「全球家宽 / 家宽 / residential」，「大杯」只是套餐规格词，不代表家宽。
+                  const catLower = (inst.category || '').trim().toLowerCase();
                   const isResidential =
-                    inst.category === '全球家宽' ||
-                    (inst.provider_id === 'lazycat' && inst.category !== '固定出口' && Boolean(inst.category)) ||
-                    (inst.provider_id === 'lazycat' && /全球家宽|家宽|大杯|residential/i.test(inst.instance_name || ''));
+                    catLower === '全球家宽' || catLower === '家宽' || catLower === 'residential' ||
+                    (inst.provider_id === 'lazycat' && !catLower && /全球家宽|家宽|residential/i.test(inst.instance_name || ''));
                   const isLazyCatTransit = inst.provider_id === 'lazycat' && !isResidential;
                   const isUninstalled = (inst.software_type === 'none' || inst.status === 'not_installed') && apps.length === 0;
                   return (

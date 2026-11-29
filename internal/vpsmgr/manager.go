@@ -1251,25 +1251,33 @@ func (m *Manager) DailyCheckUpdates(ctx context.Context) []*SoftwareInfo {
 
 const errLazyCatResidentialForbidden = "懒猫云全球家宽网关禁止当作线路机执行部署、软件运维或生命周期操作（请通过 egress-subscriptions 消费家宽出口）"
 
+// 懒猫云分类名。控制面（PVM）已经把套餐归一化成这两类，
+// 这里按分类判定，不再靠名字里的营销词猜。
+var lazyCatResidentialCategories = map[string]bool{"全球家宽": true, "家宽": true, "residential": true}
+var lazyCatTransitCategories = map[string]bool{"固定出口": true, "线路机": true, "transit": true}
+
 // IsLazyCatResidential 判断是否为懒猫云“全球家宽”多出口网关实例（仅作终端家宽出口消费，禁止当作线路机部署/运维）。
 func IsLazyCatResidential(inst *VPSInstance) bool {
 	if inst == nil || inst.ProviderID != "lazycat" {
 		return false
 	}
 	cat := strings.TrimSpace(inst.Category)
-	if cat == "固定出口" {
+	if lazyCatTransitCategories[cat] {
 		return false
 	}
-	if cat != "" {
+	if lazyCatResidentialCategories[cat] {
 		return true
 	}
+	// 分类缺失时才看名字，且只认「全球家宽 / 家宽 / residential」这类系列词。
+	// 注意：「大杯」只是套餐规格词（HKG3大杯0.1折 属于 HKG-Premium 固定出口线路机），
+	// 绝不能当作家宽特征，否则会把香港线路机误判成家宽网关而拒绝部署。
 	lowerName := strings.ToLower(inst.Name)
-	for _, kw := range []string{"全球家宽", "家宽", "residential", "global", "大杯"} {
+	for _, kw := range []string{"全球家宽", "家宽", "residential"} {
 		if strings.Contains(lowerName, kw) {
 			return true
 		}
 	}
-	return model.IsResidentialNode(inst.Name, "", "")
+	return false
 }
 
 // IsLazyCatTransit 判断是否为懒猫云“固定出口”NAT 线路机。

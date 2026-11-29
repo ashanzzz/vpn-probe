@@ -51,6 +51,9 @@ func TestRefreshFromVPSHub_IPFallbackOnlyForLegacyEntries(t *testing.T) {
 	if !canMergeByIP(&VPSInstance{ID: "", IP: "1.2.3.4"}, "1.2.3.4") {
 		t.Fatal("empty id should allow IP fallback")
 	}
+	if !canMergeByIP(&VPSInstance{ID: "23881", IP: "1.2.3.4"}, "1.2.3.4") {
+		t.Fatal("legacy config entry should migrate by IP")
+	}
 	if canMergeByIP(&VPSInstance{ID: "10674", Source: "hub", IP: "1.2.3.4"}, "1.2.3.4") {
 		t.Fatal("hub-sourced instance must never match by IP")
 	}

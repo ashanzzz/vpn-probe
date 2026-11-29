@@ -123,7 +123,7 @@ func (d *Detector) InspectVPS(ctx context.Context, inst *VPSInstance) *SoftwareI
 		return info
 	}
 
-	// 1. 测试 SSH 连通性并获取容器列表
+	// 1. 测试 SSH 连通性并获取容器列表（Alpine 常无 ss，回退 netstat）
 	out, err := d.RunSSH(inst, "docker ps --format '{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null; which sing-box xray 2>/dev/null; ss -tulpn 2>/dev/null || netstat -tlnp 2>/dev/null")
 	if err != nil && len(out) == 0 {
 		info.Status = "unreachable"

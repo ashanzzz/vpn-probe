@@ -393,6 +393,8 @@ func (m *Manager) refreshFromVPSHub() {
 // canMergeByIP 允许"同一台机器"的 IP 兜底合并，但只对尚未标记来源的历史/配置实例生效。
 // hub 来源的实例必须严格按 ID 匹配——懒猫云多个固定出口实例会共用同一个公网 IP
 // （HKG 10919 / 10674 都是 216.236.60.76），按 IP 合并会把兄弟实例互相覆盖。
+// hub 来源的实例必须严格按 ID 匹配——懒猫云多个固定出口实例会共用同一个公网 IP，
+// 按 IP 合并会把 HKG 10919 / 10674 互相覆盖。
 func canMergeByIP(inst *VPSInstance, ip string) bool {
 	if inst == nil || inst.IP == "" || inst.IP != ip {
 		return false
@@ -1248,8 +1250,11 @@ func formatVPSHubError(inst *VPSInstance, err error) string {
 }
 
 // execModeFor 决定远程命令通道：无公网 SSH 映射的懒猫云 NAT 实例走 :3338 WebSocket PTY。
+// execModeFor 决定远程执行通道。
+// 懒猫云实例一律走 :3338 控制面 hub：PVM 持有真实凭据，而 vpn-probe 侧从 /api/instances
+// 拿不到密码（列表接口按设计脱敏），直连 SSH 必然认证失败。
 func execModeFor(providerID string, sshPort int) string {
-	if providerID == "lazycat" && sshPort <= 0 {
+	if providerID == "lazycat" {
 		return "hub"
 	}
 	return "ssh"

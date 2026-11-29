@@ -497,14 +497,15 @@ func (d *Detector) DeployLazyCatSingBoxViaHub(ctx context.Context, req HubSingBo
 }
 
 // NeedsHub 判断该实例是否必须走 hub 通道。
+// 懒猫云一律走 hub：PVM 侧持有真实凭据，且其列表接口按设计脱敏，vpn-probe 拿不到密码。
 func NeedsHub(inst *VPSInstance) bool {
 	if inst == nil {
 		return false
 	}
-	if inst.ExecMode == "hub" {
+	if inst.ExecMode == "hub" || inst.ProviderID == "lazycat" {
 		return true
 	}
-	return inst.ProviderID == "lazycat" && inst.SSHPort <= 0
+	return false
 }
 
 func truncateStr(s string, n int) string {

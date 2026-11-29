@@ -22,7 +22,7 @@ func TestNeedsHub(t *testing.T) {
 		{"nil", nil, false},
 		{"exec mode hub", &VPSInstance{ExecMode: "hub", SSHPort: 22}, true},
 		{"lazycat without ssh port", &VPSInstance{ProviderID: "lazycat", SSHPort: 0}, true},
-		{"lazycat with ssh port", &VPSInstance{ProviderID: "lazycat", SSHPort: 22022}, false},
+		{"lazycat with ssh port", &VPSInstance{ProviderID: "lazycat", SSHPort: 22022}, true},
 		{"normal vps", &VPSInstance{ProviderID: "acck", SSHPort: 22}, false},
 	}
 	for _, tc := range cases {
@@ -38,8 +38,8 @@ func TestExecModeFor(t *testing.T) {
 	if got := execModeFor("lazycat", 0); got != "hub" {
 		t.Errorf("lazycat without ssh port must use hub, got %q", got)
 	}
-	if got := execModeFor("lazycat", 22022); got != "ssh" {
-		t.Errorf("lazycat with mapped ssh port should use ssh, got %q", got)
+	if got := execModeFor("lazycat", 22022); got != "hub" {
+		t.Errorf("lazycat always execs through hub (PVM holds creds), got %q", got)
 	}
 	if got := execModeFor("acck", 22); got != "ssh" {
 		t.Errorf("acck must use ssh, got %q", got)

@@ -20,11 +20,12 @@ import {
 import { api } from '../api/client';
 import { useFeedback } from '../context/FeedbackContext';
 import type { 
-  MonitorStatusMap, 
-  NodeProbeResult, 
-  TransitHostGroup, 
+  MonitorStatusMap,
+  MonitoredNodeState,
+  NodeProbeResult,
+  TransitHostGroup,
   AtomNode,
-  CustomChainBind 
+  CustomChainBind
 } from '../types';
 
 interface MonitorDashboardProps {
@@ -668,7 +669,7 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
               const flag = atom.country === 'JP' ? '🇯🇵' : (atom.country === 'US' ? '🇺🇸' : (atom.country === 'TW' ? '🇹🇼' : '🌐'));
 
               // Match corresponding probe result from statusMap if available
-              const probeNode: NodeProbeResult = rawNodes.find((n) => n.name === atom.name) || {
+              const probeNode: NodeProbeResult = rawNodes.find((e) => e.node.name === atom.name)?.node || {
                 id: atom.id,
                 name: atom.name,
                 protocol: atom.protocol || 'vless',

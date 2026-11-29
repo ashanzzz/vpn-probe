@@ -220,7 +220,12 @@ func NewManager(cfg *config.Config, sc *substore.Client, configPath string) *Man
 		det.SetHubExecutor(func(ctx context.Context, instanceID, cmd string, timeout time.Duration) (string, error) {
 			return hubClient.Exec(ctx, instanceID, cmd, timeout)
 		})
-		go m.refreshFromVPSHub()
+		// 先同步 Hub 实例，再预热软件巡检缓存：
+		// 否则首次打开「VPS 资产」页面要走冷启动全量 SSH（实测 40s+）。
+		go func() {
+			m.refreshFromVPSHub()
+			m.RefreshVPSInstancesAsync()
+		}()
 	}
 
 	m.autoProvisionInflight = make(map[string]bool)

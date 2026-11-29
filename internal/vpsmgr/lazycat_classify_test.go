@@ -70,3 +70,23 @@ func TestEnsureTransitManageable_BlocksResidentialOnly(t *testing.T) {
 		t.Fatalf("HKG premium transit must be manageable, got: %v", err)
 	}
 }
+
+// 权威识别：套餐/方案优先于分类标签与实例名。
+func TestIsLazyCatResidential_ByPackageAndPlan(t *testing.T) {
+	cases := []struct {
+		desc string
+		inst *VPSInstance
+		want bool
+	}{
+		{"11433 Global Basic -> 家宽", &VPSInstance{ID: "11433", Name: "0.1折 全球家宽 大杯02", ProviderID: "lazycat", Package: "Global Basic", Plan: "Global Basic", Node: "Global-JP-Entrance"}, true},
+		{"10919 HKG-Premium -> 线路机", &VPSInstance{ID: "10919", Name: "HKG3大杯0.1折", ProviderID: "lazycat", Package: "HKG-Premium 3", Plan: "HKG-Premium Basic", Node: "HKG-3"}, false},
+		{"10674 HKG-Premium -> 线路机", &VPSInstance{ID: "10674", Name: "HKG 0.1折", ProviderID: "lazycat", Package: "HKG-Premium 3", Plan: "HKG-Premium Basic", Node: "HKG-3"}, false},
+		{"套餐为权威：分类写错也不改判", &VPSInstance{ID: "10919", Name: "HKG3大杯0.1折", ProviderID: "lazycat", Category: "全球家宽", Package: "HKG-Premium 3", Plan: "HKG-Premium Basic"}, false},
+		{"只有节点 Global-* 时判家宽", &VPSInstance{ID: "x", Name: "家宽大杯02", ProviderID: "lazycat", Node: "Global-JP-Entrance"}, true},
+	}
+	for _, c := range cases {
+		if got := IsLazyCatResidential(c.inst); got != c.want {
+			t.Errorf("%s: got %v want %v", c.desc, got, c.want)
+		}
+	}
+}

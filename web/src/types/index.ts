@@ -332,6 +332,9 @@ export interface SoftwareInfo {
   ip: string;
   provider_id?: string;
   category?: string;
+  package?: string;
+  plan?: string;
+  node?: string;
   exec_mode?: string;
   is_nat?: boolean;
   port_limit?: number;
@@ -708,6 +711,9 @@ export interface ManagedVPS {
   ssh_user: string;
   provider_id?: string;
   category?: string;
+  package?: string;
+  plan?: string;
+  node?: string;
   exec_mode?: string;
   source?: string;
   status?: string;
@@ -723,6 +729,9 @@ export interface HubCandidate {
   ip: string;
   ssh_port: number;
   category?: string;
+  package?: string;
+  plan?: string;
+  node?: string;
   region?: string;
   status?: string;
   managed: boolean;

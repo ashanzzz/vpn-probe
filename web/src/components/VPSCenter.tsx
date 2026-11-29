@@ -905,6 +905,12 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
                                 全球家宽·禁止部署线路机
                               </span>
                             )}
+                            {/* 套餐/方案是懒猫云实例的权威身份标识：Global Basic=家宽，HKG-Premium Basic=线路机 */}
+                            {inst.plan && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-50 text-slate-600 border border-slate-200 text-2xs font-mono">
+                                {inst.plan}
+                              </span>
+                            )}
                             {inst.category && !isLazyCatTransit && !isResidential && (
                               <span className="px-1.5 py-0.5 rounded bg-slate-50 text-slate-600 border border-slate-200 text-2xs">
                                 {inst.category}

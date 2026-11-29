@@ -289,6 +289,9 @@ func (m *Manager) refreshFromVPSHub() {
 			Status       string `json:"status"`
 			Region       string `json:"region"`
 			Category     string `json:"category"`
+			Package      string `json:"package"`
+			Plan         string `json:"plan"`
+			Node         string `json:"node"`
 			PortLimit    int    `json:"port_limit"`
 			PortCount    int    `json:"port_count"`
 		} `json:"instances"`
@@ -304,7 +307,9 @@ func (m *Manager) refreshFromVPSHub() {
 		if hi == nil || hi.IP == "" {
 			continue
 		}
-		if hi.ProviderID == "lazycat" && hi.Category != "固定出口" {
+		probeInst := &VPSInstance{ID: hi.ID, Name: hi.Name, IP: hi.IP, ProviderID: hi.ProviderID,
+			Category: hi.Category, Package: hi.Package, Plan: hi.Plan, Node: hi.Node}
+		if hi.ProviderID == "lazycat" && IsLazyCatResidential(probeInst) {
 			// 若历史上曾混入同 ID/IP 的非固定出口懒猫云实例（如全球家宽），立即从可托管列表剔除
 			filtered := m.instances[:0]
 			for _, existing := range m.instances {
@@ -365,6 +370,9 @@ func (m *Manager) refreshFromVPSHub() {
 			}
 			updatedInst.ProviderID = hi.ProviderID
 			updatedInst.Category = hi.Category
+			updatedInst.Package = hi.Package
+			updatedInst.Plan = hi.Plan
+			updatedInst.Node = hi.Node
 			updatedInst.Status = hi.Status
 			updatedInst.Region = hi.Region
 			updatedInst.PortLimit = hi.PortLimit
@@ -387,6 +395,9 @@ func (m *Manager) refreshFromVPSHub() {
 			SSHPassword: pass,
 			ProviderID:  hi.ProviderID,
 			Category:    hi.Category,
+			Package:     hi.Package,
+			Plan:        hi.Plan,
+			Node:        hi.Node,
 			PortLimit:   hi.PortLimit,
 			PortCount:   hi.PortCount,
 			IsNAT:       hi.ProviderID == "lazycat",
@@ -1256,11 +1267,30 @@ const errLazyCatResidentialForbidden = "懒猫云全球家宽网关禁止当作�
 var lazyCatResidentialCategories = map[string]bool{"全球家宽": true, "家宽": true, "residential": true}
 var lazyCatTransitCategories = map[string]bool{"固定出口": true, "线路机": true, "transit": true}
 
-// IsLazyCatResidential 判断是否为懒猫云“全球家宽”多出口网关实例（仅作终端家宽出口消费，禁止当作线路机部署/运维）。
+// IsLazyCatResidential 判断是否为懒猫云“全球家宽”多出口网关实例
+// （仅作终端家宽出口消费，禁止当作线路机部署/运维）。
+//
+// 判定优先级（越靠前越权威）：
+//  1. 套餐/方案：HKG-Premium 3 / HKG-Premium Basic 等 Premium 系列 => 固定出口线路机；
+//     Global Basic / Global Residential 等 => 全球家宽。
+//     实测 11433=Global Basic（家宽）；10919/10674=HKG-Premium Basic（香港线路机）。
+//  2. 控制面 category：固定出口 | 全球家宽。
+//  3. 兜底：宿主节点含 global，或名字含「全球家宽/家宽/residential」=> 家宽；其余按线路机。
+//
+// 注意：实例名里的「大杯」只是套餐规格词（HKG3大杯0.1折 是线路机），不能作为家宽特征。
 func IsLazyCatResidential(inst *VPSInstance) bool {
 	if inst == nil || inst.ProviderID != "lazycat" {
 		return false
 	}
+
+	planish := strings.ToLower(strings.TrimSpace(inst.Package + " " + inst.Plan))
+	if strings.Contains(planish, "premium") {
+		return false
+	}
+	if strings.Contains(planish, "global") || strings.Contains(planish, "residential") {
+		return true
+	}
+
 	cat := strings.TrimSpace(inst.Category)
 	if lazyCatTransitCategories[cat] {
 		return false
@@ -1268,9 +1298,10 @@ func IsLazyCatResidential(inst *VPSInstance) bool {
 	if lazyCatResidentialCategories[cat] {
 		return true
 	}
-	// 分类缺失时才看名字，且只认「全球家宽 / 家宽 / residential」这类系列词。
-	// 注意：「大杯」只是套餐规格词（HKG3大杯0.1折 属于 HKG-Premium 固定出口线路机），
-	// 绝不能当作家宽特征，否则会把香港线路机误判成家宽网关而拒绝部署。
+
+	if strings.Contains(strings.ToLower(inst.Node), "global") {
+		return true
+	}
 	lowerName := strings.ToLower(inst.Name)
 	for _, kw := range []string{"全球家宽", "家宽", "residential"} {
 		if strings.Contains(lowerName, kw) {

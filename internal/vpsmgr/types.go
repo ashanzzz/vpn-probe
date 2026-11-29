@@ -18,6 +18,9 @@ type VPSInstance struct {
 	Status      string `json:"status"`
 	Region      string `json:"region"`
 	Category    string `json:"category,omitempty"` // 懒猫云分类：固定出口 | 全球家宽
+	Package     string `json:"package,omitempty"`  // 套餐名（权威依据）：Global Basic / HKG-Premium 3
+	Plan        string `json:"plan,omitempty"`     // 方案名（权威依据）：Global Basic / HKG-Premium Basic
+	Node        string `json:"node,omitempty"`     // 宿主节点：HKG-3 / Global-JP-Entrance
 	PortLimit   int    `json:"port_limit,omitempty"`
 	PortCount   int    `json:"port_count,omitempty"`
 	Source      string `json:"source,omitempty"`   // "manual" | "hub" | "config"
@@ -32,6 +35,9 @@ type HubInstance struct {
 	IP         string `json:"ip"`
 	SSHPort    int    `json:"ssh_port"`
 	Category   string `json:"category"`
+	Package    string `json:"package"`
+	Plan       string `json:"plan"`
+	Node       string `json:"node"`
 	Region     string `json:"region"`
 	Status     string `json:"status"`
 	Managed    bool   `json:"managed"`
@@ -75,6 +81,9 @@ type SoftwareInfo struct {
 	IP             string            `json:"ip"`
 	ProviderID     string            `json:"provider_id,omitempty"`
 	Category       string            `json:"category,omitempty"`
+	Package        string            `json:"package,omitempty"`
+	Plan           string            `json:"plan,omitempty"`
+	Node           string            `json:"node,omitempty"`
 	ExecMode       string            `json:"exec_mode,omitempty"`
 	IsNAT          bool              `json:"is_nat,omitempty"`
 	PortLimit      int               `json:"port_limit,omitempty"`
@@ -89,7 +98,7 @@ type SoftwareInfo struct {
 	ReleaseDate    string            `json:"release_date"`
 	HasUpdate      bool              `json:"has_update"`
 	ActivePorts    []int             `json:"active_ports"`
-	Status         string            `json:"status"` // "running" | "stopped" | "not_installed" | "unreachable"
+	Status         string            `json:"status"`                // "running" | "stopped" | "not_installed" | "unreachable"
 	InitSystem     string            `json:"init_system,omitempty"` // "openrc" | "systemd" | "unknown"
 	ErrorMessage   string            `json:"error_message,omitempty"`
 	LastCheckedAt  string            `json:"last_checked_at"`

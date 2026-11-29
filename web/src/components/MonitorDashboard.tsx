@@ -94,7 +94,7 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
       ip: string;
       realityNode?: NodeProbeResult;
       rescueNode?: NodeProbeResult;
-      otherNodes: NodeProbeResult[];
+      directNodes: NodeProbeResult[];
       lines: Array<{ name: string; vps_id?: string; port?: number }>;
     }>();
 
@@ -163,7 +163,7 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
           region,
           region_flag: flag,
           ip: ipVal,
-          otherNodes: [],
+          directNodes: [],
           lines: [],
         };
         hostMap.set(hostKey, entry);
@@ -178,38 +178,68 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
       });
 
       // Identify node purpose
-      const isRescue = node.is_rescue || node.name.includes('CF') || node.name.includes('WS') || node.original_url.includes('443') || node.original_url.includes('ws');
-      if (isRescue && !entry.rescueNode) {
-        entry.rescueNode = node;
-      } else if (!isRescue && !entry.realityNode) {
-        entry.realityNode = node;
+      // 只认显式标记 / CF-WS 命名 / 真正的 ws 传输参数。
+      // 严禁用 original_url.includes('ws') 这类子串匹配：所有自建线路机的 SNI 都是
+      // aws.amazon.com（含 "ws"），会把全部 Reality 主力线路误判成 CF 救援节点，
+      // 进而让主机级聚合只拿到救援节点、把整台主机假报为「全部阻断 (CF救活接管)」。
+      const url = node.original_url || '';
+      const usesWsTransport = /[?&](type|network)=ws(&|$)/i.test(url);
+      const isRescue =
+        node.is_rescue === true || /CF-WS|CF_WS/i.test(node.name || '') || usesWsTransport;
+
+      if (isRescue) {
+        if (!entry.rescueNode) entry.rescueNode = node;
       } else {
-        entry.otherNodes.push(node);
+        entry.directNodes.push(node);
+        // 展示用的主力线路：优先在线且不送中的那条，其次任意在线，最后退回第一条
+        const better =
+          !entry.realityNode ||
+          (!entry.realityNode.online && node.online) ||
+          (entry.realityNode.china_exit && node.online && !node.china_exit);
+        if (better) entry.realityNode = node;
       }
     });
 
     const groups: TransitHostGroup[] = [];
     hostMap.forEach((entry, key) => {
-      const primary = entry.realityNode || entry.otherNodes[0] || entry.rescueNode;
+      const directNodes = entry.directNodes;
+      const onlineDirect = directNodes.filter((n) => n.online);
+      const primary = entry.realityNode || directNodes[0] || entry.rescueNode;
       if (!primary) return;
 
-      const isRealityBlocked = primary.diagnostic?.fault_type === 'PORT_BLOCKED' || primary.diagnostic?.fault_type === 'port_blocked';
-      const isRealityCongested = primary.diagnostic?.fault_type === 'NETWORK_CONGESTION' || primary.diagnostic?.fault_type === 'network_congestion';
-      const isRealityDown = !primary.online && !isRealityBlocked && !isRealityCongested;
-      const isAllBlocked = isRealityDown && Boolean(entry.rescueNode);
+      const faultOf = (n?: NodeProbeResult) => (n?.diagnostic?.fault_type || '').toLowerCase();
+      const isPortBlocked = directNodes.some((n) => faultOf(n) === 'port_blocked');
+      const isCongested = directNodes.some((n) => faultOf(n) === 'network_congestion');
+      // 主机级聚合：同一 IP 上可能挂多台实例（懒猫 HKG 就是两台），
+      // 只要还有一条主力直连在线，这台主机就是可用的；严禁用「第一条线路」代表整机。
+      const allDirectDown = directNodes.length > 0 && onlineDirect.length === 0;
+      const rescueOnline = Boolean(entry.rescueNode?.online);
+      const isRescueActive = allDirectDown && rescueOnline;
 
       let status: 'healthy' | 'china' | 'port_blocked' | 'all_blocked' | 'congested' = 'healthy';
       let status_label = '🟢 正常在线';
 
-      if (isAllBlocked) {
-        status = 'all_blocked';
-        status_label = '🔴 全部阻断 (CF救活接管)';
-      } else if (isRealityBlocked) {
-        status = 'port_blocked';
-        status_label = '🟠 端口阻断';
-      } else if (isRealityCongested) {
-        status = 'congested';
-        status_label = '⚡ 跨境拥塞';
+      if (!allDirectDown && directNodes.length > 0) {
+        // 有直连在线：只按在线的这批判送中，掉线的同 IP 实例单独在「线路」里显示
+        const onlineAllChinaExit = onlineDirect.every((n) => n.china_exit);
+        if (onlineAllChinaExit) {
+          status = 'china';
+          status_label = '🟡 送中';
+        }
+      } else if (allDirectDown) {
+        if (isRescueActive) {
+          status = 'all_blocked';
+          status_label = '🔴 全部阻断 (CF救活接管)';
+        } else if (isPortBlocked) {
+          status = 'port_blocked';
+          status_label = '🟠 端口阻断';
+        } else if (isCongested) {
+          status = 'congested';
+          status_label = '⚡ 跨境拥塞';
+        } else {
+          status = 'all_blocked';
+          status_label = '🔴 节点离线';
+        }
       } else if (primary.china_exit) {
         status = 'china';
         status_label = '🟡 送中';
@@ -228,7 +258,7 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
         status_label,
         primary_reality: primary,
         rescue_cf_ws: entry.rescueNode,
-        is_rescue_active: isAllBlocked,
+        is_rescue_active: isRescueActive,
         lines: entry.lines,
         line_count: entry.lines.length,
       });

@@ -20,6 +20,21 @@ type VPSInstance struct {
 	Category    string `json:"category,omitempty"` // 懒猫云分类：固定出口 | 全球家宽
 	PortLimit   int    `json:"port_limit,omitempty"`
 	PortCount   int    `json:"port_count,omitempty"`
+	Source      string `json:"source,omitempty"`   // "manual" | "hub" | "config"
+	Disabled    bool   `json:"disabled,omitempty"` // hub 实例被用户移除时置 true，避免下次同步又冒出来
+}
+
+// HubInstance 是控制面 /api/instances 的原始条目（已脱敏，不含密码）
+type HubInstance struct {
+	ProviderID string `json:"provider_id"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	IP         string `json:"ip"`
+	SSHPort    int    `json:"ssh_port"`
+	Category   string `json:"category"`
+	Region     string `json:"region"`
+	Status     string `json:"status"`
+	Managed    bool   `json:"managed"`
 }
 
 // BackupSnapshot VPS 配置文件或数据库的历史快照
@@ -81,9 +96,9 @@ type SoftwareInfo struct {
 	LastSmokeTest  *SmokeTestResult  `json:"last_smoke_test,omitempty"`
 	ManagedApps    []*ManagedAppInfo `json:"managed_apps,omitempty"`
 	// VLESSUrl 由 config.yaml monitor.nodes 按 IP 匹配回填，仅对线路机生效
-	VLESSUrl       string            `json:"vless_url,omitempty"`
+	VLESSUrl string `json:"vless_url,omitempty"`
 	// NodeName 由 config.yaml monitor.nodes 匹配得到的节点名（用于前端标识）
-	NodeName       string            `json:"node_name,omitempty"`
+	NodeName string `json:"node_name,omitempty"`
 }
 
 // ReleaseInfo 上游 GitHub Release 信息

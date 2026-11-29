@@ -25,21 +25,21 @@ import (
 type NodeProbeFunc func(ctx context.Context, link string) *model.NodeProbeResult
 
 type Manager struct {
-	vpsHubURL      string
-	vpsHubUser     string
-	vpsHubPass     string
-	hubMu          sync.RWMutex
-	instances      []*VPSInstance
-	instancesMu    sync.RWMutex
-	vpsCache       []*SoftwareInfo
-	vpsCacheTime   time.Time
-	vpsCacheMu     sync.RWMutex
-	vpsRefreshing  atomic.Bool
-	detector       *Detector
-	ghChecker      *GitHubChecker
-	healer         *AutoHealer
-	backupMgr      *BackupManager
-	substoreClient *substore.Client
+	vpsHubURL         string
+	vpsHubUser        string
+	vpsHubPass        string
+	hubMu             sync.RWMutex
+	instances         []*VPSInstance
+	instancesMu       sync.RWMutex
+	vpsCache          []*SoftwareInfo
+	vpsCacheTime      time.Time
+	vpsCacheMu        sync.RWMutex
+	vpsRefreshing     atomic.Bool
+	detector          *Detector
+	ghChecker         *GitHubChecker
+	healer            *AutoHealer
+	backupMgr         *BackupManager
+	substoreClient    *substore.Client
 	configPath        string
 	probeFunc         NodeProbeFunc
 	probeMu           sync.RWMutex
@@ -293,7 +293,7 @@ func (m *Manager) refreshFromVPSHub() {
 	defer m.instancesMu.Unlock()
 
 	for _, hi := range hubData.Instances {
-		if hi == nil {
+		if hi == nil || hi.IP == "" {
 			continue
 		}
 		if hi.ProviderID == "lazycat" && hi.Category != "固定出口" {
@@ -321,53 +321,95 @@ func (m *Manager) refreshFromVPSHub() {
 			sshUser = "root"
 		}
 
-		// 更新或追加 (采用 Copy-on-Write 替换指针，避免与其他并发读取的 Goroutine 发生 Data Race)
-		// 只要实例来自 VPS Hub（:3338），全部统一设为 hub 执行模式，vpn-probe 无需持有任何主机 SSH 密码。
-		var updated bool
-		for idx, inst := range m.instances {
-			if (hi.ID != "" && inst.ID == hi.ID) || (hi.IP != "" && inst.IP == hi.IP) {
-				updatedInst := *inst
-				if hi.ID != "" {
-					updatedInst.ID = hi.ID
+		// 按 ID 合并：懒猫云多个固定出口实例可共用同一公网 IP（HKG 10919 / 10674 都是
+		// 216.236.60.76），用 IP 当键会把兄弟实例互相覆盖。
+		// IP 仅在历史条目（无 ID / 无来源）上兜底，用于把老的 config 条目迁移成 hub 条目。
+		idx := -1
+		if hi.ID != "" {
+			for j, inst := range m.instances {
+				if inst.ID == hi.ID {
+					idx = j
+					break
 				}
-				updatedInst.Name = hi.Name
-				updatedInst.SSHPort = sshPort
-				updatedInst.SSHUser = sshUser
-				if pass != "" {
-					updatedInst.SSHPassword = pass
-				}
-				updatedInst.ProviderID = hi.ProviderID
-				updatedInst.Status = hi.Status
-				updatedInst.Region = hi.Region
-				updatedInst.Category = hi.Category
-				updatedInst.PortLimit = hi.PortLimit
-				updatedInst.PortCount = hi.PortCount
-				updatedInst.IsNAT = hi.ProviderID == "lazycat"
-				updatedInst.ExecMode = "hub"
-				m.instances[idx] = &updatedInst
-				updated = true
-				break
 			}
 		}
-		if !updated && hi.IP != "" && hi.ID != "" {
-			m.instances = append(m.instances, &VPSInstance{
-				ID:          hi.ID,
-				Name:        hi.Name,
-				IP:          hi.IP,
-				SSHPort:     sshPort,
-				SSHUser:     sshUser,
-				SSHPassword: pass,
-				ProviderID:  hi.ProviderID,
-				IsNAT:       hi.ProviderID == "lazycat",
-				ExecMode:    "hub",
-				Status:      hi.Status,
-				Region:      hi.Region,
-				Category:    hi.Category,
-				PortLimit:   hi.PortLimit,
-				PortCount:   hi.PortCount,
-			})
+		if idx < 0 {
+			for j, inst := range m.instances {
+				if canMergeByIP(inst, hi.IP) {
+					idx = j
+					break
+				}
+			}
 		}
+
+		// 更新或追加 (采用 Copy-on-Write 替换指针，避免与其他并发读取的 Goroutine 发生 Data Race)
+		if idx >= 0 {
+			updatedInst := *m.instances[idx]
+			if hi.ID != "" {
+				updatedInst.ID = hi.ID
+			}
+			updatedInst.Name = hi.Name
+			updatedInst.IP = hi.IP
+			updatedInst.SSHPort = sshPort
+			updatedInst.SSHUser = sshUser
+			if pass != "" {
+				updatedInst.SSHPassword = pass
+			}
+			updatedInst.ProviderID = hi.ProviderID
+			updatedInst.Category = hi.Category
+			updatedInst.Status = hi.Status
+			updatedInst.Region = hi.Region
+			updatedInst.PortLimit = hi.PortLimit
+			updatedInst.PortCount = hi.PortCount
+			updatedInst.IsNAT = hi.ProviderID == "lazycat"
+			updatedInst.ExecMode = "hub"
+			if updatedInst.Source == "" {
+				updatedInst.Source = "hub"
+			}
+			m.instances[idx] = &updatedInst
+			continue
+		}
+
+		m.instances = append(m.instances, &VPSInstance{
+			ID:          hi.ID,
+			Name:        hi.Name,
+			IP:          hi.IP,
+			SSHPort:     sshPort,
+			SSHUser:     sshUser,
+			SSHPassword: pass,
+			ProviderID:  hi.ProviderID,
+			Category:    hi.Category,
+			PortLimit:   hi.PortLimit,
+			PortCount:   hi.PortCount,
+			IsNAT:       hi.ProviderID == "lazycat",
+			ExecMode:    "hub",
+			Status:      hi.Status,
+			Region:      hi.Region,
+			Source:      "hub",
+		})
 	}
+}
+
+// canMergeByIP 允许"同一台机器"的 IP 兜底合并，但只对尚未标记来源的历史/配置实例生效。
+// hub 来源的实例必须严格按 ID 匹配——懒猫云多个固定出口实例会共用同一个公网 IP
+// （HKG 10919 / 10674 都是 216.236.60.76），按 IP 合并会把兄弟实例互相覆盖。
+func canMergeByIP(inst *VPSInstance, ip string) bool {
+	if inst == nil || inst.IP == "" || inst.IP != ip {
+		return false
+	}
+	return inst.ID == "" || inst.Source == "" || inst.Source == "config"
+}
+
+// snapshotInstances 返回托管实例的深拷贝快照（测试与只读展示用）。
+func (m *Manager) snapshotInstances() []*VPSInstance {
+	m.instancesMu.RLock()
+	defer m.instancesMu.RUnlock()
+	out := make([]*VPSInstance, len(m.instances))
+	for i, inst := range m.instances {
+		clone := *inst
+		out[i] = &clone
+	}
+	return out
 }
 
 // ListVPSInstances 优先返回短期缓存，避免前端/接口因逐台 SSH 阻塞超时；缓存过期时带 5s 有界超时刷新并后台异步更新

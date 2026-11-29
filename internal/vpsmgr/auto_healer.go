@@ -649,7 +649,7 @@ func writeInPlace(filename string, data []byte, perm os.FileMode) error {
 }
 
 // UpsertLocalConfigNode 将新部署或更新的线路机节点安全写入 config.yaml 的 monitor.nodes。
-func (h *AutoHealer) UpsertLocalConfigNode(name, nodeURL string) error {
+func (h *AutoHealer) UpsertLocalConfigNode(name, nodeURL, vpsID string, publicPort int) error {
 	if h.configPath == "" || strings.TrimSpace(nodeURL) == "" {
 		return nil
 	}
@@ -676,8 +676,10 @@ func (h *AutoHealer) UpsertLocalConfigNode(name, nodeURL string) error {
 		existing = rawNodes
 	}
 
+	// 身份 = 主机 + 端口。同一台宿主机可以挂多台 NAT 实例（端口不同），
+	// 只按 IP 匹配会把 #10674 覆盖成 #10919，必须带上端口。
 	var replaced bool
-	newHost, _, _ := parseHostPortFromURL(nodeURL)
+	newHost, newPort, _ := parseHostPortFromURL(nodeURL)
 	for idx, item := range existing {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -685,22 +687,37 @@ func (h *AutoHealer) UpsertLocalConfigNode(name, nodeURL string) error {
 		}
 		itemName, _ := m["name"].(string)
 		itemURL, _ := m["url"].(string)
-		itemHost, _, _ := parseHostPortFromURL(itemURL)
-		if (name != "" && itemName == name) || (newHost != "" && itemHost == newHost) {
+		itemHost, itemPort, _ := parseHostPortFromURL(itemURL)
+		nameMatch := name != "" && itemName == name
+		endpointMatch := newHost != "" && itemHost == newHost && newPort > 0 && itemPort == newPort
+		if nameMatch || endpointMatch {
 			m["name"] = name
 			m["url"] = nodeURL
 			m["is_self"] = true
+			if vpsID != "" {
+				m["vps_id"] = vpsID
+			}
+			if publicPort > 0 {
+				m["public_port"] = publicPort
+			}
 			existing[idx] = m
 			replaced = true
 			break
 		}
 	}
 	if !replaced {
-		existing = append(existing, map[string]any{
+		node := map[string]any{
 			"name":    name,
 			"url":     nodeURL,
 			"is_self": true,
-		})
+		}
+		if vpsID != "" {
+			node["vps_id"] = vpsID
+		}
+		if publicPort > 0 {
+			node["public_port"] = publicPort
+		}
+		existing = append(existing, node)
 	}
 	monMap["nodes"] = existing
 

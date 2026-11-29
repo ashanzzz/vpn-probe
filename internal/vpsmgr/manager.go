@@ -452,7 +452,9 @@ func (m *Manager) ListVPSInstances(ctx context.Context) []*SoftwareInfo {
 	m.vpsCacheMu.RLock()
 	hasCache := len(m.vpsCache) > 0
 	cacheAge := time.Since(m.vpsCacheTime)
-	if hasCache && cacheAge < 90*time.Second {
+	if hasCache {
+		// stale-while-revalidate：有缓存就立刻返回，绝不把接口卡在逐台 SSH 上。
+		// 过期后由后台异步刷新，前端下次轮询自然拿到新数据。
 		cached := cloneSoftwareInfos(m.vpsCache)
 		m.vpsCacheMu.RUnlock()
 		if cacheAge > 30*time.Second {
@@ -462,6 +464,7 @@ func (m *Manager) ListVPSInstances(ctx context.Context) []*SoftwareInfo {
 	}
 	m.vpsCacheMu.RUnlock()
 
+	// 冷启动：还没有任何缓存时才同步等一次（首次页面加载必需数据）
 	return m.RefreshVPSInstances(ctx)
 }
 

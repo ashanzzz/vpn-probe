@@ -53,6 +53,10 @@ type MonitoredNode struct {
 	Name   string `yaml:"name" json:"name"`
 	URL    string `yaml:"url" json:"url"`
 	IsSelf bool   `yaml:"is_self" json:"is_self"`
+	// VPSID / PublicPort 用于区分同一台宿主上的多个 NAT 实例
+	// （例如 216.236.60.76 上的 #10674 与 #10919，公网端口不同）。
+	VPSID      string `yaml:"vps_id,omitempty" json:"vps_id,omitempty"`
+	PublicPort int    `yaml:"public_port,omitempty" json:"public_port,omitempty"`
 }
 
 type ResidentialSourceConfig struct {

@@ -107,13 +107,14 @@ export const PipelineHub: React.FC<PipelineHubProps> = ({ onRefreshGlobal }) => 
   const loadPipelineData = useCallback(async () => {
     setLoading(true);
     try {
-      const [mMode, extData, atomsRes, chainsRes, snapRes, maniRes] = await Promise.all([
+      // manifest 逐个拉取约 17s（远端 SubStore 全量快照），不能塞进首屏 Promise.all，
+      // 否则「输入源节点池」三张卡片会被拖到十几秒后才渲染。
+      const [mMode, extData, atomsRes, chainsRes, snapRes] = await Promise.all([
         api.getSubStoreMode().catch(() => null),
         api.getExternalSubs().catch(() => null),
         api.getAtoms({}).catch(() => ({ atoms: [], count: 0, status: '' })),
         api.getCustomChains().catch(() => ({ chains: [], count: 0, status: '' })),
         api.getSnapshotStatus().catch(() => null),
-        api.getSubStoreManifest().catch(() => null),
       ]);
 
       if (mMode) setModeInfo(mMode);
@@ -121,7 +122,11 @@ export const PipelineHub: React.FC<PipelineHubProps> = ({ onRefreshGlobal }) => 
       if (atomsRes) setAtoms(atomsRes.atoms || []);
       if (chainsRes) setCustomChains(chainsRes.chains || []);
       if (snapRes) setSnapshotStatus(snapRes);
-      if (maniRes) setManifest(maniRes);
+
+      // 清单类数据后台补拉，不阻塞主面板
+      api.getSubStoreManifest()
+        .then((mani) => { if (mani) setManifest(mani); })
+        .catch(() => { /* 清单不可用不影响节点池展示 */ });
     } catch (err: any) {
       setNotice({ type: 'error', text: `加载编排数据失败: ${err.message}` });
     } finally {

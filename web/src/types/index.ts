@@ -219,6 +219,8 @@ export interface MonitoredNodeState {
     url: string;
     is_self: boolean;
     node_type?: NodeType;
+    vps_id?: string;
+    public_port?: number;
   };
   last_result: NodeProbeResult | null;
   last_checked: string;
@@ -239,6 +241,8 @@ export interface TransitHostGroup {
   primary_reality: NodeProbeResult; // 仅采用 VLESS Reality (淘汰 SS2022)
   rescue_cf_ws?: NodeProbeResult;   // CF-WS 443 应急救活节点
   is_rescue_active: boolean;        // 直连阻断时自动点亮为 true
+  lines?: Array<{ name: string; vps_id?: string; port?: number }>; // 同主机多实例：实例ID + 公网端口
+  line_count?: number;
 }
 
 // 家宽机直连与链式优化对比模型

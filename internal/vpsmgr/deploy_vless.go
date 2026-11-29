@@ -590,7 +590,7 @@ func (m *Manager) onboardDeployedTransitNode(ctx context.Context, nodeName strin
 		return
 	}
 	if m.healer != nil && m.configPath != "" {
-		if err := m.healer.UpsertLocalConfigNode(nodeName, resp.VLESSURL); err == nil {
+		if err := m.healer.UpsertLocalConfigNode(nodeName, resp.VLESSURL, resp.VPSID, resp.PublicPort); err == nil {
 			resp.ConfigSynced = true
 		} else {
 			logger.Warnf("[VLESS-DEPLOY] config.yaml 写入失败: %v", err)

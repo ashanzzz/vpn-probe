@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gofiber/adaptor/v2"
@@ -51,6 +52,13 @@ type APIServer struct {
 	orchestrator     *monitor.Orchestrator
 	policyPublisher  *publish.Manager
 	publishInitError error
+
+	// SubStore manifest 缓存：/api/substore/manifest 单次拉取约 17s、190KB+，
+	// 直接打远端会让「订阅与策略编排」整页阻塞，因此做 stale-while-revalidate。
+	manifestMu         sync.Mutex
+	manifestCache      *substore.SubStoreManifest
+	manifestCacheAt    time.Time
+	manifestRefreshing bool
 }
 
 // SetConfigPath 设置配置文件路径以支持运行时热改写保存
@@ -1114,13 +1122,10 @@ func (s *APIServer) setupRoutes() {
 				"message": "SubStore integration is disabled in configuration",
 			})
 		}
-		manifest, err := s.substoreClient.GetManifest(c.Context())
+		role, _ := c.Locals("role").(Role)
+		manifest, err := s.manifestForResponse(c.Context(), role)
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-		}
-		role, _ := c.Locals("role").(Role)
-		if role != RoleAdmin {
-			substore.MaskManifestForNonAdmin(manifest)
 		}
 		return c.JSON(manifest)
 	})
@@ -1129,13 +1134,10 @@ func (s *APIServer) setupRoutes() {
 		if s.substoreClient == nil {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
 		}
-		manifest, err := s.substoreClient.GetManifest(c.Context())
+		role, _ := c.Locals("role").(Role)
+		manifest, err := s.manifestForResponse(c.Context(), role)
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-		}
-		role, _ := c.Locals("role").(Role)
-		if role != RoleAdmin {
-			substore.MaskManifestForNonAdmin(manifest)
 		}
 		return c.JSON(fiber.Map{
 			"status":       "ok",
@@ -1149,7 +1151,7 @@ func (s *APIServer) setupRoutes() {
 		if s.substoreClient == nil {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
 		}
-		manifest, err := s.substoreClient.GetManifest(c.Context())
+		manifest, err := s.getManifestCached(c.Context())
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}

@@ -76,11 +76,12 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
     fetchResiData();
   }, [fetchResiData]);
 
-  // Extract all tested probe results from statusMap
-  const rawNodes = useMemo(() => {
+  // Extract all tested probe results from statusMap（同时保留 config：实例 ID / 端口靠它区分）
+  type RawNodeEntry = { node: NodeProbeResult; config: MonitoredNodeState['config'] };
+  const rawNodes = useMemo<RawNodeEntry[]>(() => {
     return Object.values(statusMap)
-      .map((s) => s.last_result)
-      .filter((n): n is NodeProbeResult => Boolean(n));
+      .filter((s) => Boolean(s?.last_result))
+      .map((s) => ({ node: s.last_result as NodeProbeResult, config: s.config }));
   }, [statusMap]);
 
   // Dynamically aggregate Transit Hosts from actual statusMap nodes
@@ -93,6 +94,7 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
       realityNode?: NodeProbeResult;
       rescueNode?: NodeProbeResult;
       otherNodes: NodeProbeResult[];
+      lines: Array<{ name: string; vps_id?: string; port?: number }>;
     }>();
 
     // Helper: determine country & flag from name or country code
@@ -130,13 +132,22 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
     };
 
     // Filter nodes that belong to pure transit / backbone infrastructure
-    rawNodes.forEach((node) => {
+    rawNodes.forEach(({ node, config }) => {
+      const nodeName = node.name || config?.name || '';
       // 严格排除家宽节点：家宽节点专属于下方的「原生家宽与链式网络」大盘，严禁混入自建骨干线路机大盘
-      const isResi = node.node_type === 'residential' || node.name.includes('家宽') || node.name.toLowerCase().includes('resi') || node.category?.includes('家宽');
+      const isResi = node.node_type === 'residential' || nodeName.includes('家宽') || nodeName.toLowerCase().includes('resi') || node.category?.includes('家宽');
       if (isResi) return;
 
-      // 仅纳入纯骨干/线路机 (transit)
-      const isTransit = node.node_type === 'transit' || node.category?.includes('线路') || /4837|IIJ|Softbank|软银|专线|骨干|Transit|BGP/i.test(node.name);
+      // 骨干线路机判定：
+      // 1) 后端已标注 node_type=transit；
+      // 2) 自建节点（is_self）默认就是线路机 —— 懒猫云 HKG 这类实例名不含 4837/IIJ 等关键词，
+      //    旧逻辑只靠名字正则，会把它们全部漏掉；
+      // 3) 兼容历史分类标签与关键词。
+      const isTransit =
+        node.node_type === 'transit' ||
+        config?.is_self === true ||
+        node.category?.includes('线路') ||
+        /4837|IIJ|Softbank|软银|专线|骨干|Transit|BGP|HKG|NAT/i.test(nodeName);
       if (!isTransit) return;
 
       const hostKey = extractHostKey(node);
@@ -152,9 +163,18 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
           region_flag: flag,
           ip: ipVal,
           otherNodes: [],
+          lines: [],
         };
         hostMap.set(hostKey, entry);
       }
+
+      // 记录该主机上的每一条线路：懒猫云同一 IP 上有多台 NAT 实例，靠实例 ID + 公网端口区分
+      const portMatch = node.original_url?.match(/@[^:]+:(\d+)/);
+      entry.lines.push({
+        name: node.name,
+        vps_id: config?.vps_id || undefined,
+        port: portMatch ? Number(portMatch[1]) : undefined,
+      });
 
       // Identify node purpose
       const isRescue = node.is_rescue || node.name.includes('CF') || node.name.includes('WS') || node.original_url.includes('443') || node.original_url.includes('ws');
@@ -208,6 +228,8 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
         primary_reality: primary,
         rescue_cf_ws: entry.rescueNode,
         is_rescue_active: isAllBlocked,
+        lines: entry.lines,
+        line_count: entry.lines.length,
       });
     });
 
@@ -427,7 +449,7 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
             </h2>
           </div>
           <span className="text-2xs text-slate-400">
-            动态聚合成 {transitHostGroups.length} 台物理/云主机 · 零假数据
+            动态聚合成 {transitHostGroups.length} 台物理/云主机 · {transitHostGroups.reduce((a, h) => a + (h.line_count || 1), 0)} 条线路 · 零假数据
           </span>
         </div>
 
@@ -462,6 +484,20 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
                       <div>
                         <h3 className="font-bold text-xs text-slate-900">{host.host_name}</h3>
                         <div className="text-2xs font-mono text-slate-500 mt-0.5">IP: {host.ip}</div>
+                        {host.lines && host.lines.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {host.lines.map((l, idx) => (
+                              <span
+                                key={`${l.name}-${idx}`}
+                                className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-mono text-slate-600"
+                                title={l.name}
+                              >
+                                {l.vps_id ? `#${l.vps_id}` : l.name}
+                                {l.port ? `:${l.port}` : ''}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </div>
                     <span

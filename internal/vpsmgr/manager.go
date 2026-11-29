@@ -29,8 +29,12 @@ type Manager struct {
 	vpsHubUser        string
 	vpsHubPass        string
 	hubMu             sync.RWMutex
+	hubLastSync       time.Time
+	hubLastErr        string
+	testHubCache      []HubInstance
 	instances         []*VPSInstance
 	instancesMu       sync.RWMutex
+	store             *InstanceStore
 	vpsCache          []*SoftwareInfo
 	vpsCacheTime      time.Time
 	vpsCacheMu        sync.RWMutex
@@ -195,7 +199,11 @@ func NewManager(cfg *config.Config, sc *substore.Client, configPath string) *Man
 		backupMgr:      NewBackupManager(det),
 		substoreClient: sc,
 		configPath:     configPath,
+		store:          NewInstanceStore(defaultStorePath(configPath)),
 	}
+
+	// 先加载落盘的手动/hub 实例，再让 hub 同步在其上合并，避免重启丢失用户手工添加的机器
+	m.loadPersisted()
 
 	// 若配置了 VPS Hub，注入 WebSocket PTY 执行器并异步同步实例（无任何源码硬编码凭据）
 	if vpsHubURL != "" {
@@ -640,7 +648,10 @@ func (m *Manager) HealPort(ctx context.Context, nodeName string, targetPort int,
 	return m.healer.ExecutePortHeal(ctx, matchedInst, targetRes.Name, targetRes.OriginalURL, targetPort)
 }
 
-// findInstance 统一根据 ID, IP 或 Name 查找 VPS 实例 (返回独立 Clone 副本以保证跨 Goroutine 读写安全)
+// findInstance 统一根据 ID, Name 或 IP 查找 VPS 实例。
+// 优先级：精确 ID → 精确 Name → 唯一 IP → 唯一名称子串。
+// 懒猫云存在"两台实例共用同一公网 IP"（HKG 10919/10674），因此 IP/子串命中必须唯一，
+// 否则直接返回 nil，绝不随便挑一台去执行重启/修复这种破坏性操作。
 func (m *Manager) findInstance(target string) *VPSInstance {
 	target = strings.TrimSpace(target)
 	if target == "" {
@@ -648,13 +659,46 @@ func (m *Manager) findInstance(target string) *VPSInstance {
 	}
 	m.instancesMu.RLock()
 	defer m.instancesMu.RUnlock()
+
 	for _, i := range m.instances {
-		if i.ID == target || i.IP == target || strings.EqualFold(i.Name, target) || strings.Contains(strings.ToLower(i.Name), strings.ToLower(target)) {
+		if i.ID == target {
 			clone := *i
 			return &clone
 		}
 	}
-	return nil
+	for _, i := range m.instances {
+		if strings.EqualFold(i.Name, target) {
+			clone := *i
+			return &clone
+		}
+	}
+
+	var ipMatch *VPSInstance
+	for _, i := range m.instances {
+		if i.IP == target {
+			if ipMatch != nil {
+				return nil // 同一 IP 多台机器，调用方必须用 ID 指定
+			}
+			clone := *i
+			ipMatch = &clone
+		}
+	}
+	if ipMatch != nil {
+		return ipMatch
+	}
+
+	lower := strings.ToLower(target)
+	var subMatch *VPSInstance
+	for _, i := range m.instances {
+		if strings.Contains(strings.ToLower(i.Name), lower) {
+			if subMatch != nil {
+				return nil
+			}
+			clone := *i
+			subMatch = &clone
+		}
+	}
+	return subMatch
 }
 
 func generateRandomUUID() string {

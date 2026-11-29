@@ -16,7 +16,11 @@ import {
   HardDrive,
   X,
   Play,
-  Copy
+  Copy,
+  Plus,
+  Pencil,
+  Trash2,
+  Link2
 } from 'lucide-react';
 import { api } from '../api/client';
 import { ConfirmActionButton } from './ConfirmActionButton';
@@ -27,6 +31,8 @@ import {
   BackupSnapshot,
   SafeUpgradeResponse,
   DeployVLESSResponse,
+  ManagedVPS,
+  HubCandidate,
 } from '../types';
 
 interface VPSCenterProps {
@@ -67,6 +73,117 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
   const [restoringSnapshotId, setRestoringSnapshotId] = useState<string | null>(null);
   const [creatingBackup, setCreatingBackup] = useState(false);
 
+  // 托管实例（手动添加 / 控制面导入）
+  const [managed, setManaged] = useState<ManagedVPS[]>([]);
+  const [showForm, setShowForm] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [showImport, setShowImport] = useState(false);
+  const [hubCandidates, setHubCandidates] = useState<HubCandidate[]>([]);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [savingInstance, setSavingInstance] = useState(false);
+  const [form, setForm] = useState({ name: '', ip: '', ssh_port: 22, ssh_user: 'root', ssh_password: '' });
+  const emptyForm = { name: '', ip: '', ssh_port: 22, ssh_user: 'root', ssh_password: '' };
+
+  const refreshManaged = async () => {
+    try {
+      const res = await api.listManagedVPS();
+      setManaged(res.instances || []);
+    } catch {
+      setManaged([]);
+    }
+  };
+
+  const openCreate = () => {
+    setEditingId(null);
+    setForm(emptyForm);
+    setShowForm(true);
+  };
+
+  const openEdit = (inst: ManagedVPS) => {
+    setEditingId(inst.id);
+    setForm({ name: inst.name, ip: inst.ip, ssh_port: inst.ssh_port || 22, ssh_user: inst.ssh_user || 'root', ssh_password: '' });
+    setShowForm(true);
+  };
+
+  const submitForm = async () => {
+    setSavingInstance(true);
+    setMessage(null);
+    try {
+      if (editingId) {
+        await api.updateManagedVPS(editingId, form);
+      } else {
+        await api.createManagedVPS(form);
+      }
+      setShowForm(false);
+      setEditingId(null);
+      setForm(emptyForm);
+      await Promise.all([refreshManaged(), fetchData(true)]);
+      setMessage({ type: 'success', text: editingId ? '实例已更新' : '实例已添加' });
+    } catch (err: any) {
+      setMessage({ type: 'error', text: err.message || '保存失败' });
+    } finally {
+      setSavingInstance(false);
+    }
+  };
+
+  const removeInstance = async (inst: ManagedVPS) => {
+    if (!confirm(`确认移除 ${inst.name} (${inst.ip}) 的托管记录？\n\n手动实例会被删除；控制面导入的实例只是隐藏，不会动云端主机。`)) {
+      return;
+    }
+    try {
+      await api.deleteManagedVPS(inst.id);
+      await Promise.all([refreshManaged(), fetchData(true)]);
+      setMessage({ type: 'success', text: `已移除 ${inst.name}` });
+    } catch (err: any) {
+      setMessage({ type: 'error', text: err.message || '移除失败' });
+    }
+  };
+
+  const openImport = async () => {
+    setShowImport(true);
+    setSelectedIds([]);
+    try {
+      const res = await api.getHubCandidates();
+      setHubCandidates(res.instances || []);
+    } catch (err: any) {
+      setHubCandidates([]);
+      setMessage({ type: 'error', text: `拉取控制面实例失败: ${err.message}` });
+    }
+  };
+
+  const submitImport = async () => {
+    if (selectedIds.length === 0) return;
+    setSavingInstance(true);
+    try {
+      const res = await api.importHubVPS(selectedIds);
+      setShowImport(false);
+      setSelectedIds([]);
+      await Promise.all([refreshManaged(), fetchData(true)]);
+      setMessage({ type: 'success', text: `已导入 ${res.imported} 台实例` });
+    } catch (err: any) {
+      setMessage({ type: 'error', text: err.message || '导入失败' });
+    } finally {
+      setSavingInstance(false);
+    }
+  };
+
+  const handleRepair = async (inst: SoftwareInfo) => {
+    const targetKey = inst.ip || inst.instance_name;
+    setUpdatingNode(targetKey);
+    setMessage(null);
+    try {
+      const res = await api.repairVPS(inst.instance_id);
+      const tail = (res.output || '').trim().split('\n').slice(-2).join(' ');
+      setMessage({ type: 'success', text: `二进制修复完成: ${tail}` });
+      pushActivity({ level: 'success', source: 'VPS修复', title: '二进制修复完成', detail: `${inst.ip} ${tail}` });
+      await fetchData(true);
+    } catch (err: any) {
+      setMessage({ type: 'error', text: `修复失败: ${err.message}` });
+    } finally {
+      setUpdatingNode(null);
+    }
+  };
+
   const fetchData = async (forceRefresh: boolean = false) => {
     setLoading(true);
     try {
@@ -76,6 +193,7 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
       ]);
       setInstances(vpsData.instances || []);
       setBlockedAnalysis(analysisData.analysis || analysisData.results || []);
+      void refreshManaged();
     } catch (err: any) {
       setMessage({ type: 'error', text: err.message || '获取 VPS 运维数据失败' });
     } finally {
@@ -322,14 +440,30 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
           </p>
         </div>
 
-        <button
-          onClick={() => fetchData(true)}
-          disabled={loading}
-          className="inline-flex items-center px-3 py-1.5 text-xs font-medium rounded-lg text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 transition shadow-2xs"
-        >
-          <RotateCw className={`w-3.5 h-3.5 mr-1.5 ${loading ? 'animate-spin text-blue-600' : 'text-slate-500'}`} />
-          刷新 VPS 状态
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={openCreate}
+            className="inline-flex items-center px-3 py-1.5 text-xs font-semibold rounded-lg text-white bg-blue-600 hover:bg-blue-700 transition shadow-2xs"
+          >
+            <Plus className="w-3.5 h-3.5 mr-1.5" />
+            添加 VPS
+          </button>
+          <button
+            onClick={openImport}
+            className="inline-flex items-center px-3 py-1.5 text-xs font-medium rounded-lg text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 transition shadow-2xs"
+          >
+            <Link2 className="w-3.5 h-3.5 mr-1.5 text-slate-500" />
+            从控制面导入
+          </button>
+          <button
+            onClick={() => fetchData(true)}
+            disabled={loading}
+            className="inline-flex items-center px-3 py-1.5 text-xs font-medium rounded-lg text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 transition shadow-2xs"
+          >
+            <RotateCw className={`w-3.5 h-3.5 mr-1.5 ${loading ? 'animate-spin text-blue-600' : 'text-slate-500'}`} />
+            刷新 VPS 状态
+          </button>
+        </div>
       </div>
 
       {message && (
@@ -348,6 +482,74 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
           </button>
         </div>
       )}
+
+      {/* 托管实例清单：手动添加 / 控制面导入，可编辑与移除 */}
+      <div className="bg-white border border-slate-200 rounded-xl shadow-2xs overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+          <div className="flex items-center">
+            <Server className="w-4 h-4 mr-2 text-slate-500" />
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">托管实例清单</h3>
+            <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-2xs font-mono">{managed.length}</span>
+          </div>
+          <span className="text-2xs text-slate-400">懒猫云实例经 :3338 控制面执行，本机无需保存密码</span>
+        </div>
+
+        {managed.length === 0 ? (
+          <div className="px-4 py-6 text-center text-xs text-slate-400">
+            还没有托管实例。点击右上角「添加 VPS」手动录入，或「从控制面导入」拉取懒猫云实例。
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+              <thead className="bg-slate-50 text-slate-500 uppercase tracking-wider font-semibold">
+                <tr>
+                  <th className="px-4 py-2">名称</th>
+                  <th className="px-4 py-2">实例 ID</th>
+                  <th className="px-4 py-2">地址</th>
+                  <th className="px-4 py-2">执行通道</th>
+                  <th className="px-4 py-2">来源</th>
+                  <th className="px-4 py-2 text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 bg-white">
+                {managed.map((inst) => (
+                  <tr key={inst.id} className={inst.disabled ? 'opacity-50' : 'hover:bg-slate-50/80'}>
+                    <td className="px-4 py-2.5 font-semibold text-slate-900">{inst.name}</td>
+                    <td className="px-4 py-2.5 font-mono text-2xs text-slate-500">{inst.id}</td>
+                    <td className="px-4 py-2.5 font-mono text-slate-700">
+                      {inst.ip}{inst.ssh_port && inst.exec_mode !== 'hub' ? `:${inst.ssh_port}` : ''}
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <span className={`px-1.5 py-0.5 rounded text-2xs font-semibold border ${
+                        inst.exec_mode === 'hub' ? 'bg-indigo-50 text-indigo-700 border-indigo-200' : 'bg-slate-50 text-slate-600 border-slate-200'
+                      }`}>
+                        {inst.exec_mode === 'hub' ? 'HUB' : 'SSH'}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 text-slate-500 text-2xs">
+                      {inst.source === 'hub' ? '控制面' : '手动'}{inst.disabled ? ' · 已隐藏' : ''}
+                    </td>
+                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                      <button
+                        onClick={() => openEdit(inst)}
+                        className="inline-flex items-center px-2 py-1 text-2xs rounded border border-slate-200 text-slate-600 hover:bg-slate-50 mr-1.5"
+                      >
+                        <Pencil className="w-3 h-3 mr-1" />编辑
+                      </button>
+                      <button
+                        onClick={() => removeInstance(inst)}
+                        className="inline-flex items-center px-2 py-1 text-2xs rounded border border-red-200 text-red-600 hover:bg-red-50"
+                      >
+                        <Trash2 className="w-3 h-3 mr-1" />移除
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
 
       {/* 0. 安全升级出网冒烟测试结果卡片 (Safe Upgrade Smoke Result Drawer) */}
       {safeUpgradeResult && (
@@ -863,6 +1065,19 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
                                   快照
                                 </button>
 
+                                {/* 二进制修复：只换静态二进制，不动配置与密钥 */}
+                                {inst.deploy_mode === 'native' && inst.software_type === 'sing-box' && (
+                                  <button
+                                    onClick={() => handleRepair(inst)}
+                                    disabled={updatingNode === (inst.ip || inst.instance_name)}
+                                    title="仅替换 sing-box 静态二进制并重启，绝不重写配置或轮换密钥"
+                                    className="inline-flex items-center px-2 py-1 text-2xs font-medium rounded text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 disabled:opacity-50 transition shadow-2xs"
+                                  >
+                                    <Wrench className="w-3 h-3 mr-1 text-amber-600" />
+                                    修复二进制
+                                  </button>
+                                )}
+
                                 {/* 安全升级（带快照与冒烟自动回滚） */}
                                 <button
                                   onClick={() => handleSafeUpgrade(inst, primaryApp?.app_type, primaryApp?.container_name)}
@@ -1270,6 +1485,110 @@ export const VPSCenter: React.FC<VPSCenterProps> = ({ onOpenHealingWizard }) => 
                       开始安装
                     </>
                   )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 添加 / 编辑 VPS */}
+      {showForm && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white rounded-xl shadow-xl border border-slate-200">
+            <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900">{editingId ? '编辑 VPS' : '添加 VPS'}</h3>
+              <button onClick={() => setShowForm(false)} className="text-slate-400 hover:text-slate-600"><X className="w-4 h-4" /></button>
+            </div>
+            <div className="px-5 py-4 space-y-3">
+              <div>
+                <label className="block text-2xs font-semibold text-slate-600 mb-1">名称</label>
+                <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  placeholder="例如：东京软银-01"
+                  className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-200 focus:border-blue-400 focus:outline-none" />
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <div className="col-span-2">
+                  <label className="block text-2xs font-semibold text-slate-600 mb-1">IP / 主机名</label>
+                  <input value={form.ip} onChange={(e) => setForm({ ...form, ip: e.target.value })} placeholder="1.2.3.4"
+                    className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-200 focus:border-blue-400 focus:outline-none" />
+                </div>
+                <div>
+                  <label className="block text-2xs font-semibold text-slate-600 mb-1">SSH 端口</label>
+                  <input type="number" value={form.ssh_port} onChange={(e) => setForm({ ...form, ssh_port: Number(e.target.value) })}
+                    className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-200 focus:border-blue-400 focus:outline-none" />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-2xs font-semibold text-slate-600 mb-1">用户名</label>
+                  <input value={form.ssh_user} onChange={(e) => setForm({ ...form, ssh_user: e.target.value })}
+                    className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-200 focus:border-blue-400 focus:outline-none" />
+                </div>
+                <div>
+                  <label className="block text-2xs font-semibold text-slate-600 mb-1">
+                    密码 {editingId && <span className="text-slate-400 font-normal">(留空则不修改)</span>}
+                  </label>
+                  <input type="password" value={form.ssh_password} onChange={(e) => setForm({ ...form, ssh_password: e.target.value })}
+                    className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-200 focus:border-blue-400 focus:outline-none" />
+                </div>
+              </div>
+              <p className="text-2xs text-slate-400">懒猫云实例请用「从控制面导入」，走 hub 执行通道，无需填写密码。</p>
+            </div>
+            <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+              <button onClick={() => setShowForm(false)} className="px-3 py-1.5 text-xs rounded-lg text-slate-600 bg-white border border-slate-200 hover:bg-slate-100">取消</button>
+              <button onClick={submitForm} disabled={savingInstance || !form.name || !form.ip}
+                className="inline-flex items-center px-3 py-1.5 text-xs font-semibold rounded-lg text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50">
+                {savingInstance && <Loader2 className="w-3 h-3 mr-1 animate-spin" />}保存
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 从控制面导入 */}
+      {showImport && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-white rounded-xl shadow-xl border border-slate-200">
+            <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900">从控制面导入实例</h3>
+              <button onClick={() => setShowImport(false)} className="text-slate-400 hover:text-slate-600"><X className="w-4 h-4" /></button>
+            </div>
+            <div className="max-h-96 overflow-y-auto divide-y divide-slate-100">
+              {hubCandidates.length === 0 ? (
+                <div className="px-5 py-8 text-center text-xs text-slate-400">
+                  控制面没有返回可导入的实例（检查 :3338 连通性与 vps_hub 配置）。
+                </div>
+              ) : hubCandidates.map((cand) => {
+                const checked = selectedIds.includes(cand.id);
+                return (
+                  <label key={`${cand.provider_id}-${cand.id}`}
+                    className={`flex items-center px-5 py-3 text-xs ${cand.managed ? 'opacity-50' : 'hover:bg-slate-50 cursor-pointer'}`}>
+                    <input type="checkbox" disabled={cand.managed} checked={cand.managed || checked}
+                      onChange={(e) => setSelectedIds((prev) => e.target.checked ? [...prev, cand.id] : prev.filter((id) => id !== cand.id))}
+                      className="mr-3" />
+                    <div className="flex-1">
+                      <div className="font-semibold text-slate-900 flex items-center">
+                        {cand.name}
+                        <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-2xs font-mono">{cand.provider_id} / {cand.id}</span>
+                        {cand.category && <span className="ml-1.5 px-1.5 py-0.5 rounded bg-blue-50 text-blue-600 text-2xs">{cand.category}</span>}
+                      </div>
+                      <div className="text-2xs text-slate-400 font-mono mt-0.5">
+                        {cand.ip}{cand.ssh_port ? `:${cand.ssh_port}` : ''} · {cand.status || 'unknown'}
+                      </div>
+                    </div>
+                    {cand.managed && <span className="text-2xs text-emerald-600 font-semibold">已托管</span>}
+                  </label>
+                );
+              })}
+            </div>
+            <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-between">
+              <span className="text-2xs text-slate-500">已选 {selectedIds.length} 台</span>
+              <div className="flex gap-2">
+                <button onClick={() => setShowImport(false)} className="px-3 py-1.5 text-xs rounded-lg text-slate-600 bg-white border border-slate-200 hover:bg-slate-100">取消</button>
+                <button onClick={submitImport} disabled={savingInstance || selectedIds.length === 0}
+                  className="inline-flex items-center px-3 py-1.5 text-xs font-semibold rounded-lg text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50">
+                  {savingInstance && <Loader2 className="w-3 h-3 mr-1 animate-spin" />}导入选中
                 </button>
               </div>
             </div>

@@ -21,6 +21,8 @@ import {
   SafeUpgradeResponse,
   DeployVLESSRequest,
   DeployVLESSResponse,
+  ManagedVPS,
+  HubCandidate,
   SubscriptionInspectResponse,
   VerifySubscriptionResponse,
   TopologyOverviewResponse,
@@ -545,4 +547,37 @@ export const api = {
       body: JSON.stringify({ target }),
     });
   },
+  // ---- 托管 VPS：动态增删改 + 控制面导入 ----
+  async listManagedVPS(): Promise<{ status?: string; total: number; instances: ManagedVPS[] }> {
+    return request('/api/vps/instances');
+  },
+
+  async createManagedVPS(payload: Partial<ManagedVPS> & { ssh_password?: string }): Promise<any> {
+    return request('/api/vps/instances', { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  async updateManagedVPS(id: string, payload: Partial<ManagedVPS> & { ssh_password?: string }): Promise<any> {
+    return request(`/api/vps/instances/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) });
+  },
+
+  async deleteManagedVPS(id: string): Promise<any> {
+    return request(`/api/vps/instances/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  async getHubCandidates(): Promise<{ status?: string; total: number; instances: HubCandidate[] }> {
+    return request('/api/vps/hub/candidates');
+  },
+
+  async importHubVPS(ids: string[]): Promise<{ status?: string; imported: number }> {
+    return request('/api/vps/hub/import', { method: 'POST', body: JSON.stringify({ ids }) });
+  },
+
+  async repairVPS(vpsId: string): Promise<{ status: string; output: string }> {
+    return request('/api/vps/repair', { method: 'POST', body: JSON.stringify({ vps_id: vpsId }) });
+  },
+
+  async getHubStatus(): Promise<{ status: string; url: string; configured: boolean; last_sync?: string; last_error?: string }> {
+    return request('/api/vps/hub/status');
+  },
 };
+

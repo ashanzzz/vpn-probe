@@ -698,3 +698,32 @@ export interface SubscriptionInspectResponse {
   routing_script?: string;
   updated_at: string;
 }
+
+// ---- 托管 VPS（手动添加 / 控制面导入） ----
+export interface ManagedVPS {
+  id: string;
+  name: string;
+  ip: string;
+  ssh_port: number;
+  ssh_user: string;
+  provider_id?: string;
+  category?: string;
+  exec_mode?: string;
+  source?: string;
+  status?: string;
+  region?: string;
+  is_nat?: boolean;
+  disabled?: boolean;
+}
+
+export interface HubCandidate {
+  provider_id: string;
+  id: string;
+  name: string;
+  ip: string;
+  ssh_port: number;
+  category?: string;
+  region?: string;
+  status?: string;
+  managed: boolean;
+}

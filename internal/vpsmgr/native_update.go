@@ -107,6 +107,11 @@ func (d *Detector) DetectRuntime(inst *VPSInstance) (NativeRuntime, error) {
 // RepairSoftware 只修复二进制，绝不重渲染配置、绝不轮换 UUID/Reality 密钥。
 // 典型场景：升级误装了 glibc 构建到 musl 主机，二进制 exec 报 "not found"。
 func (m *Manager) RepairSoftware(ctx context.Context, vpsID string) (string, error) {
+	return m.RepairSoftwareWithVersion(ctx, vpsID, "")
+}
+
+// RepairSoftwareWithVersion 允许运维显式指定版本（GitHub 不可达时的兜底入口）。
+func (m *Manager) RepairSoftwareWithVersion(ctx context.Context, vpsID, version string) (string, error) {
 	inst := m.findInstance(vpsID)
 	if inst == nil {
 		return "", fmt.Errorf("VPS instance %q not found (use instance id when IP is shared)", vpsID)
@@ -126,12 +131,13 @@ func (m *Manager) RepairSoftware(ctx context.Context, vpsID string) (string, err
 		return "", fmt.Errorf("binary repair is implemented for OpenRC hosts, got init=%s", rt.Init)
 	}
 
-	ver := info.LatestVersion
-	if ver == "" || ver == "unknown" {
-		ver = info.CurrentVersion
-	}
-	if ver == "" || ver == "unknown" {
-		return "", fmt.Errorf("cannot determine target version for %s", inst.IP)
+	ver := strings.TrimSpace(version)
+	if ver == "" {
+		resolved, verErr := m.resolveTargetVersion(ctx, info)
+		if verErr != nil || resolved == "" {
+			return "", fmt.Errorf("cannot determine target version for %s: %v", inst.IP, verErr)
+		}
+		ver = resolved
 	}
 	port := 30021
 	if len(info.ActivePorts) > 0 {

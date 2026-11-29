@@ -958,12 +958,9 @@ fi`, cName, cName, cName, cName, cName, cName, cName, cName, cName, cName, cName
 		case "sing-box":
 			if rt.Init == "openrc" {
 				// Alpine/musl：只认官方静态 tar.gz，绝不走 deb-install.sh
-				ver := softInfo.LatestVersion
-				if ver == "" || ver == "unknown" {
-					ver = softInfo.CurrentVersion
-				}
-				if ver == "" || ver == "unknown" {
-					return "", fmt.Errorf("cannot determine target sing-box version on %s", inst.IP)
+				ver, verErr := m.resolveTargetVersion(ctx, softInfo)
+				if verErr != nil || ver == "" {
+					return "", fmt.Errorf("cannot determine target sing-box version on %s: %v", inst.IP, verErr)
 				}
 				port := 30021
 				if len(softInfo.ActivePorts) > 0 {

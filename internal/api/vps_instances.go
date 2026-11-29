@@ -123,12 +123,13 @@ func (s *APIServer) handleVPSRepair(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "vps manager not initialized"})
 	}
 	var req struct {
-		VPSID string `json:"vps_id"`
+		VPSID   string `json:"vps_id"`
+		Version string `json:"version"`
 	}
 	if err := c.BodyParser(&req); err != nil || req.VPSID == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "vps_id is required"})
 	}
-	out, err := s.vpsMgr.RepairSoftware(c.Context(), req.VPSID)
+	out, err := s.vpsMgr.RepairSoftwareWithVersion(c.Context(), req.VPSID, req.Version)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error(), "output": out})
 	}

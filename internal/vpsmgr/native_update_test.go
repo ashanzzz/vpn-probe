@@ -97,3 +97,16 @@ func TestUpdateSoftware_OpenRCUsesStaticTarball(t *testing.T) {
 		t.Fatalf("Alpine update must restart via OpenRC: %s", script)
 	}
 }
+
+func TestVersionFromReleaseURL(t *testing.T) {
+	cases := map[string]string{
+		"https://github.com/SagerNet/sing-box/releases/tag/v1.12.8":  "1.12.8",
+		"https://github.com/SagerNet/sing-box/releases/tag/v1.11.15": "1.11.15",
+		"https://github.com/SagerNet/sing-box/releases":              "",
+	}
+	for in, want := range cases {
+		if got := versionFromReleaseURL(in); got != want {
+			t.Errorf("versionFromReleaseURL(%q)=%q want %q", in, got, want)
+		}
+	}
+}

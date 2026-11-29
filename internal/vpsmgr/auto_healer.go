@@ -2,6 +2,7 @@ package vpsmgr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -615,9 +617,34 @@ func atomicWriteFile(filename string, data []byte, perm os.FileMode) error {
 	}
 
 	if err := os.Rename(tmpName, filename); err != nil {
+		// bind mount 的单文件（容器里 /app/config.yaml 就是这种）无法被 rename 覆盖，
+		// 会返回 EBUSY/EXDEV。此时退化为就地覆盖写：先截断再写入并 fsync，
+		// 保证配置至少能落盘；真正做到原子性的前提是目标所在目录可 rename。
+		if errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.EXDEV) {
+			if werr := writeInPlace(filename, data, perm); werr != nil {
+				return fmt.Errorf("rename blocked (%v) and in-place write failed: %w", err, werr)
+			}
+			return nil
+		}
 		return fmt.Errorf("rename temp file to %s: %w", filename, err)
 	}
 
+	return nil
+}
+
+// writeInPlace 就地覆盖写（用于 bind mount 的单文件，无法 rename 替换）。
+func writeInPlace(filename string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(filename, os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
 	return nil
 }
 

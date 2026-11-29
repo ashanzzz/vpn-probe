@@ -90,6 +90,7 @@ type SoftwareInfo struct {
 	HasUpdate      bool              `json:"has_update"`
 	ActivePorts    []int             `json:"active_ports"`
 	Status         string            `json:"status"` // "running" | "stopped" | "not_installed" | "unreachable"
+	InitSystem     string            `json:"init_system,omitempty"` // "openrc" | "systemd" | "unknown"
 	ErrorMessage   string            `json:"error_message,omitempty"`
 	LastCheckedAt  string            `json:"last_checked_at"`
 	Backups        []*BackupSnapshot `json:"backups,omitempty"`

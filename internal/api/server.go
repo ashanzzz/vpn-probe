@@ -1423,6 +1423,7 @@ func (s *APIServer) setupRoutes() {
 	s.app.Get("/api/vps/backups/:vps_id", s.handleVPSListBackups)
 	s.app.Post("/api/vps/restore", s.handleVPSRestore)
 	s.app.Post("/api/vps/upgrade/safe", s.handleVPSSafeUpgrade)
+	s.app.Post("/api/vps/repair", s.handleVPSRepair)
 
 	// 8. 挂载 React 前端单页应用静态资源 (支持 //go:embed 编译内嵌与 SPA 回退)
 	subFS, err := fs.Sub(web.DistFS, "dist")

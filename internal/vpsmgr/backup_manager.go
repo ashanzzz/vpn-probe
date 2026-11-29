@@ -35,7 +35,7 @@ func resolveBackupPaths(softInfo *SoftwareInfo) (backupDir, activeFile, fileExt 
 				activeFile = softInfo.ConfigPath
 			}
 			backupDir = path.Join(path.Dir(activeFile), "backups")
-			restartCmd = "rc-service sing-box restart 2>/dev/null || systemctl restart sing-box 2>/dev/null || service sing-box restart 2>/dev/null"
+			restartCmd = restartCommandFor(softInfo.InitSystem, "sing-box")
 			return backupDir, activeFile, ".json", false, restartCmd, nil
 		} else if softInfo.SoftwareType == "xray" {
 			activeFile = "/etc/xray/config.json"
@@ -43,7 +43,7 @@ func resolveBackupPaths(softInfo *SoftwareInfo) (backupDir, activeFile, fileExt 
 				activeFile = softInfo.ConfigPath
 			}
 			backupDir = path.Join(path.Dir(activeFile), "backups")
-			restartCmd = "rc-service xray restart 2>/dev/null || systemctl restart xray 2>/dev/null || service xray restart 2>/dev/null"
+			restartCmd = restartCommandFor(softInfo.InitSystem, "xray")
 			return backupDir, activeFile, ".json", false, restartCmd, nil
 		} else if softInfo.SoftwareType == "3x-ui" {
 			activeFile = "/etc/x-ui/x-ui.db"
@@ -51,7 +51,7 @@ func resolveBackupPaths(softInfo *SoftwareInfo) (backupDir, activeFile, fileExt 
 				activeFile = softInfo.ConfigPath
 			}
 			backupDir = path.Join(path.Dir(activeFile), "backups")
-			restartCmd = "rc-service x-ui restart 2>/dev/null || systemctl restart x-ui 2>/dev/null || service x-ui restart 2>/dev/null"
+			restartCmd = restartCommandFor(softInfo.InitSystem, "x-ui")
 			return backupDir, activeFile, ".db", true, restartCmd, nil
 		}
 	}

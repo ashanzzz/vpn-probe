@@ -190,6 +190,12 @@ func TestManager_UpdateSoftware_Native(t *testing.T) {
 		if strings.Contains(cmd, "docker ps") {
 			return "/usr/bin/sing-box\n", nil
 		}
+		if strings.Contains(cmd, "echo INIT=") {
+			return "INIT=systemd\nARCH=x86_64\nOS=ubuntu\n", nil
+		}
+		if strings.Contains(cmd, "sing-box version") {
+			return "sing-box version 1.12.3\n", nil
+		}
 		return "", nil
 	})
 	m.SetDetectorForTest(det)

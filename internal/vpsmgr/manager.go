@@ -953,25 +953,33 @@ fi`, cName, cName, cName, cName, cName, cName, cName, cName, cName, cName, cName
 				cName)
 		}
 	} else if softInfo.DeployMode == "native" {
-		if softInfo.SoftwareType == "sing-box" {
-			updateCmd = "if command -v rc-service >/dev/null 2>&1; then " +
-				"ARCH=$(uname -m); DL_ARCH=amd64; [ \"$ARCH\" = \"aarch64\" ] && DL_ARCH=arm64; " +
-				"VER=$(wget -qO- https://api.github.com/repos/SagerNet/sing-box/releases/latest | sed -n 's/.*\"tag_name\": *\"v\\([^\"]*\\)\".*/\\1/p' | head -n1); " +
-				"[ -n \"$VER\" ] || VER=1.11.15; " +
-				"rm -rf /tmp/sb-upd && mkdir -p /tmp/sb-upd && wget -q -O /tmp/sb-upd/sb.tar.gz \"https://github.com/SagerNet/sing-box/releases/download/v${VER}/sing-box-${VER}-linux-${DL_ARCH}.tar.gz\" && " +
-				"tar -xzf /tmp/sb-upd/sb.tar.gz -C /tmp/sb-upd && cp \"$(find /tmp/sb-upd -type f -name sing-box | head -n1)\" /usr/local/bin/sing-box && chmod +x /usr/local/bin/sing-box && rm -rf /tmp/sb-upd && " +
-				"rc-service sing-box restart; " +
-				"else " +
-				"bash -c \"$(curl -fsSL https://sing-box.app/deb-install.sh)\" 2>/dev/null || " +
-				"bash -c \"$(curl -fsSL https://raw.githubusercontent.com/SagerNet/sing-box/main/install.sh)\" 2>/dev/null; " +
-				"systemctl restart sing-box 2>/dev/null || service sing-box restart 2>/dev/null; fi"
-		} else if softInfo.SoftwareType == "3x-ui" {
-			updateCmd = "x-ui update 2>/dev/null || bash <(curl -Ls https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh) 2>/dev/null; " +
-				"systemctl restart x-ui 2>/dev/null || service x-ui restart 2>/dev/null"
-		} else if softInfo.SoftwareType == "xray" {
-			updateCmd = "bash -c \"$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)\" @ install 2>/dev/null; " +
-				"systemctl restart xray 2>/dev/null || service xray restart 2>/dev/null"
-		} else {
+		rt, _ := m.detector.DetectRuntime(inst)
+		switch softInfo.SoftwareType {
+		case "sing-box":
+			if rt.Init == "openrc" {
+				// Alpine/musl：只认官方静态 tar.gz，绝不走 deb-install.sh
+				ver := softInfo.LatestVersion
+				if ver == "" || ver == "unknown" {
+					ver = softInfo.CurrentVersion
+				}
+				if ver == "" || ver == "unknown" {
+					return "", fmt.Errorf("cannot determine target sing-box version on %s", inst.IP)
+				}
+				port := 30021
+				if len(softInfo.ActivePorts) > 0 {
+					port = softInfo.ActivePorts[0]
+				}
+				updateCmd = NativeUpdateScript(ver, rt.Arch, port)
+			} else {
+				updateCmd = "bash -c \"$(curl -fsSL https://raw.githubusercontent.com/SagerNet/sing-box/main/install.sh)\" 2>/dev/null || true; " +
+					restartCommandFor(rt.Init, "sing-box")
+			}
+		case "3x-ui":
+			updateCmd = "x-ui update 2>/dev/null || true; " + restartCommandFor(rt.Init, "x-ui")
+		case "xray":
+			updateCmd = "bash -c \"$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)\" @ install 2>/dev/null || true; " +
+				restartCommandFor(rt.Init, "xray")
+		default:
 			return "", fmt.Errorf("unsupported native software type: %s", softInfo.SoftwareType)
 		}
 	} else {

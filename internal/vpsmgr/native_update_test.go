@@ -1,6 +1,7 @@
 package vpsmgr
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -52,5 +53,47 @@ func TestRepairScript_DoesNotTouchConfig(t *testing.T) {
 		if strings.Contains(s, forbidden) {
 			t.Fatalf("repair script must not rewrite config, found %q", forbidden)
 		}
+	}
+}
+
+// Alpine 主机上的 native 升级必须落到静态 tarball 脚本，而不是 deb-install.sh。
+func TestUpdateSoftware_OpenRCUsesStaticTarball(t *testing.T) {
+	m := NewManager(nil, nil, "")
+	var cmds []string
+	det := NewDetector(nil)
+	det.SetSSHRunner(func(inst *VPSInstance, cmd string) (string, error) {
+		cmds = append(cmds, cmd)
+		switch {
+		case strings.Contains(cmd, "docker ps"):
+			return "/usr/bin/sing-box\n", nil
+		case strings.Contains(cmd, "echo INIT="):
+			return "INIT=openrc\nARCH=x86_64\nOS=alpine\n", nil
+		case strings.Contains(cmd, "sing-box version"):
+			return "sing-box version 1.12.3\n", nil
+		case strings.Contains(cmd, "rc-service sing-box status"):
+			return " * status: started\n", nil
+		}
+		return "", nil
+	})
+	m.SetDetectorForTest(det)
+	m.SetInstancesForTest([]*VPSInstance{{ID: "10674", Name: "HKG", IP: "216.236.60.76", ProviderID: "acck", SSHPort: 22}})
+
+	if _, err := m.UpdateSoftware(context.Background(), "10674"); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	var script string
+	for _, c := range cmds {
+		if strings.Contains(c, "sing-box.prev") {
+			script = c
+		}
+		if strings.Contains(c, "deb-install.sh") {
+			t.Fatalf("deb-install.sh must never run on Alpine: %s", c)
+		}
+	}
+	if script == "" {
+		t.Fatalf("static tarball update script was not executed, cmds=%v", cmds)
+	}
+	if !strings.Contains(script, "rc-service sing-box restart") {
+		t.Fatalf("Alpine update must restart via OpenRC: %s", script)
 	}
 }

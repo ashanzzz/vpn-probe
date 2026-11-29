@@ -266,6 +266,9 @@ func (d *Detector) InspectVPS(ctx context.Context, inst *VPSInstance) *SoftwareI
 		if svcOut, _ := d.RunSSH(inst, svcCmd); serviceRunningFromStatus(svcOut) {
 			info.Status = "running"
 		}
+		if rt, err := d.DetectRuntime(inst); err == nil {
+			info.InitSystem = rt.Init
+		}
 	}
 
 	// 6. 对比 GitHub 最新版本（限制 3s 子超时，避免 GitHub 网络抖动拖垮整体探查）

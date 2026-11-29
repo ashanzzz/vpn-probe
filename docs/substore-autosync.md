@@ -91,3 +91,16 @@ RESULT: PASS
 
 建议每 6 小时对齐一次端口、每天凌晨跑一次 `--egress` 自检。
 低频即可，脚本本身只发几个只读请求。
+
+## 附：懒猫云实例分类（家宽 vs 线路机）
+
+判断依据只看控制面返回的 `category`，不看实例名里的营销词：
+
+- `固定出口` / `线路机` / `transit` → 线路机，可部署 sing-box、可做端口自愈
+- `全球家宽` / `家宽` / `residential` → 家宽网关，只允许通过 `egress-subscriptions` 消费出口
+- 分类缺失时才退化为名字匹配，且只认「全球家宽/家宽/residential」
+
+踩过的坑：早期把「大杯」当作家宽特征，于是 `HKG3大杯0.1折`（10919，HKG-Premium
+固定出口）被误判成家宽网关，UI 显示「全球家宽·禁止部署线路机」，部署被
+`ensureTransitManageable` 直接拒绝。现在「大杯」已从特征词里移除，并由
+`TestIsLazyCatResidential_RealInstances` 覆盖 11433 / 10919 / 10674 三台真实实例。

@@ -118,3 +118,33 @@ func TestSaveConfigAtomicAndBackup(t *testing.T) {
 		t.Errorf("expected backup file %s to exist", bakPath)
 	}
 }
+
+// 同宿主多实例（懒猫 HKG #10674/#10919）URL 端口写错时必须被抓出来，
+// 否则握手会打到兄弟实例上、报成 REALITY 公钥校验失败，被误诊为密钥损坏。
+func TestCheckPortDrift(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Monitor.Nodes = []MonitoredNode{
+		{
+			Name:       "HK-HKG3-NAT",
+			URL:        "vless://uuid-1@216.236.60.76:25562?security=reality&type=tcp#HK-HKG3-NAT",
+			PublicPort: 25562,
+		},
+		{
+			Name:       "HK-HKG3-NAT-919",
+			URL:        "vless://uuid-2@216.236.60.76:25562?security=reality&type=tcp#HK-HKG3-NAT-919",
+			PublicPort: 58640,
+		},
+		{
+			Name: "JP-ACCK-SB",
+			URL:  "vless://uuid-3@45.192.242.72:24444?security=reality&type=tcp#JP-ACCK-SB",
+		},
+	}
+
+	drift := cfg.CheckPortDrift()
+	if len(drift) != 1 {
+		t.Fatalf("expected exactly 1 drift, got %d: %+v", len(drift), drift)
+	}
+	if drift[0].Name != "HK-HKG3-NAT-919" || drift[0].URLPort != 25562 || drift[0].PublicPort != 58640 {
+		t.Errorf("unexpected drift entry: %+v", drift[0])
+	}
+}

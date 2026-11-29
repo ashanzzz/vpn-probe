@@ -2,9 +2,11 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 
 	"gopkg.in/yaml.v3"
 )
@@ -265,7 +267,46 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.Monitor.ResidentialSource.CachePath = env
 	}
 
+	// 校验 monitor.nodes 的端口自洽性
+	for _, d := range cfg.CheckPortDrift() {
+		fmt.Fprintf(os.Stderr, "[CONFIG-DRIFT] node %q 的 URL 端口 %d 与声明的 public_port %d 不一致，"+
+			"同宿主多实例场景下会打到兄弟实例上并报 REALITY 认证失败\n", d.Name, d.URLPort, d.PublicPort)
+	}
+
 	return cfg, nil
+}
+
+// PortDrift 描述 monitor.nodes 中 URL 端口与 public_port 声明不一致的节点。
+type PortDrift struct {
+	Name       string
+	URLPort    int
+	PublicPort int
+}
+
+// CheckPortDrift 校验 monitor.nodes 的端口自洽性。
+// 懒猫云同一台 NAT 主机上可以挂多台实例（HKG 就是 #10674 + #10919，端口 25562 / 58640）：
+// URL 里的端口一旦写成兄弟实例的端口，握手会打到对方的 Reality 服务并返回
+// REALITY authentication failed，看起来像「公钥/ShortID 坏了」而不是「端口写错了」，
+// 极易误诊。因此加载配置时做硬校验，交给调用方大声告警。
+func (c *Config) CheckPortDrift() []PortDrift {
+	var out []PortDrift
+	for _, n := range c.Monitor.Nodes {
+		if n.PublicPort <= 0 {
+			continue
+		}
+		u, err := url.Parse(n.URL)
+		if err != nil {
+			continue
+		}
+		p, err := strconv.Atoi(u.Port())
+		if err != nil {
+			continue
+		}
+		if p != n.PublicPort {
+			out = append(out, PortDrift{Name: n.Name, URLPort: p, PublicPort: n.PublicPort})
+		}
+	}
+	return out
 }
 
 // SaveConfig 将配置写回持久化文件 (供动态修改 SubStore、节点与监控参数使用)

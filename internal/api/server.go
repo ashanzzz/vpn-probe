@@ -31,21 +31,22 @@ import (
 	"vpn-probe/internal/speedtest"
 	"vpn-probe/internal/store"
 	"vpn-probe/internal/substore"
+	"vpn-probe/internal/version"
 	"vpn-probe/internal/vpsmgr"
 	"vpn-probe/web"
 )
 
 type APIServer struct {
-	app            *fiber.App
-	cfg            *config.Config
-	configPath     string
-	engine         *probe.Engine
-	store          *store.Store
-	substoreClient *substore.Client
-	snapshotMgr    *substore.SnapshotManager
-	mcpServer      *mcp.MCPServer
-	scheduler      *monitor.Scheduler
-	rulesMgr       *rules.Manager
+	app              *fiber.App
+	cfg              *config.Config
+	configPath       string
+	engine           *probe.Engine
+	store            *store.Store
+	substoreClient   *substore.Client
+	snapshotMgr      *substore.SnapshotManager
+	mcpServer        *mcp.MCPServer
+	scheduler        *monitor.Scheduler
+	rulesMgr         *rules.Manager
 	vpsMgr           *vpsmgr.Manager
 	orchestrator     *monitor.Orchestrator
 	policyPublisher  *publish.Manager
@@ -137,6 +138,7 @@ func NewAPIServer(
 		"/favicon.ico":           true,
 		"/rules/custom_patch.js": true,
 		"/rules/convert.js":      true,
+		"/api/version":           true,
 	}
 	app.Use(NewAuthMiddleware(AuthConfig{
 		AuthToken:  cfg.Server.AuthToken,
@@ -199,7 +201,13 @@ func NewAPIServer(
 func (s *APIServer) setupRoutes() {
 	// 基础探针
 	s.app.Get("/health", func(c *fiber.Ctx) error {
-		return c.JSON(fiber.Map{"status": "ok", "service": "vpn-probe"})
+		return c.JSON(fiber.Map{"status": "ok", "service": "vpn-probe",
+			"version": version.Version, "commit": version.Commit})
+	})
+
+	// 版本信息（免鉴权：仅暴露版本号与提交，不含任何配置）
+	s.app.Get("/api/version", func(c *fiber.Ctx) error {
+		return c.JSON(version.Info())
 	})
 
 	// 1. 批量检测 API (REST)
@@ -503,9 +511,9 @@ func (s *APIServer) setupRoutes() {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
 		return c.JSON(fiber.Map{
-			"status": "ok",
+			"status":  "ok",
 			"message": "SubStore topology successfully reconciled and organized",
-			"audit": audit,
+			"audit":   audit,
 		})
 	})
 
@@ -755,11 +763,11 @@ func (s *APIServer) setupRoutes() {
 
 		customlog.Audit("delete_external_source", c.IP(), target, "success", fmt.Sprintf("Removed source: %s (purge=%v)", target, purge))
 		return c.JSON(fiber.Map{
-			"status":                "ok",
-			"deleted":               target,
-			"purge":                 purge,
+			"status":               "ok",
+			"deleted":              target,
+			"purge":                purge,
 			"purged_from_substore": purge,
-			"sources":               s.substoreClient.GetExternalSources(),
+			"sources":              s.substoreClient.GetExternalSources(),
 		})
 	})
 
@@ -2054,22 +2062,22 @@ func (s *APIServer) handleVerifySubscription(c *fiber.Ctx) error {
 		audit.TotalGroups, selfNodesCount, selfNodesOnlineCount, selfNodesResidentialChainedCount)
 
 	return c.JSON(fiber.Map{
-		"file_name":                       fileName,
-		"valid":                           audit.Valid,
-		"total_proxies":                   audit.TotalProxies,
-		"total_groups":                    audit.TotalGroups,
-		"group_counts":                    audit.GroupCounts,
-		"dangling_references":             audit.DanglingReferences,
-		"domains_check":                   domainsCheck,
-		"all_domains_reachable":           allDomainsReachable,
-		"self_nodes":                      selfNodes,
-		"self_nodes_count":                selfNodesCount,
-		"self_nodes_online":               selfNodesOnlineCount,
-		"self_nodes_residential_chained":  selfNodesResidentialChainedCount,
-		"self_nodes_healthy":              selfNodesHealthy,
-		"external_nodes_skipped":          "外部连接已按规则跳过检测，仅检测自有节点",
-		"composite_valid":                 compositeValid,
-		"summary":                         summary,
+		"file_name":                      fileName,
+		"valid":                          audit.Valid,
+		"total_proxies":                  audit.TotalProxies,
+		"total_groups":                   audit.TotalGroups,
+		"group_counts":                   audit.GroupCounts,
+		"dangling_references":            audit.DanglingReferences,
+		"domains_check":                  domainsCheck,
+		"all_domains_reachable":          allDomainsReachable,
+		"self_nodes":                     selfNodes,
+		"self_nodes_count":               selfNodesCount,
+		"self_nodes_online":              selfNodesOnlineCount,
+		"self_nodes_residential_chained": selfNodesResidentialChainedCount,
+		"self_nodes_healthy":             selfNodesHealthy,
+		"external_nodes_skipped":         "外部连接已按规则跳过检测，仅检测自有节点",
+		"composite_valid":                compositeValid,
+		"summary":                        summary,
 	})
 }
 

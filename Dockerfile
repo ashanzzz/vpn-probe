@@ -19,7 +19,16 @@ RUN go mod download
 COPY . .
 # 注入前端构建产物至 web/dist
 COPY --from=web-builder /web/dist ./web/dist
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /app/vpn-probe ./cmd/vpn-probe
+# 版本元数据由 CI 通过 build-arg 注入（本地构建保持 dev/none/unknown）
+ARG VERSION=dev
+ARG COMMIT=none
+ARG BUILD_TIME=unknown
+RUN CGO_ENABLED=0 go build \
+    -ldflags="-s -w \
+      -X vpn-probe/internal/version.Version=${VERSION} \
+      -X vpn-probe/internal/version.Commit=${COMMIT} \
+      -X vpn-probe/internal/version.BuildTime=${BUILD_TIME}" \
+    -o /app/vpn-probe ./cmd/vpn-probe
 
 # 阶段 3: 最小生产运行容器 (非 root 用户运行)
 FROM alpine:3.20

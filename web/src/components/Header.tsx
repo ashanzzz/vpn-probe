@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   Wrench,
@@ -10,6 +10,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { WorkspaceTab, useFeedback } from '../context/FeedbackContext';
+import { getVersion } from '../api/client';
 
 export type TabType = WorkspaceTab;
 
@@ -27,6 +28,15 @@ export const Header: React.FC<HeaderProps> = ({
   isInspecting,
 }) => {
   const { consoleOpen, setConsoleOpen, unreadErrors, logs } = useFeedback();
+  const [buildVersion, setBuildVersion] = useState('');
+
+  useEffect(() => {
+    let alive = true;
+    getVersion()
+      .then((v) => { if (alive) setBuildVersion(v.version || ''); })
+      .catch(() => { /* 版本信息缺失不影响主界面 */ });
+    return () => { alive = false; };
+  }, []);
 
   const tabs: Array<{ id: TabType; label: string; icon: React.FC<{ className?: string }> }> = [
     { id: 'overview', label: '节点与拓扑总览', icon: Activity },
@@ -46,6 +56,14 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
             <div className="flex items-center space-x-2">
               <span className="font-bold text-slate-900 text-base tracking-tight">vpn-probe</span>
+              {buildVersion && (
+                <span
+                  className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 border border-slate-200 text-[10px] font-mono leading-none"
+                  title="构建版本"
+                >
+                  {buildVersion}
+                </span>
+              )}
               {isInspecting ? (
                 <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-50 text-blue-700 border border-blue-200">
                   <span className="w-1.5 h-1.5 mr-1.5 rounded-full bg-blue-500 animate-ping" />

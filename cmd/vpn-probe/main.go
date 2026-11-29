@@ -23,6 +23,7 @@ import (
 	"vpn-probe/internal/rules"
 	"vpn-probe/internal/store"
 	"vpn-probe/internal/substore"
+	"vpn-probe/internal/version"
 	"vpn-probe/internal/vpsmgr"
 )
 
@@ -41,18 +42,22 @@ func main() {
 		runMCPStdio(os.Args[2:])
 	case "probe":
 		runProbeCLI(os.Args[2:])
+	case "version", "-v", "--version":
+		fmt.Println(version.String())
 	default:
 		printUsage()
 	}
 }
 
 func printUsage() {
+	fmt.Printf("vpn-probe %s\n\n", version.Version)
 	fmt.Print(`vpn-probe: 代理链接检测、送中研判、MCP 与 SubStore 4分组自愈系统
 
 用法:
   vpn-probe server [--config path]        启动 REST API 与远程 MCP SSE 网关
   vpn-probe mcp [--config path]           启动 本地标准输入输出(stdio) MCP Server
   vpn-probe probe [--self] <proxy_link>   命令行快速单测一条链接
+  vpn-probe version                       打印版本/提交/构建时间
 `)
 }
 

@@ -42,6 +42,17 @@ export function removeStoredToken(): void {
   localStorage.removeItem(TOKEN_KEY);
 }
 
+export interface BuildVersionInfo {
+  service: string;
+  version: string;
+  commit: string;
+  build_time: string;
+}
+
+export async function getVersion(): Promise<BuildVersionInfo> {
+  return request<BuildVersionInfo>('/api/version');
+}
+
 interface RequestOptions extends RequestInit {
   reveal?: boolean;
 }

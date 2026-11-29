@@ -49,6 +49,14 @@ type Manager struct {
 	probeMu           sync.RWMutex
 	onNodeAdded       func(node config.MonitoredNode)
 	substoreSmokeFunc func(ctx context.Context) error
+
+	// 托管即自动上线（默认开启，vps_hub.disable_auto_provision=true 可关闭）
+	autoProvisionDisabled bool
+	autoProvisionMu       sync.Mutex
+	autoProvisionInflight map[string]bool
+	autoProvisionLastTry  map[string]time.Time
+	// 可注入的部署函数，便于单测不触达真实机器
+	autoProvisionFn func(ctx context.Context, vpsID string) (*DeployVLESSResponse, error)
 }
 
 // SetSubStoreSmokeFunc 注册 Sub-Store 升级后的真实健康校验函数。
@@ -213,6 +221,12 @@ func NewManager(cfg *config.Config, sc *substore.Client, configPath string) *Man
 			return hubClient.Exec(ctx, instanceID, cmd, timeout)
 		})
 		go m.refreshFromVPSHub()
+	}
+
+	m.autoProvisionInflight = make(map[string]bool)
+	m.autoProvisionLastTry = make(map[string]time.Time)
+	if cfg != nil {
+		m.autoProvisionDisabled = cfg.VPSHub.DisableAutoProvision
 	}
 
 	return m
@@ -474,7 +488,9 @@ func (m *Manager) RefreshVPSInstances(ctx context.Context) []*SoftwareInfo {
 	}
 	boundedCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	return m.inspectAndCacheVPS(boundedCtx)
+	infos := m.inspectAndCacheVPS(boundedCtx)
+	m.maybeAutoProvision(infos)
+	return infos
 }
 
 func (m *Manager) inspectAndCacheVPS(ctx context.Context) []*SoftwareInfo {

@@ -24,6 +24,10 @@ type VPSHubConfig struct {
 	URL      string `yaml:"url" json:"url"`
 	Username string `yaml:"username" json:"username"`
 	Password string `yaml:"password" json:"password"`
+	// DisableAutoProvision 关闭「托管即自动上线」：默认 false（开启）。
+	// 开启后，懒猫云固定出口实例一旦被纳管且未安装 sing-box，
+	// 会自动完成 安装 -> NAT 端口映射 -> VLESS 链接 -> 冒烟 -> 写 config/Sub-Store。
+	DisableAutoProvision bool `yaml:"disable_auto_provision,omitempty" json:"disable_auto_provision,omitempty"`
 }
 
 type VPSInstanceConfig struct {
@@ -60,14 +64,14 @@ type ResidentialSourceConfig struct {
 }
 
 type MonitorConfig struct {
-	Enabled              bool                    `yaml:"enabled"`
-	HealthCheckInterval  string                  `yaml:"health_check_interval"`  // e.g. "2m" (常规在线与延迟)
-	GFWCheckInterval     string                  `yaml:"gfw_check_interval"`     // e.g. "15m" (送中检测)
-	SplitCheckInterval   string                  `yaml:"split_check_interval"`   // e.g. "30m" (ChatGPT/Claude分流探测)
-	AutoSyncSubStore     bool                    `yaml:"auto_sync_substore"`
-	Nodes                []MonitoredNode         `yaml:"nodes"`
-	ResidentialNodes     []MonitoredNode         `yaml:"residential_nodes,omitempty" json:"residential_nodes,omitempty"`
-	ResidentialSource    ResidentialSourceConfig `yaml:"residential_source,omitempty" json:"residential_source,omitempty"`
+	Enabled             bool                    `yaml:"enabled"`
+	HealthCheckInterval string                  `yaml:"health_check_interval"` // e.g. "2m" (常规在线与延迟)
+	GFWCheckInterval    string                  `yaml:"gfw_check_interval"`    // e.g. "15m" (送中检测)
+	SplitCheckInterval  string                  `yaml:"split_check_interval"`  // e.g. "30m" (ChatGPT/Claude分流探测)
+	AutoSyncSubStore    bool                    `yaml:"auto_sync_substore"`
+	Nodes               []MonitoredNode         `yaml:"nodes"`
+	ResidentialNodes    []MonitoredNode         `yaml:"residential_nodes,omitempty" json:"residential_nodes,omitempty"`
+	ResidentialSource   ResidentialSourceConfig `yaml:"residential_source,omitempty" json:"residential_source,omitempty"`
 }
 
 type LogConfig struct {
@@ -78,24 +82,24 @@ type LogConfig struct {
 type ServerConfig struct {
 	Port         int    `yaml:"port"`
 	Host         string `yaml:"host"`
-	AuthToken    string `yaml:"auth_token"`               // 默认主 Token (写/操作权限)
-	ReadToken    string `yaml:"read_token,omitempty"`     // 只读订阅拉取 Token
-	AdminToken   string `yaml:"admin_token,omitempty"`    // 管理员超级权限 Token (为空时回退至 AuthToken)
+	AuthToken    string `yaml:"auth_token"`            // 默认主 Token (写/操作权限)
+	ReadToken    string `yaml:"read_token,omitempty"`  // 只读订阅拉取 Token
+	AdminToken   string `yaml:"admin_token,omitempty"` // 管理员超级权限 Token (为空时回退至 AuthToken)
 	AllowOrigins string `yaml:"allow_origins,omitempty"`
 }
 
 type SubStoreConfig struct {
-	Enabled  bool   `yaml:"enabled"`
-	URL      string `yaml:"url"`      // e.g. "https://sub.example.com"
-	Username string `yaml:"username"` // SubStore HTTP Basic Auth Username
+	Enabled     bool   `yaml:"enabled"`
+	URL         string `yaml:"url"`          // e.g. "https://sub.example.com"
+	Username    string `yaml:"username"`     // SubStore HTTP Basic Auth Username
 	Password    string `yaml:"password"`     // SubStore HTTP Basic Auth Password
 	Token       string `yaml:"token"`        // SubStore API Token
 	FallbackURL string `yaml:"fallback_url"` // 可选直连兜底端点 (默认 http://156.231.113.91:3001)
 
 	// 动态全周期解耦架构字段 (Issue #18)
-	ExternalSources []string `yaml:"external_sources"` // 动态外部机场订阅列表 (如 ["蜂窝云"])
-	Domains         []string `yaml:"domains"`          // 域名列表
-	ShareToken      string   `yaml:"share_token"`      // 分享 Token (由 config.yaml / VPN_PROBE_SHARE_TOKEN 注入)
+	ExternalSources []string `yaml:"external_sources"`                                       // 动态外部机场订阅列表 (如 ["蜂窝云"])
+	Domains         []string `yaml:"domains"`                                                // 域名列表
+	ShareToken      string   `yaml:"share_token"`                                            // 分享 Token (由 config.yaml / VPN_PROBE_SHARE_TOKEN 注入)
 	SelfSubName     string   `yaml:"self_sub_name,omitempty" json:"self_sub_name,omitempty"` // 主自建订阅名称 (默认 "ashan's vps")
 
 	// 四大分组对应的 SubStore 订阅或集合名称

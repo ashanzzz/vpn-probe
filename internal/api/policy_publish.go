@@ -27,6 +27,7 @@ func (s *APIServer) initPublisher() {
 		return
 	}
 	s.policyPublisher = mgr
+	s.startPolicyAutoSync()
 }
 
 func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) error {
@@ -130,6 +131,8 @@ func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) er
 	if s.snapshotMgr != nil {
 		s.snapshotMgr.TriggerAsyncWarmup([]string{"Q", "q", "ashan", "Ashan", "business", "Business"})
 	}
+	// 只有真正发布成功才记录指纹，失败时下一轮还会重试
+	s.markPolicyPublished()
 	return nil
 }
 

@@ -379,13 +379,23 @@ func (s *APIServer) setupRoutes() {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "scheduler not initialized"})
 		}
 		date, speedCnt, splitCnt := s.scheduler.GetQuotaStats()
+
+		// 分流探测按 SplitCheckInterval 节流，日配额应由间隔推导，
+		// 不能写死 1：30m 间隔对应每天 48 次，写死 1 会让计数永远"超限"。
+		splitLimit := 48
+		if s.cfg != nil {
+			if d, err := time.ParseDuration(s.cfg.Monitor.SplitCheckInterval); err == nil && d > 0 {
+				splitLimit = int((24 * time.Hour) / d)
+			}
+		}
+
 		return c.JSON(fiber.Map{
 			"status":            "ok",
 			"date":              date,
 			"speed_test_count":  speedCnt,
 			"split_check_count": splitCnt,
 			"speed_test_limit":  2,
-			"split_check_limit": 1,
+			"split_check_limit": splitLimit,
 		})
 	})
 

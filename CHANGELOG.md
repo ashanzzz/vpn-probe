@@ -3,6 +3,22 @@
 所有重要变更记录在此。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.2.4] - 2026-11-30
+
+### 修复
+
+- **家宽探测预算不足**：v1.2.3 把单次预算统一成 8s，但家宽实测 p50 在 2-6s，
+  StarHub 甚至到 5.6s，8s 余量不够。改为按节点类型计算：家宽 `timeout + 4s`，
+  线路机维持 8s；`CheckOnline` 的单次上限从 8s 放宽到 15s，避免把 12s 截断回 8s。
+
+- **启动瞬间误报 TRANSIT-OFFLINE**：`filterActiveTransitNodes` 在首轮探测完成前
+  读到的是零值结果，`Online` 全为 false，于是每次重启都刷一轮「主力直连节点离线」。
+  改为检查 `TestedAt`，未探测过的节点不参与离线判定。
+
+- **`/api/monitor/quota` 的 `split_check_limit` 写死为 1**：分流探测按
+  `SplitCheckInterval` 节流（默认 30m，即每天 48 次），写死 1 会让计数永远显示超限。
+  改为由配置间隔推导日配额。
+
 ## [1.2.3] - 2026-11-30
 
 ### 修复

@@ -117,3 +117,16 @@ func TestCheckOnlineStopsOnCanceledContext(t *testing.T) {
 		t.Fatalf("canceled context should return immediately, took %v", elapsed)
 	}
 }
+
+func TestEffectiveProbeTimeout(t *testing.T) {
+	base := 8 * time.Second
+
+	if got := effectiveProbeTimeout(base, false); got != base {
+		t.Fatalf("transit timeout = %v, want %v", got, base)
+	}
+
+	wantResi := base + residentialProbeExtraBudget
+	if got := effectiveProbeTimeout(base, true); got != wantResi {
+		t.Fatalf("residential timeout = %v, want %v", got, wantResi)
+	}
+}

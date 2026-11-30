@@ -14,16 +14,28 @@ import (
 
 const (
 	// maxProbeAttemptBudget 单次探测尝试的预算上限。
-	// 家宽链路的 p50 常在 2-4s，单次超时过长会让一次抖动吃满整个预算，
-	// 失去重试机会，把「慢」误判成「断」。
-	maxProbeAttemptBudget = 8 * time.Second
+	// 家宽链路的 p50 常在 2-6s，单次超时过短会把「慢」误判成「断」，
+	// 过长又会让一次异常吃满整个预算、失去重试机会。15s 是两者的折中，
+	// 具体预算仍由调用方按节点类型传入的 timeout 决定。
+	maxProbeAttemptBudget = 15 * time.Second
 	// maxProbeAttempts 瞬时错误下的尝试次数（含首次）。
 	maxProbeAttempts = 2
 	// probeRetryBackoff 非本地端口错误的退避时间。
 	probeRetryBackoff = 400 * time.Millisecond
 	// localPortRetryDelay 本地沙箱端口尚未监听时的快试间隔。
 	localPortRetryDelay = 100 * time.Millisecond
+	// residentialProbeExtraBudget 家宽链路相对线路机的额外探测预算。
+	// 家宽 p50 常在 2-6s，甚至更高，统一预算会把「慢」判成「断」。
+	residentialProbeExtraBudget = 4 * time.Second
 )
+
+// effectiveProbeTimeout 按节点类型计算单轮探测预算。
+func effectiveProbeTimeout(base time.Duration, isResidential bool) time.Duration {
+	if isResidential {
+		return base + residentialProbeExtraBudget
+	}
+	return base
+}
 
 // MakeProxyHTTPClient 创建一个通过指定本地端口 socks5 代理的 http.Client
 func MakeProxyHTTPClient(port int, timeout time.Duration) (*http.Client, error) {

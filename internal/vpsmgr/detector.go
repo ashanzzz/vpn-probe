@@ -274,12 +274,13 @@ func (d *Detector) InspectVPS(ctx context.Context, inst *VPSInstance) *SoftwareI
 		}
 	}
 
-	// 6. 对比 GitHub 最新版本（限制 3s 子超时，避免 GitHub 网络抖动拖垮整体探查）
+	// 6. 对比 GitHub 最新版本（限制 8s 子超时：3s 对 api.github.com 的 DNS + TLS 握手偏紧，
+	// 冷启动或并发拉多个仓库时会稳定超时，导致版本对比永远拿不到数据）
 	fetchLatest := func(repo string) *ReleaseInfo {
 		if repo == "" || d.ghChecker == nil {
 			return nil
 		}
-		ghCtx, ghCancel := context.WithTimeout(ctx, 3*time.Second)
+		ghCtx, ghCancel := context.WithTimeout(ctx, 8*time.Second)
 		rel, err := d.ghChecker.GetLatestRelease(ghCtx, repo)
 		ghCancel()
 		if err != nil {

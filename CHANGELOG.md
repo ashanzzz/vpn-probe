@@ -3,6 +3,15 @@
 所有重要变更记录在此。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.2.5] - 2026-11-30
+
+### 修复
+
+- **VPS 版本探测永远拿不到 GitHub 数据**：`detector.go` 给 `api.github.com` 的
+  子超时只有 3s，冷启动时 DNS + TLS 握手就吃掉大半，并发拉 3x-ui / Xray-core /
+  Sub-Store 三个仓库时稳定超时，日志持续刷 `context deadline exceeded`。
+  改为 8s。
+
 ## [1.2.4] - 2026-11-30
 
 ### 修复

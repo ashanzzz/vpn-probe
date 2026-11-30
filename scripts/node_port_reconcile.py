@@ -5,10 +5,17 @@
 运维重发布（或自愈换端口）后，config.yaml 里的旧端口就失效了，表现为
 connect: connection refused，进而让「更新 VLESS / 修复」误判。
 
-策略（宁可不改，也不猜错）：
-  1. 节点 host 必须能匹配到某台 VPS 实例的 IP；
-  2. 该 IP 下所有映射中，优先取 remark 含 vless/probe/hub 的；
-  3. 只有唯一候选时才改写；多候选或无候选一律跳过并告警。
+身份判定（关键，别再按 IP 猜）：
+  - 同一台宿主机可以挂多台 NAT 实例（如 216.236.60.76 同时有 #10674 与 #10919），
+    按 IP 聚合会把兄弟实例的端口当成自己的，把能用的 58640 改成 25562，
+    症状是握手报「Reality 公钥(pbk)、ShortID 校验失败」。
+  - 因此身份 = 节点块里的 `vps_id`（配置里已有）；只有缺失 vps_id 时，才回退到
+    「该 IP 下 public_port 能对上这个节点当前端口的唯一实例」，多候选一律跳过。
+
+安全策略（宁可不改，也不猜错）：
+  1. 节点在 vpn-probe 里当前 online → 端口一定是通的，绝不改写；
+  2. 候选公网端口必须唯一，否则跳过并告警；
+  3. 改写只替换该节点 URL 行里的端口，不重排、不动注释、不碰其它字段。
 
 用法：
   python3 node_port_reconcile.py            # 预览
@@ -24,11 +31,17 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-CONFIG = "/mnt/cache/appdata/vpn-probe/config.yaml"
+CONFIG = os.environ.get("VPN_PROBE_CONFIG", "/mnt/cache/appdata/vpn-probe/config.yaml")
 PVM_ENV = "/mnt/user/appdata/personal-vps-monitor/.env"
 PVM_BASE = "http://127.0.0.1:3338"
+PROBE_BASE = "http://127.0.0.1:33335"
 UA = "Go-http-client/1.1"
 HINT = re.compile(r"vless|probe|hub|sing-box", re.I)
+
+NAME_RE = re.compile(r'^\s*-\s*name:\s*"?([^"\n]+?)"?\s*$')
+URL_RE = re.compile(r'^\s*url:\s*"?([a-z0-9]+://[^"\s]+)"?\s*$')
+VPSID_RE = re.compile(r'^\s*vps_id:\s*"?([^"\s]+)"?\s*$')
+PUBPORT_RE = re.compile(r'^\s*public_port:\s*(\d+)\s*$')
 
 
 def env_get(path, key):
@@ -41,8 +54,8 @@ def env_get(path, key):
     return ""
 
 
-def http(path, method="GET", token=None, body=None, timeout=30):
-    r = urllib.request.Request(PVM_BASE + path, method=method,
+def http(url, method="GET", token=None, body=None, timeout=30):
+    r = urllib.request.Request(url, method=method,
                                data=json.dumps(body).encode() if body else None)
     r.add_header("User-Agent", UA)
     r.add_header("Content-Type", "application/json")
@@ -53,11 +66,13 @@ def http(path, method="GET", token=None, body=None, timeout=30):
             return resp.status, resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read(300).decode("utf-8", "replace")
+    except Exception as e:  # noqa: BLE001 连接失败也要能让调用方降级处理
+        return 0, str(e)
 
 
 def pvm_login():
     for _ in range(2):
-        st, body = http("/api/auth/login", "POST",
+        st, body = http(PVM_BASE + "/api/auth/login", "POST",
                         body={"username": env_get(PVM_ENV, "ADMIN_USER"),
                               "password": env_get(PVM_ENV, "ADMIN_PASSWORD")})
         if st == 200:
@@ -67,7 +82,7 @@ def pvm_login():
 
 
 def pvm_instances(token):
-    st, body = http("/api/instances", token=token)
+    st, body = http(PVM_BASE + "/api/instances", token=token)
     if st != 200:
         raise SystemExit(f"instances failed {st}: {body[:150]}")
     data = json.loads(body)
@@ -75,30 +90,112 @@ def pvm_instances(token):
 
 
 def pvm_ports(token, iid):
-    st, body = http(f"/api/lazycat/ports?instance_id={iid}", token=token)
+    st, body = http(f"{PVM_BASE}/api/lazycat/ports?instance_id={iid}", token=token)
     if st != 200:
         return []
     d = json.loads(body)
     return d.get("ports") or d.get("data") or []
 
 
+def probe_online():
+    """读 vpn-probe 实时状态，返回 {node_name: online}；拿不到就返回空表。"""
+    token = env_get(CONFIG, "auth_token")
+    if not token:
+        m = re.search(r'^\s*auth_token:\s*"?([^"\s]+)"?', open(CONFIG, encoding="utf-8").read(), re.M)
+        token = m.group(1) if m else ""
+    st, body = http(PROBE_BASE + "/api/monitor/status?reveal=true", token=token, timeout=20)
+    if st != 200:
+        return {}
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        return {}
+    out = {}
+    for name, item in data.items():
+        res = (item or {}).get("last_result") or {}
+        if "online" in res:
+            out[name] = bool(res.get("online"))
+    return out
+
+
 def parse_nodes(text):
-    """返回 [(line_index, ip, port)]，只认带 #tag 的 vless/vmess URL 行。"""
-    out = []
-    for i, line in enumerate(text.split("\n")):
-        s = line.strip()
-        m = re.match(r'^\s*-?\s*url:\s*"([a-z0-9]+://[^"]+)"', s) or re.match(r'^\s*-?\s*url:\s*(\S+)$', s)
-        url = m.group(1) if m else None
-        if not url:
-            m2 = re.search(r'([a-z0-9]+://[^"\s]+#[^"\s]+)', s)
-            url = m2.group(1) if m2 else None
-        if not url:
+    """按节点块解析：name / url / vps_id / public_port / url 行号 / host / port。"""
+    lines = text.split("\n")
+    nodes = []
+    cur = None
+    for i, line in enumerate(lines):
+        m = NAME_RE.match(line)
+        if m:
+            if cur:
+                nodes.append(cur)
+            cur = {"name": m.group(1).strip(), "line": None, "url": "", "vps_id": "",
+                   "public_port": 0}
             continue
-        u = urlparse(url)
+        if cur is None:
+            continue
+        mu = URL_RE.match(line)
+        if mu and cur["line"] is None:
+            cur["url"], cur["line"] = mu.group(1), i
+            continue
+        mv = VPSID_RE.match(line)
+        if mv:
+            cur["vps_id"] = mv.group(1).strip()
+            continue
+        mp = PUBPORT_RE.match(line)
+        if mp:
+            cur["public_port"] = int(mp.group(1))
+    if cur:
+        nodes.append(cur)
+
+    out = []
+    for n in nodes:
+        if not n["url"] or n["line"] is None:
+            continue
+        u = urlparse(n["url"])
         if not u.hostname or not u.port:
             continue
-        out.append((i, u.hostname, u.port, url))
+        n["ip"], n["port"] = u.hostname, u.port
+        out.append(n)
     return out
+
+
+def pick_candidates(token, node, insts_by_ip, ports_cache):
+    """按 vps_id 精确定位实例；缺失时回退到「端口能对上的唯一实例」。"""
+    ip = node["ip"]
+    owners = insts_by_ip.get(ip, [])
+    if not owners:
+        return None, "no matching vps instance"
+
+    def ports_of(inst):
+        iid = inst.get("id")
+        if iid not in ports_cache:
+            ports_cache[iid] = pvm_ports(token, iid)
+        return ports_cache[iid]
+
+    if node["vps_id"]:
+        target_inst = next((i for i in owners if str(i.get("id")) == str(node["vps_id"])), None)
+        if not target_inst:
+            return None, f"vps_id {node['vps_id']} not found on {ip}"
+        scope, why = [target_inst], f"vps_id={node['vps_id']}"
+    else:
+        # 回退：只有「当前端口正好是某实例的公网端口」且唯一时，才认这台
+        hits = [i for i in owners
+                if any(int(p.get("public_port") or 0) == node["port"] for p in ports_of(i))]
+        if len(hits) != 1:
+            return None, f"ambiguous instance for {ip}:{node['port']} (candidates={len(hits)})"
+        scope, why = hits, f"ip+port fallback {ip}:{node['port']}"
+
+    cands = []
+    for inst in scope:
+        for p in ports_of(inst):
+            pub, priv = p.get("public_port"), p.get("private_port")
+            if not pub:
+                continue
+            cands.append({"inst": inst.get("id"), "pub": int(pub), "priv": priv,
+                          "remark": p.get("remark") or ""})
+    if not cands:
+        return None, f"no nat mapping ({why})"
+    return {"cands": cands, "why": why}, ""
 
 
 def main():
@@ -109,40 +206,44 @@ def main():
 
     token = pvm_login()
     insts = pvm_instances(token)
-    ip_index = {}
+    insts_by_ip = {}
     for inst in insts:
         ip = inst.get("ip") or ""
         if ip:
-            ip_index.setdefault(ip, []).append(inst)
+            insts_by_ip.setdefault(ip, []).append(inst)
+    online = probe_online()
+    ports_cache = {}
 
     changes = []
-    for line_no, ip, port, url in nodes:
-        owners = ip_index.get(ip, [])
-        if not owners:
-            print(f"  skip {ip}:{port} (no matching vps instance)")
+    for node in nodes:
+        ip, port = node["ip"], node["port"]
+        tag = f"{ip}:{port}"
+
+        # 铁律一：在线即端口可用，绝不改写
+        if online.get(node["name"]) is True:
+            print(f"  ok   {tag} [{node['name']}] online, port works")
             continue
-        cands = []
-        for inst in owners:
-            for p in pvm_ports(token, inst.get("id")):
-                pub, priv = p.get("public_port"), p.get("private_port")
-                if pub:
-                    cands.append({"inst": inst.get("id"), "pub": int(pub), "priv": priv,
-                                  "remark": p.get("remark") or ""})
-        if not cands:
-            print(f"  skip {ip}:{port} (no nat mapping)")
+
+        picked, err = pick_candidates(token, node, insts_by_ip, ports_cache)
+        if err or picked is None:
+            print(f"  skip {tag} [{node['name']}] {err or 'no candidate'}")
             continue
+        cands, why = picked["cands"], picked["why"]
+
+        # 当前端口本身就在该实例的映射里 → 已对齐
+        if any(c["pub"] == port for c in cands):
+            print(f"  ok   {tag} [{node['name']}] ({why})")
+            continue
+
         hinted = [c for c in cands if HINT.search(c["remark"])]
         pool = hinted or cands
         uniq_pub = sorted({c["pub"] for c in pool})
         if len(uniq_pub) != 1:
-            print(f"  skip {ip}:{port} (ambiguous mappings {uniq_pub})")
+            print(f"  skip {tag} [{node['name']}] ambiguous mappings {uniq_pub} ({why})")
             continue
         target = uniq_pub[0]
-        if target == port:
-            print(f"  ok   {ip}:{port}")
-            continue
-        print(f"  FIX  {ip}:{port} -> {target}  (remark={pool[0]['remark'] or 'n/a'})")
-        changes.append((line_no, port, target))
+        print(f"  FIX  {tag} -> {target} [{node['name']}] ({why}, remark={pool[0]['remark'] or 'n/a'})")
+        changes.append((node["line"], port, target, node["name"]))
 
     if not changes:
         print("NO_CHANGE")
@@ -154,10 +255,59 @@ def main():
     backup = CONFIG + ".bak." + time.strftime("%Y%m%d_%H%M%S")
     shutil.copy2(CONFIG, backup)
     lines = text.split("\n")
-    for line_no, old, new in changes:
-        lines[line_no] = lines[line_no].replace(f":{old}?", f":{new}?").replace(f":{old}\"", f":{new}\"")
+    applied = []
+    for line_no, old, new, name in changes:
+        before = lines[line_no]
+        after = before.replace(f":{old}?", f":{new}?").replace(f":{old}\"", f":{new}\"")
+        if before == after:
+            print(f"  !! {name}: 端口替换未生效，跳过写回（避免静默失败）")
+            continue
+        lines[line_no] = after
+        applied.append((line_no, name))
+    if not applied:
+        print("NO_CHANGE (all rewrites were no-ops)")
+        return 0
     open(CONFIG, "w", encoding="utf-8").write("\n".join(lines))
-    print(f"WROTE {CONFIG} (backup {os.path.basename(backup)}) changes={len(changes)}")
+    print(f"WROTE {CONFIG} (backup {os.path.basename(backup)}) changes={len(applied)}")
+
+    # 闭环验证：拿改后的真实 URL 直接打 /api/probe（不依赖容器是否已重载配置）。
+    # 任何一条改完不通就回滚，绝不留下「改完更糟」的配置。
+    links = []
+    for line_no, name in applied:
+        m = URL_RE.match(lines[line_no])
+        if m:
+            links.append((name, m.group(1)))
+    if not links:
+        return 0
+    token = re.search(r'^\s*auth_token:\s*"?([^"\s]+)"?', text, re.M)
+    st, body = http(PROBE_BASE + "/api/probe", "POST", token=token.group(1) if token else "",
+                    body={"links": [u for _, u in links], "is_self": True,
+                          "sync_substore": False, "timeout_seconds": 40},
+                    timeout=180)
+    if st != 200:
+        print(f"VERIFY_SKIPPED (probe api {st}: {body[:120]})")
+        return 0
+    try:
+        results = json.loads(body).get("results") or []
+    except json.JSONDecodeError:
+        print("VERIFY_SKIPPED (probe api returned non-json)")
+        return 0
+    online_by_url = {(r.get("original_url") or ""): bool(r.get("online")) for r in results}
+    failed = []
+    for name, url in links:
+        ok = online_by_url.get(url)
+        if ok is True:
+            print(f"  verified {name} online")
+        elif ok is None:
+            print(f"  verified {name} UNKNOWN (not in probe results)")
+        else:
+            print(f"  verified {name} OFFLINE -> rollback")
+            failed.append(name)
+    if failed:
+        shutil.copy2(backup, CONFIG)
+        print(f"ROLLED_BACK {CONFIG} (restored {os.path.basename(backup)}) failed={failed}")
+        return 2
+    print("VERIFY_PASS")
     return 0
 
 

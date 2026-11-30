@@ -59,6 +59,9 @@ type MonitoredNode struct {
 	// （例如 216.236.60.76 上的 #10674 与 #10919，公网端口不同）。
 	VPSID      string `yaml:"vps_id,omitempty" json:"vps_id,omitempty"`
 	PublicPort int    `yaml:"public_port,omitempty" json:"public_port,omitempty"`
+	// PrivatePort 是宿主侧 NAT 的私网端口。公网端口会变、vps_id 可能缺失，但
+	// (host, private_port) 是实例的真实身份，可据此精确反查当前公网端口。
+	PrivatePort int `yaml:"private_port,omitempty" json:"private_port,omitempty"`
 }
 
 type ResidentialSourceConfig struct {

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """node_port_reconcile 的身份判定回归测试（离线，不碰真机配置）。
 
-用本机可执行的方式跑：
-  python3 scripts/test_node_port_reconcile.py
+覆盖的核心事故：216.236.60.76 上同时挂着 #10674（25562->30021，remark=vless-heal）
+和 #10919（58640->8443，无 remark）。旧逻辑按 IP 聚合 + 按 remark 挑候选，
+会把 919 能用的 58640 改成 10674 的 25562。
+
+跑法：python3 scripts/test_node_port_reconcile.py
 """
 import importlib.util
 import os
@@ -14,7 +17,25 @@ spec = importlib.util.spec_from_file_location("npr", os.path.join(HERE, "node_po
 npr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(npr)
 
-CONFIG = """\
+# 真实 PVM 映射（2026-11-30 实测）
+INSTS = [
+    {"id": "10674", "ip": "216.236.60.76"},
+    {"id": "10919", "ip": "216.236.60.76"},
+]
+PORTS = {
+    "10674": [{"public_port": 25562, "private_port": 30021, "remark": "vless-heal"}],
+    "10919": [
+        {"public_port": 48294, "private_port": 22, "remark": ""},
+        {"public_port": 38844, "private_port": 443, "remark": ""},
+        {"public_port": 58640, "private_port": 8443, "remark": ""},
+        {"public_port": 51588, "private_port": 4443, "remark": ""},
+        {"public_port": 19635, "private_port": 5443, "remark": ""},
+        {"public_port": 15011, "private_port": 6443, "remark": ""},
+        {"public_port": 10671, "private_port": 7443, "remark": ""},
+    ],
+}
+
+BASE = """\
 monitor:
   nodes:
     - name: "HK-A"
@@ -22,41 +43,41 @@ monitor:
       is_self: true
       vps_id: "10674"
       public_port: 25562
+      private_port: 30021
 
     - name: "HK-B"
-      url: "vless://uuid-b@216.236.60.76:58640?security=reality&sid=3df48fb4#HK-B"
+      url: "vless://uuid-b@216.236.60.76:{port}?security=reality&sid=3df48fb4#HK-B"
       is_self: true
-      vps_id: "10919"
-      public_port: 58640
-"""
-
-INSTS = [
-    {"id": "10674", "ip": "216.236.60.76"},
-    {"id": "10919", "ip": "216.236.60.76"},
-]
-PORTS = {
-    "10674": [{"public_port": 25562, "private_port": 443, "remark": "vless-heal"}],
-    "10919": [{"public_port": 58640, "private_port": 443, "remark": "vless-heal"}],
-}
+{vps}      public_port: {port}
+{priv}"""
 
 
-def stub(online):
+def node_b(port=58640, vps_id="10919", private_port=8443):
+    return BASE.format(
+        port=port,
+        vps='      vps_id: "%s"\n' % vps_id if vps_id else "",
+        priv="      private_port: %d\n" % private_port if private_port else "",
+    )
+
+
+def stub(online, config_text):
     npr.pvm_login = lambda: "tok"
     npr.pvm_instances = lambda token: INSTS
     npr.pvm_ports = lambda token, iid: PORTS.get(str(iid), [])
     npr.probe_online = lambda: online
+    npr.http = lambda *a, **k: (0, "test-offline")  # 屏蔽 /api/probe 闭环验证
     fd, path = tempfile.mkstemp(suffix=".yaml")
-    os.write(fd, CONFIG.encode())
+    os.write(fd, config_text.encode())
     os.close(fd)
     npr.CONFIG = path
     return path
 
 
-def run(online, argv=()):
-    path = stub(online)
-    sys.argv = ["node_port_reconcile.py"] + list(argv)
-    rc = npr.main()
-    return rc, open(path).read()
+def run(online, config_text):
+    path = stub(online, config_text)
+    sys.argv = ["node_port_reconcile.py", "--apply"]
+    npr.main()
+    return open(path).read()
 
 
 def check(label, cond):
@@ -65,29 +86,25 @@ def check(label, cond):
         raise SystemExit(1)
 
 
-# 1) 两条都在线 → 绝不改写（在线即端口可用）
-rc, out = run({"HK-A": True, "HK-B": True}, ["--apply"])
-check("online nodes are never rewritten", "vless://uuid-b@216.236.60.76:58640" in out)
+# 1) 在线节点绝不改写（在线即端口可用）
+out = run({"HK-A": True, "HK-B": True}, node_b(port=58640))
+check("online nodes are never rewritten", "216.236.60.76:58640" in out)
 
-# 2) 919 掉线且端口被写成兄弟实例的 25562 → 只按自己的 vps_id 纠正回 58640
-broken = CONFIG.replace("@216.236.60.76:58640?security", "@216.236.60.76:25562?security")
-path = stub({"HK-A": True, "HK-B": False})
-open(path, "w").write(broken)
-sys.argv = ["node_port_reconcile.py", "--apply"]
-rc = npr.main()
-fixed = open(path).read()
-check("vps_id picks the right sibling mapping (25562 -> 58640)",
-      "vless://uuid-b@216.236.60.76:58640" in fixed)
-check("sibling node untouched", "vless://uuid-a@216.236.60.76:25562" in fixed)
+# 2) 事故复现：919 被写成兄弟实例的 25562，而 10674 的映射恰好带 vless-heal 备注。
+#    必须只按自己的 vps_id 纠正回 58640，不能被 remark 带偏。
+out = run({"HK-A": True, "HK-B": False}, node_b(port=25562))
+check("remark=vless-heal on the sibling must not hijack the port",
+      "vless://uuid-b@216.236.60.76:58640" in out)
+check("sibling node untouched", "vless://uuid-a@216.236.60.76:25562" in out)
 
-# 3) 没有 vps_id 且两个实例都可能有该端口 → 不猜，跳过
-no_vpsid = broken.replace('      vps_id: "10919"\n', "")
-path = stub({"HK-A": True, "HK-B": False})
-open(path, "w").write(no_vpsid)
-sys.argv = ["node_port_reconcile.py", "--apply"]
-npr.main()
-kept = open(path).read()
-check("missing vps_id with ambiguous owners is left alone",
-      "vless://uuid-b@216.236.60.76:25562" in kept)
+# 3) 没有 vps_id，但 private_port=8443 → 仍能唯一定位到 10919
+out = run({"HK-A": True, "HK-B": False}, node_b(port=25562, vps_id=None, private_port=8443))
+check("private_port alone identifies the instance",
+      "vless://uuid-b@216.236.60.76:58640" in out)
+
+# 4) vps_id 和 private_port 都没有 → 不猜，保持原样
+out = run({"HK-A": True, "HK-B": False}, node_b(port=25562, vps_id=None, private_port=None))
+check("no identity => refuse to guess",
+      "vless://uuid-b@216.236.60.76:25562" in out)
 
 print("ALL PASS")

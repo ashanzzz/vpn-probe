@@ -42,6 +42,7 @@ NAME_RE = re.compile(r'^\s*-\s*name:\s*"?([^"\n]+?)"?\s*$')
 URL_RE = re.compile(r'^\s*url:\s*"?([a-z0-9]+://[^"\s]+)"?\s*$')
 VPSID_RE = re.compile(r'^\s*vps_id:\s*"?([^"\s]+)"?\s*$')
 PUBPORT_RE = re.compile(r'^\s*public_port:\s*(\d+)\s*$')
+PRIVPORT_RE = re.compile(r'^\s*private_port:\s*(\d+)\s*$')
 
 
 def env_get(path, key):
@@ -129,7 +130,7 @@ def parse_nodes(text):
             if cur:
                 nodes.append(cur)
             cur = {"name": m.group(1).strip(), "line": None, "url": "", "vps_id": "",
-                   "public_port": 0}
+                   "public_port": 0, "private_port": 0}
             continue
         if cur is None:
             continue
@@ -144,6 +145,10 @@ def parse_nodes(text):
         mp = PUBPORT_RE.match(line)
         if mp:
             cur["public_port"] = int(mp.group(1))
+            continue
+        mq = PRIVPORT_RE.match(line)
+        if mq:
+            cur["private_port"] = int(mq.group(1))
     if cur:
         nodes.append(cur)
 
@@ -160,7 +165,15 @@ def parse_nodes(text):
 
 
 def pick_candidates(token, node, insts_by_ip, ports_cache):
-    """按 vps_id 精确定位实例；缺失时回退到「端口能对上的唯一实例」。"""
+    """按身份定位实例，返回该实例的全部映射。
+
+    身份优先级（越靠前越硬）：
+      1. vps_id —— 配置里写死的实例号，最可靠；
+      2. (host, private_port) —— NAT 私网端口是实例的真实身份，公网端口会变它不变；
+      3. 回退：当前公网端口能对上的唯一实例（只为兼容没有 vps_id/private_port 的老节点）。
+    注意：绝不拿 remark 当跨实例线索——实测 10674 的映射带 `vless-heal`、
+    10919 真正在用的 58640->8443 反而没备注，按备注挑会挑到别人家的端口。
+    """
     ip = node["ip"]
     owners = insts_by_ip.get(ip, [])
     if not owners:
@@ -177,8 +190,14 @@ def pick_candidates(token, node, insts_by_ip, ports_cache):
         if not target_inst:
             return None, f"vps_id {node['vps_id']} not found on {ip}"
         scope, why = [target_inst], f"vps_id={node['vps_id']}"
+    elif node.get("private_port"):
+        hits = [i for i in owners
+                if any(int(p.get("private_port") or 0) == node["private_port"] for p in ports_of(i))]
+        if len(hits) != 1:
+            return None, (f"private_port {node['private_port']} matched {len(hits)} instances on {ip}"
+                          " (refuse to guess)")
+        scope, why = hits, f"private_port={node['private_port']}"
     else:
-        # 回退：只有「当前端口正好是某实例的公网端口」且唯一时，才认这台
         hits = [i for i in owners
                 if any(int(p.get("public_port") or 0) == node["port"] for p in ports_of(i))]
         if len(hits) != 1:
@@ -235,8 +254,12 @@ def main():
             print(f"  ok   {tag} [{node['name']}] ({why})")
             continue
 
-        hinted = [c for c in cands if HINT.search(c["remark"])]
-        pool = hinted or cands
+        # 目标端口：私网端口对得上的映射优先（这才是这个节点自己的入站）；
+        # 拿不准就不改，宁可报 ambiguous 也不猜。
+        if node.get("private_port"):
+            pool = [c for c in cands if int(c.get("priv") or 0) == node["private_port"]]
+        else:
+            pool = cands
         uniq_pub = sorted({c["pub"] for c in pool})
         if len(uniq_pub) != 1:
             print(f"  skip {tag} [{node['name']}] ambiguous mappings {uniq_pub} ({why})")

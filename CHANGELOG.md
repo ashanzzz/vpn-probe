@@ -3,6 +3,24 @@
 所有重要变更记录在此。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.1.0] - 2026-11-30
+
+### 新增
+
+- **`monitor.nodes` 支持 `private_port`**：公网端口会变、`vps_id` 可能缺失，但 NAT 私网端口是实例的
+  真实身份。补上它之后，即使 vps_id 丢了也能用 `(host, private_port)` 精确反查当前公网端口。
+  已写入实测值：`HK-HKG3-NAT` 25562→30021、`HK-HKG3-NAT-919` 58640→8443。
+- **`/health` 暴露 `config_warnings`**：`port-drift` 与 `duplicate-endpoint` 不再只打 stderr，
+  随健康检查一起可被监控采集（实测发现：只写 stderr 的话，重启后没人看得到）。
+
+### 修复
+
+- **端口对齐脚本的身份判定加固**（`scripts/node_port_reconcile.py`）：原逻辑按 IP 聚合 NAT 映射，
+  并用 `remark` 含 vless/probe 作为候选提示——实测 10674 的映射带 `vless-heal`、10919 真正在用的
+  `58640->8443` 反而没备注，于是把 919 能用的 58640 改成了兄弟实例的 25562，表现为
+  「Reality 公钥/ShortID 校验失败」。改为 `vps_id` → `(host, private_port)` → 当前端口唯一回退
+  三级身份判定，跨实例不再参考 remark；在线节点直接跳过；写回后 `/api/probe` 验证失败自动回滚。
+
 ## [1.0.9] - 2026-11-30
 
 ### 修复

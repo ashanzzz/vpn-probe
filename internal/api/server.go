@@ -213,8 +213,21 @@ func NewAPIServer(
 func (s *APIServer) setupRoutes() {
 	// 基础探针
 	s.app.Get("/health", func(c *fiber.Ctx) error {
+		// 配置自洽性告警随健康检查一起暴露：只上 stderr 的话，重启后没人看得到
+		warnings := []string{}
+		if s.cfg != nil {
+			for _, d := range s.cfg.CheckPortDrift() {
+				warnings = append(warnings, fmt.Sprintf("port-drift: %s url_port=%d public_port=%d",
+					d.Name, d.URLPort, d.PublicPort))
+			}
+			for _, d := range s.cfg.CheckDuplicateEndpoints() {
+				warnings = append(warnings, fmt.Sprintf("duplicate-endpoint: %s 与 %s 都指向 %s",
+					d.NodeA, d.NodeB, d.HostPort))
+			}
+		}
 		return c.JSON(fiber.Map{"status": "ok", "service": "vpn-probe",
-			"version": version.Version, "commit": version.Commit})
+			"version": version.Version, "commit": version.Commit,
+			"config_warnings": warnings})
 	})
 
 	// 版本信息（免鉴权：仅暴露版本号与提交，不含任何配置）

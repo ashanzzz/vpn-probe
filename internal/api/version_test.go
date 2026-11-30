@@ -51,11 +51,15 @@ func TestHealthCarriesVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
-	var body map[string]string
+	var body map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
 	if body["version"] != "v9.9.9-test" || body["commit"] != "abc1234" {
 		t.Fatalf("health must expose build metadata, got %v", body)
+	}
+	// config_warnings 必须是数组（配置自洽性问题要能随健康检查暴露，而不是只进 stderr）
+	if _, ok := body["config_warnings"].([]any); !ok {
+		t.Fatalf("health must expose config_warnings as a list, got %T", body["config_warnings"])
 	}
 }

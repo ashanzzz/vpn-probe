@@ -3,6 +3,19 @@
 所有重要变更记录在此。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.2.2] - 2026-11-30
+
+### 修复
+
+- **端口变更备份落在容器可写层，容器重建即丢**：`/app/config.yaml` 是单文件挂载，备份写它旁边
+  （`/app/config.yaml.bak.*`）不进持久化目录。改为写入 `data/config-backups/`（即宿主
+  `appdata/vpn-probe/data/config-backups/`），可用 `VPN_PROBE_CONFIG_BACKUP_DIR` 覆盖。
+
+### 验证
+
+- 真机闭环实测（临时 dummy 节点，已清理）：端口未变 → `unchanged`；改成死端口 → 写盘 → 探测失败
+  → `422 verification_failed / rolled_back:true`，文件回滚到原端口；在线节点 → `409 node_online`。
+
 ## [1.2.1] - 2026-11-30
 
 ### 修复

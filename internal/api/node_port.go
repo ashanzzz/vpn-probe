@@ -183,8 +183,17 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{"error": err.Error()})
 	}
 
-	backup := fmt.Sprintf("%s.bak.%s-api-port-%s", s.configPath,
-		time.Now().Format("20060102_150405"), sanitizeTag(node.Name))
+	// 备份必须落在持久化目录：config.yaml 在容器里是单文件挂载，旁边写备份会落在
+	// 容器可写层，容器一重建就没了。默认 data/config-backups（即宿主 data 目录）。
+	backupDir := os.Getenv("VPN_PROBE_CONFIG_BACKUP_DIR")
+	if backupDir == "" {
+		backupDir = filepath.Join("data", "config-backups")
+	}
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "backup dir: " + err.Error()})
+	}
+	backup := filepath.Join(backupDir, fmt.Sprintf("config.yaml.bak.%s-api-port-%s",
+		time.Now().Format("20060102_150405"), sanitizeTag(node.Name)))
 	if err := os.WriteFile(backup, raw, 0600); err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "backup: " + err.Error()})
 	}

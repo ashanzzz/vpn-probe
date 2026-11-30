@@ -3,6 +3,21 @@
 所有重要变更记录在此。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.0.9] - 2026-11-30
+
+### 修复
+
+- **同宿主多实例「端口串台」新增启动校验**：`HK-HKG3-NAT-919` 的 URL 一度被写成兄弟实例的
+  `25562`（public_port 声明本身也没跟着改），握手打到别人的 Reality 服务，报
+  「公钥/ShortID 校验失败」——看起来像密钥损坏，实际是端口串台；`CheckPortDrift` 只比对
+  `public_port`，对这种两边一起错的情况无能为力。新增 `CheckDuplicateEndpoints()`：不同节点
+  撞同一 `host:port` 且 UUID/ShortID 不同即打印 `[CONFIG-DUPLICATE-ENDPOINT]`。
+
+### 运维
+
+- 修正 `HK-HKG3-NAT-919` 的 URL 端口 `25562 → 58640`（第 2 次出现该回归，怀疑由外部自愈/同步
+  脚本改写 config.yaml 引起，已加校验便于下次第一时间定位）。
+
 ## [1.0.8] - 2026-11-30
 
 ### 修复

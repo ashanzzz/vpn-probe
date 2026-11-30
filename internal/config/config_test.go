@@ -148,3 +148,25 @@ func TestCheckPortDrift(t *testing.T) {
 		t.Errorf("unexpected drift entry: %+v", drift[0])
 	}
 }
+
+func TestCheckDuplicateEndpoints(t *testing.T) {
+	cfg := &Config{}
+	cfg.Monitor.Nodes = []MonitoredNode{
+		{Name: "HK-A", URL: "vless://uuid-a@216.236.60.76:25562?security=reality&sid=0e5b1408"},
+		{Name: "HK-B", URL: "vless://uuid-b@216.236.60.76:58640?security=reality&sid=3df48fb4"},
+	}
+	if got := cfg.CheckDuplicateEndpoints(); len(got) != 0 {
+		t.Fatalf("different ports must not be flagged: %+v", got)
+	}
+	// 端口串台：B 被写成兄弟实例的端口，凭据却不同
+	cfg.Monitor.Nodes[1].URL = "vless://uuid-b@216.236.60.76:25562?security=reality&sid=3df48fb4"
+	got := cfg.CheckDuplicateEndpoints()
+	if len(got) != 1 || got[0].HostPort != "216.236.60.76:25562" {
+		t.Fatalf("expected one duplicate-endpoint finding, got %+v", got)
+	}
+	// 同一节点重复配置（凭据相同）不算串台
+	cfg.Monitor.Nodes[1].URL = "vless://uuid-a@216.236.60.76:25562?security=reality&sid=0e5b1408"
+	if got := cfg.CheckDuplicateEndpoints(); len(got) != 0 {
+		t.Fatalf("identical credentials must not be flagged: %+v", got)
+	}
+}

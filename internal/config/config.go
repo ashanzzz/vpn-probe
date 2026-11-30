@@ -272,6 +272,12 @@ func LoadConfig(path string) (*Config, error) {
 		fmt.Fprintf(os.Stderr, "[CONFIG-DRIFT] node %q 的 URL 端口 %d 与声明的 public_port %d 不一致，"+
 			"同宿主多实例场景下会打到兄弟实例上并报 REALITY 认证失败\n", d.Name, d.URLPort, d.PublicPort)
 	}
+	// 校验「不同节点撞同一 host:port」：这是端口串台的另一半，public_port 本身写对时也可能发生
+	for _, d := range cfg.CheckDuplicateEndpoints() {
+		fmt.Fprintf(os.Stderr, "[CONFIG-DUPLICATE-ENDPOINT] 节点 %q 与 %q 指向同一个 %s 但凭据不同，"+
+			"后者的握手会打到前者的 Reality 服务上并报「公钥/ShortID 校验失败」——请核对实例公网端口\n",
+			d.NodeA, d.NodeB, d.HostPort)
+	}
 
 	return cfg, nil
 }
@@ -281,6 +287,13 @@ type PortDrift struct {
 	Name       string
 	URLPort    int
 	PublicPort int
+}
+
+// DuplicateEndpoint 描述两个不同节点撞在同一 host:port（同宿主多实例端口串台）。
+type DuplicateEndpoint struct {
+	HostPort string
+	NodeA    string
+	NodeB    string
 }
 
 // CheckPortDrift 校验 monitor.nodes 的端口自洽性。
@@ -305,6 +318,48 @@ func (c *Config) CheckPortDrift() []PortDrift {
 		if p != n.PublicPort {
 			out = append(out, PortDrift{Name: n.Name, URLPort: p, PublicPort: n.PublicPort})
 		}
+	}
+	return out
+}
+
+// CheckDuplicateEndpoints 检测「不同节点指向同一个 host:port」——同宿主多实例场景下
+// 一旦某个节点被写成兄弟实例的公网端口，握手会打到别人的 Reality 服务，报
+// 「公钥/ShortID 校验失败」，看起来像密钥坏了，实际是端口串台。
+// 只在不同 UUID 或不同公钥时判定，因为同一节点冗余配置是合法的。
+func (c *Config) CheckDuplicateEndpoints() []DuplicateEndpoint {
+	type key struct{ hostport string }
+	seen := map[key][]MonitoredNode{}
+	var out []DuplicateEndpoint
+	for _, n := range c.Monitor.Nodes {
+		u, err := url.Parse(n.URL)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		user := ""
+		if u.User != nil {
+			user = u.User.Username()
+		}
+		k := key{hostport: u.Host}
+		for _, prev := range seen[k] {
+			pu, perr := url.Parse(prev.URL)
+			if perr != nil {
+				continue
+			}
+			puser := ""
+			if pu.User != nil {
+				puser = pu.User.Username()
+			}
+			psid := pu.Query().Get("sid")
+			curSid := u.Query().Get("sid")
+			if puser != user || psid != curSid {
+				out = append(out, DuplicateEndpoint{
+					HostPort: u.Host,
+					NodeA:    prev.Name,
+					NodeB:    n.Name,
+				})
+			}
+		}
+		seen[k] = append(seen[k], n)
 	}
 	return out
 }

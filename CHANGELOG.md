@@ -3,6 +3,15 @@
 所有重要变更记录在此。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.2.1] - 2026-11-30
+
+### 修复
+
+- **`/api/v1/nodes/port` 写盘在 bind mount 上必然失败**：原实现用「临时文件 + rename」做原子写，
+  但生产里 `config.yaml` 是单文件 bind mount（`/mnt/cache/appdata/... -> /app/config.yaml`），
+  对挂载文件 rename 直接 `device or resource busy`，实测任何端口修正都会 500。
+  改为 O_TRUNC 就地写（调用方已有备份），写入失败就地回滚原内容，不留半截文件。
+
 ## [1.2.0] - 2026-11-30
 
 ### 新增

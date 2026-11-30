@@ -88,14 +88,16 @@ func nodePortFromURL(raw string) int {
 	return p
 }
 
-func atomicWriteConfig(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".config-*.yaml")
+// writeConfigInPlace 就地覆写 config.yaml。
+//
+// 不能用「临时文件 + rename」：生产环境里 config.yaml 是单文件 bind mount
+// （/mnt/cache/appdata/.../config.yaml -> /app/config.yaml），对被挂载文件 rename
+// 会直接 EBUSY。所以走 O_TRUNC 就地写；调用方必须事先留好备份，失败时就地回滚。
+func writeConfigInPlace(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
 	if _, err := f.Write(data); err != nil {
 		f.Close()
 		return err
@@ -104,13 +106,7 @@ func atomicWriteConfig(path string, data []byte) error {
 		f.Close()
 		return err
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return f.Close()
 }
 
 func sanitizeTag(s string) string {
@@ -192,8 +188,10 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 	if err := os.WriteFile(backup, raw, 0600); err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "backup: " + err.Error()})
 	}
-	if err := atomicWriteConfig(s.configPath, []byte(updated)); err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "write config: " + err.Error()})
+	if err := writeConfigInPlace(s.configPath, []byte(updated)); err != nil {
+		// 写坏就地回滚，不留半截文件
+		_ = writeConfigInPlace(s.configPath, raw)
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "write config: " + err.Error(), "rolled_back": true})
 	}
 
 	// 热更新内存 + 调度器，让下一轮巡检直接使用新端口
@@ -224,7 +222,7 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 		}
 	}
 	if s.engine != nil && !verified {
-		if err := os.WriteFile(s.configPath, raw, 0644); err != nil {
+		if err := writeConfigInPlace(s.configPath, raw); err != nil {
 			logger.Errorf("[NODE-PORT] 回滚写回失败: %v", err)
 		}
 		s.cfg.Monitor.Nodes[idx].URL = node.URL

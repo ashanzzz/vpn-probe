@@ -175,6 +175,11 @@ func (e *Engine) ProbeOneAdvanced(ctx context.Context, link string, isSelf bool,
 
 	result.Protocol = parsed.Protocol
 	result.Name = parsed.Tag
+
+	// 住宅家宽的 p50 常在 2-6s，甚至更高，统一 8s 预算会把「慢」判成「断」。
+	// 这里单独放宽 4s，配合 CheckOnline 的两次尝试覆盖家宽的正常抖动区间。
+	timeout = effectiveProbeTimeout(timeout, model.IsResidentialNode(parsed.Tag, link, parsed.Protocol))
+
 	logger.Probe("[%s] Starting probe (protocol: %s, is_self: %v)...", parsed.Tag, parsed.Protocol, isSelf)
 
 	var serverHost string
@@ -504,7 +509,7 @@ func (e *Engine) ProbeBatch(ctx context.Context, req *model.BatchProbeRequest) *
 
 			// 微秒级轻度错峰（0~60ms），规避数十个临时进程在同一毫秒内并发 fork/exec 导致的系统 CPU 调度颠簸与 I/O 争抢
 			if idx > 0 {
-				stagger := time.Duration((idx % 4) * 20) * time.Millisecond
+				stagger := time.Duration((idx%4)*20) * time.Millisecond
 				time.Sleep(stagger)
 			}
 

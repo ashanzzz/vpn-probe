@@ -1331,6 +1331,19 @@ func filterActiveTransitNodes(transits []*model.NodeProbeResult) []string {
 				}
 			}
 			if promoted == 0 {
+				// 启动初期或本轮探测尚未完成时，节点结果还是零值（TestedAt 为空），
+				// 不能据此判定「直连全离线」，否则每次重启都会误报一轮 TRANSIT-OFFLINE。
+				probed := false
+				for _, d := range grp.DirectNodes {
+					if !d.TestedAt.IsZero() {
+						probed = true
+						break
+					}
+				}
+				if !probed {
+					continue
+				}
+
 				if len(grp.RescueNodes) == 0 {
 					logger.Warnf("[TRANSIT-OFFLINE] ⚠️ VPS主机 [%s] 主力直连节点离线且未配置CF救活备用节点！", gid)
 				} else {

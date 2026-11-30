@@ -3,6 +3,21 @@
 所有重要变更记录在此。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.2.0] - 2026-11-30
+
+### 新增
+
+- **配置单一写入入口 `POST /api/v1/nodes/port`**：config.yaml 的节点端口从此只允许通过这个接口改。
+  链路：校验参数 → 节点在线则拒绝（端口已被真实握手证明可用）→ 备份（文件名带来源标签
+  `-api-port-<节点>`）→ 原子写（保留注释与其它字段，不用 yaml.Marshal 重写）→ 热更新内存与调度器
+  → 真实 `ProbeOne` 验证 → 失败自动回滚并返回 422。审计记 `update_node_port`。
+
+### 变更
+
+- **端口对齐脚本改为「只检测 + 提交」，不再自己写文件**（`scripts/node_port_reconcile.py`）：
+  检测到偏差后 POST 给 vpn-probe 执行，不再 `cp` 备份、不再 `docker restart`。
+  这样同一份配置永远只有一个写入者、一套备份命名、一套审计。
+
 ## [1.1.0] - 2026-11-30
 
 ### 新增

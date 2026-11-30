@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""把 vpn-probe config.yaml 里自建节点的端口，对齐到 PVM 当前 NAT 公网映射。
+"""检测 vpn-probe 节点端口与 PVM 当前 NAT 公网映射的偏差，并把修正**提交给 vpn-probe**。
+
+本脚本只做「检测 + 提交」，不写任何文件：config.yaml 的唯一写入者是 vpn-probe 的
+POST /api/v1/nodes/port（校验 → 备份 → 原子写 → 热更新 → 真实探测验证 → 失败回滚）。
 
 背景：懒猫云 NAT 机只改「公网端口 -> 私网端口」映射，节点 URL 里必须写公网端口。
 运维重发布（或自愈换端口）后，config.yaml 里的旧端口就失效了，表现为
@@ -18,13 +21,12 @@ connect: connection refused，进而让「更新 VLESS / 修复」误判。
   3. 改写只替换该节点 URL 行里的端口，不重排、不动注释、不碰其它字段。
 
 用法：
-  python3 node_port_reconcile.py            # 预览
-  python3 node_port_reconcile.py --apply    # 备份后写入 config.yaml
+  python3 node_port_reconcile.py            # 只预览
+  python3 node_port_reconcile.py --apply    # 提交给 vpn-probe 执行（它负责写盘与回滚）
 """
 import json
 import os
 import re
-import shutil
 import sys
 import time
 import urllib.error
@@ -36,7 +38,6 @@ PVM_ENV = "/mnt/user/appdata/personal-vps-monitor/.env"
 PVM_BASE = "http://127.0.0.1:3338"
 PROBE_BASE = "http://127.0.0.1:33335"
 UA = "Go-http-client/1.1"
-HINT = re.compile(r"vless|probe|hub|sing-box", re.I)
 
 NAME_RE = re.compile(r'^\s*-\s*name:\s*"?([^"\n]+?)"?\s*$')
 URL_RE = re.compile(r'^\s*url:\s*"?([a-z0-9]+://[^"\s]+)"?\s*$')
@@ -272,65 +273,38 @@ def main():
         print("NO_CHANGE")
         return 0
     if not apply:
-        print("DRY_RUN (add --apply to write)")
+        print("DRY_RUN (add --apply to submit to vpn-probe)")
         return 0
 
-    backup = CONFIG + ".bak." + time.strftime("%Y%m%d_%H%M%S")
-    shutil.copy2(CONFIG, backup)
-    lines = text.split("\n")
-    applied = []
-    for line_no, old, new, name in changes:
-        before = lines[line_no]
-        after = before.replace(f":{old}?", f":{new}?").replace(f":{old}\"", f":{new}\"")
-        if before == after:
-            print(f"  !! {name}: 端口替换未生效，跳过写回（避免静默失败）")
-            continue
-        lines[line_no] = after
-        applied.append((line_no, name))
-    if not applied:
-        print("NO_CHANGE (all rewrites were no-ops)")
-        return 0
-    open(CONFIG, "w", encoding="utf-8").write("\n".join(lines))
-    print(f"WROTE {CONFIG} (backup {os.path.basename(backup)}) changes={len(applied)}")
-
-    # 闭环验证：拿改后的真实 URL 直接打 /api/probe（不依赖容器是否已重载配置）。
-    # 任何一条改完不通就回滚，绝不留下「改完更糟」的配置。
-    links = []
-    for line_no, name in applied:
-        m = URL_RE.match(lines[line_no])
-        if m:
-            links.append((name, m.group(1)))
-    if not links:
-        return 0
+    # 单一写入入口：本脚本只负责「检测 + 提交」，绝不自己写 config.yaml。
+    # 真正的写入由 vpn-probe 的 /api/v1/nodes/port 完成（校验→备份→原子写→热更新→
+    # 真实探测验证→失败回滚），这样配置永远只有一个写入者、一套审计。
     token = re.search(r'^\s*auth_token:\s*"?([^"\s]+)"?', text, re.M)
-    st, body = http(PROBE_BASE + "/api/probe", "POST", token=token.group(1) if token else "",
-                    body={"links": [u for _, u in links], "is_self": True,
-                          "sync_substore": False, "timeout_seconds": 40},
-                    timeout=180)
-    if st != 200:
-        print(f"VERIFY_SKIPPED (probe api {st}: {body[:120]})")
-        return 0
-    try:
-        results = json.loads(body).get("results") or []
-    except json.JSONDecodeError:
-        print("VERIFY_SKIPPED (probe api returned non-json)")
-        return 0
-    online_by_url = {(r.get("original_url") or ""): bool(r.get("online")) for r in results}
+    token = token.group(1) if token else ""
     failed = []
-    for name, url in links:
-        ok = online_by_url.get(url)
-        if ok is True:
-            print(f"  verified {name} online")
-        elif ok is None:
-            print(f"  verified {name} UNKNOWN (not in probe results)")
+    for line_no, old, new, name in changes:
+        st, body = http(PROBE_BASE + "/api/v1/nodes/port", "POST", token=token,
+                        body={"name": name, "new_public_port": new, "reason": "pvm-nat-reconcile"},
+                        timeout=180)
+        try:
+            d = json.loads(body)
+        except json.JSONDecodeError:
+            d = {"error": body[:120]}
+        if st == 200 and d.get("status") == "updated":
+            print(f"  APPLIED {name}: {d.get('old_port')} -> {d.get('new_port')} "
+                  f"verified={d.get('verified')} {d.get('latency_ms')}ms (backup {d.get('backup')})")
+        elif st == 409:
+            print(f"  REFUSED {name}: 节点在线，端口可用，拒绝改写")
+        elif st == 422:
+            print(f"  ROLLED_BACK {name}: {d.get('detail') or d.get('error')}")
+            failed.append(name)
         else:
-            print(f"  verified {name} OFFLINE -> rollback")
+            print(f"  FAILED {name}: http {st} {d}")
             failed.append(name)
     if failed:
-        shutil.copy2(backup, CONFIG)
-        print(f"ROLLED_BACK {CONFIG} (restored {os.path.basename(backup)}) failed={failed}")
+        print(f"APPLY_FAILED {failed}")
         return 2
-    print("VERIFY_PASS")
+    print("APPLY_OK")
     return 0
 
 

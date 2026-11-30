@@ -1415,6 +1415,8 @@ func (s *APIServer) setupRoutes() {
 	s.app.Get("/api/v1/publish-jobs/latest", s.handleGetLatestPublishJob)
 	s.app.Get("/api/v1/publish-jobs/:id", s.handleGetPublishJob)
 	s.app.Post("/api/v1/publish-jobs/:id/retry", s.handleRetryPublishJob)
+	// 单一写入入口：节点端口变更（唯一允许改写 config.yaml 节点 URL 的地方）
+	s.app.Post("/api/v1/nodes/port", s.handleUpdateNodePort)
 	s.app.Get("/api/v1/subscriptions/:name/inspect", s.handleSubscriptionInspect)
 	s.app.Get("/api/v1/subscription/:name/inspect", s.handleSubscriptionInspect)
 	s.app.Get("/api/subscriptions/:name/inspect", s.handleSubscriptionInspect)

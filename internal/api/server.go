@@ -53,7 +53,9 @@ type APIServer struct {
 	policyPublisher  *publish.Manager
 	publishInitError error
 	// 策略组名单自动重发：保护指纹状态与入队判重
-	policyMu sync.Mutex
+	policyMu           sync.Mutex
+	policyPendingFP    string
+	policyPendingSince time.Time
 
 	// SubStore manifest 缓存：/api/substore/manifest 单次拉取约 17s、190KB+，
 	// 直接打远端会让「订阅与策略编排」整页阻塞，因此做 stale-while-revalidate。

@@ -114,12 +114,14 @@ func shortFP(fp string) string {
 }
 
 // startPolicyAutoSync 启动组成员集合漂移自动重发。
+// 注意：不能「一发现不同就立刻发布」——刚启动或巡检进行中时，节点集每轮都在变
+// （链式原子随家宽探完才出现），逐轮入队会造成发布风暴，还可能把「全是待巡检」的
+// 空名单写进订阅。因此要求同一指纹连续稳定 minStableFor 秒、且当前没有在途作业才入队。
 func (s *APIServer) startPolicyAutoSync() {
 	if s.policyPublisher == nil {
 		return
 	}
 	go func() {
-		// 启动先比对一次：覆盖「发布之后节点集变化但没人再手改组」的历史欠账。
 		s.checkPolicyDrift("startup")
 		tk := time.NewTicker(policyAutoSyncInterval)
 		defer tk.Stop()
@@ -129,7 +131,9 @@ func (s *APIServer) startPolicyAutoSync() {
 	}()
 }
 
-// checkPolicyDrift 计算当前指纹，与上次成功发布/已入队的指纹比对，漂移则入队发布。
+const minStableFor = 120 * time.Second
+
+// checkPolicyDrift 计算当前指纹；只有「与已发布不同、且连续稳定 minStableFor、且无在途作业」才入队。
 func (s *APIServer) checkPolicyDrift(reason string) {
 	if s.policyPublisher == nil || s.orchestrator == nil {
 		return
@@ -142,8 +146,26 @@ func (s *APIServer) checkPolicyDrift(reason string) {
 		return
 	}
 	st := s.loadPolicyState()
-	if fp == st.Published || fp == st.Requested {
+	if fp == st.Published {
+		s.policyPendingFP, s.policyPendingSince = "", time.Time{}
 		return
+	}
+	// 指纹在变：重新计时，等它稳定
+	if fp != s.policyPendingFP {
+		s.policyPendingFP, s.policyPendingSince = fp, time.Now()
+		logger.Sync("[POLICY-AUTOSYNC] 组成员集合变化 (%s): 已发布=%s 当前=%s，等待稳定 %s 后再发布",
+			reason, shortFP(st.Published), shortFP(fp), minStableFor)
+		return
+	}
+	if time.Since(s.policyPendingSince) < minStableFor {
+		return
+	}
+	// 有在途作业就别插队：Manager 会把新一轮合并成更高 revision，但排队无意义
+	if job, ok := s.policyPublisher.Latest(); ok {
+		switch job.Status {
+		case "queued", "running", "verifying":
+			return
+		}
 	}
 	job, err := s.policyPublisher.Enqueue()
 	if err != nil {
@@ -152,7 +174,8 @@ func (s *APIServer) checkPolicyDrift(reason string) {
 	}
 	st.Requested = fp
 	s.savePolicyState(st)
-	logger.Sync("[POLICY-AUTOSYNC] 组成员集合与上次发布不一致 (%s): %s -> %s，已入队发布 job=%s rev=%d",
+	s.policyPendingFP, s.policyPendingSince = "", time.Time{}
+	logger.Sync("[POLICY-AUTOSYNC] 组成员集合已稳定漂移 (%s): %s -> %s，已入队发布 job=%s rev=%d",
 		reason, shortFP(st.Published), shortFP(fp), job.ID, job.Revision)
 }
 

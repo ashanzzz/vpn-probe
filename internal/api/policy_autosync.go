@@ -57,6 +57,11 @@ func fingerprintMembers(members map[string][]string) string {
 }
 
 // collectPolicyMembers 复用发布时的同一套 filter 求值，得到当前应发布的分组名单。
+//
+// 指纹只统计 transit / residential 原子，**排除 chain**：链式原子每轮巡检随
+// 「线路机拉家宽」的探测成败出现或消失（50 条链路逐轮抖动），把它算进指纹会让
+// 集合每分钟都变一次，稳定窗口永远等不到，自动重发就退化成永不触发。
+// 链式名单本来就在每次发布时按当时的真实探测结果重建，不需要靠指纹驱动。
 func (s *APIServer) collectPolicyMembers() map[string][]string {
 	members := map[string][]string{}
 	if s.orchestrator == nil {
@@ -73,7 +78,7 @@ func (s *APIServer) collectPolicyMembers() map[string][]string {
 			}
 			names := make([]string, 0, 8)
 			for _, a := range s.orchestrator.EvaluateGroupAtoms(g.Filter) {
-				if strings.TrimSpace(a.Name) == "" {
+				if strings.TrimSpace(a.Name) == "" || a.Kind == "chain" {
 					continue
 				}
 				names = append(names, a.Name)

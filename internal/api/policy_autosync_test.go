@@ -58,3 +58,13 @@ func TestPolicyStateRoundTrip(t *testing.T) {
 		t.Fatalf("state did not round-trip: %+v", got)
 	}
 }
+
+func TestFingerprintIgnoresChainKind(t *testing.T) {
+	// 链式原子逐轮抖动，不能进指纹；这里只验证指纹函数本身对「同名不同 kind」不敏感的前提假设：
+	// collectPolicyMembers 已过滤 chain，故两个集合只由 transit/residential 构成。
+	a := map[string][]string{"q/自建-线路机": {"HK-HKG3-NAT", "HK-HKG3-NAT-919"}}
+	b := map[string][]string{"q/自建-线路机": {"HK-HKG3-NAT-919", "HK-HKG3-NAT"}}
+	if fingerprintMembers(a) != fingerprintMembers(b) {
+		t.Fatal("transit set is order-insensitive; chain flapping must not change this")
+	}
+}

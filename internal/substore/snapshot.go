@@ -163,6 +163,27 @@ func (sm *SnapshotManager) GetMetas() map[string]*SnapshotMeta {
 	return result
 }
 
+// Remove 删除指定快照的内存缓存与磁盘文件。
+// 用于自定义分组被删除后清理残留条目，避免它继续出现在 /api/sub/snapshot/status 中。
+func (sm *SnapshotManager) Remove(fileName string) {
+	if sm == nil || fileName == "" {
+		return
+	}
+
+	sm.mu.Lock()
+	delete(sm.cache, fileName)
+	delete(sm.metas, fileName)
+	delete(sm.isWarming, fileName)
+	sm.mu.Unlock()
+
+	targetPath := filepath.Join(sm.storageDir, fmt.Sprintf("%s.yaml", fileName))
+	if err := os.Remove(targetPath); err != nil && !os.IsNotExist(err) {
+		logger.Warnf("[SNAPSHOT] Failed to remove snapshot file '%s': %v", targetPath, err)
+		return
+	}
+	logger.Infof("[SNAPSHOT] Removed snapshot for '%s'", fileName)
+}
+
 // WarmupOne 针对单个文件执行后台烘焙与快照固化
 func (sm *SnapshotManager) WarmupOne(ctx context.Context, fileName string) (*SnapshotMeta, error) {
 	sm.mu.Lock()

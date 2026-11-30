@@ -218,7 +218,8 @@ func (e *Engine) ProbeOneAdvanced(ctx context.Context, link string, isSelf bool,
 			time.Sleep(150 * time.Millisecond)
 		}
 
-		sCtx, sCancel := context.WithTimeout(ctx, timeout+5*time.Second)
+		// CheckOnline 内部最多重试 2 次，外层预算需覆盖两次单次尝试 + 退避。
+		sCtx, sCancel := context.WithTimeout(ctx, timeout*2+5*time.Second)
 		launchInst, launchErr := e.sandboxMgr.LaunchWithOutbounds(sCtx, launchOutbounds, finalTag)
 		if launchErr != nil {
 			sCancel()
@@ -627,7 +628,8 @@ func (e *Engine) ProbeChainFast(ctx context.Context, chainLink string, inheritRe
 		return result
 	}
 
-	sCtx, sCancel := context.WithTimeout(ctx, timeout+5*time.Second)
+	// CheckOnline 内部最多重试 2 次，外层预算需覆盖两次单次尝试 + 退避。
+	sCtx, sCancel := context.WithTimeout(ctx, timeout*2+5*time.Second)
 	defer sCancel()
 
 	inst, launchErr := e.sandboxMgr.LaunchWithOutbounds(sCtx, launchOutbounds, finalTag)

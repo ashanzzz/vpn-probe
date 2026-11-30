@@ -3,6 +3,26 @@
 所有重要变更记录在此。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.2.3] - 2026-11-30
+
+### 修复
+
+- **家宽节点假离线**：`CheckOnline` 单次超时后直接判离线，家宽链路 p50 常在 2-4s，
+  一次抖动就被记为离线，`/api/history` 里 Korea/Frontier/StarHub 等节点 40 轮出现
+  11~14 次离线、15~19 次翻转。改为单次预算 `min(timeout, 8s)`、最多 2 次尝试、
+  失败退避 400ms（本地沙箱端口仍未监听时 100ms 快试），并抽出 `shouldRetryProbe`
+  纯函数便于单测。`engine.go` 的沙箱上下文从 `timeout+5s` 放宽到 `timeout*2+5s`，
+  覆盖两次尝试。真离线节点（如 Verizon）仍稳定判离线，只是多花一次重试预算。
+
+- **Business 快照每轮 warmup 报错**：硬编码列表里的 `Business` 在 Sub-Store manifest
+  中并不存在（只有小写 `business`），导致每 2 分 20 秒刷一次
+  `fetch rendered file 'Business' failed ... unsupported protocol scheme ""`。
+  收敛为常量 `defaultSnapshotFiles` 并去掉 `Business`，10 处调用点统一引用。
+
+- **删除自定义分组后快照残留**：`ashan-transit-priority` 删除后仍以 `failed` 状态挂在
+  `/api/sub/snapshot/status`。新增 `SnapshotManager.Remove`，删除分组时同步清理内存
+  缓存、元数据与磁盘快照文件；默认 share 不受影响。
+
 ## [1.2.2] - 2026-11-30
 
 ### 修复

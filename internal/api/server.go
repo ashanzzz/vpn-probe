@@ -37,6 +37,22 @@ import (
 	"vpn-probe/web"
 )
 
+// defaultSnapshotFiles 是需要预烘焙的订阅快照文件名。
+// 必须与 Sub-Store manifest 中实际存在的 share 名一致；大小写是不同的 share，
+// 不能合并。曾经多出的 "Business" 在 manifest 中并不存在，导致每轮 warmup
+// 都向 Sub-Store 请求一个不存在的文件并刷出 unsupported protocol scheme 错误。
+var defaultSnapshotFiles = []string{"ashan", "Ashan", "Q", "q", "business"}
+
+// isDefaultSnapshotFile 判断名字是否属于默认 share 列表。
+func isDefaultSnapshotFile(name string) bool {
+	for _, f := range defaultSnapshotFiles {
+		if f == name {
+			return true
+		}
+	}
+	return false
+}
+
 type APIServer struct {
 	app              *fiber.App
 	cfg              *config.Config
@@ -169,10 +185,10 @@ func NewAPIServer(
 	if sc != nil {
 		snapshotMgr = substore.NewSnapshotManager(sc, filepath.Join("data", "snapshots"))
 		if cfg.SubStore.Enabled {
-			snapshotMgr.StartAutoWarmup(15*time.Minute, []string{"ashan", "Ashan", "Q", "q", "business", "Business"})
+			snapshotMgr.StartAutoWarmup(15*time.Minute, defaultSnapshotFiles)
 			if sched != nil {
 				sched.SetOnSubStoreSync(func() {
-					snapshotMgr.TriggerAsyncWarmup([]string{"ashan", "Ashan", "Q", "q", "business", "Business"})
+					snapshotMgr.TriggerAsyncWarmup(defaultSnapshotFiles)
 				})
 			}
 		}
@@ -642,7 +658,7 @@ func (s *APIServer) setupRoutes() {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 		}
 		if s.snapshotMgr != nil {
-			s.snapshotMgr.TriggerAsyncWarmup([]string{"Q", "q", "ashan", "Ashan", "business", "Business"})
+			s.snapshotMgr.TriggerAsyncWarmup(defaultSnapshotFiles)
 		}
 		customlog.Audit("switch_substore_mode", c.IP(), "ashan-mode", "success", fmt.Sprintf("Switched mode to %s", req.Mode))
 		return c.JSON(state)
@@ -755,7 +771,7 @@ func (s *APIServer) setupRoutes() {
 		curr := s.substoreClient.GetCurrentMode()
 		_, _ = s.substoreClient.SetMode(c.Context(), curr)
 		if s.snapshotMgr != nil {
-			s.snapshotMgr.TriggerAsyncWarmup([]string{"Q", "q", "ashan", "Ashan", "business", "Business"})
+			s.snapshotMgr.TriggerAsyncWarmup(defaultSnapshotFiles)
 		}
 
 		customlog.Audit("update_external_sources", c.IP(), "external_sources", "success", fmt.Sprintf("Updated sources: %v", sources))
@@ -783,7 +799,7 @@ func (s *APIServer) setupRoutes() {
 		curr := s.substoreClient.GetCurrentMode()
 		_, _ = s.substoreClient.SetMode(c.Context(), curr)
 		if s.snapshotMgr != nil {
-			s.snapshotMgr.TriggerAsyncWarmup([]string{"Q", "q", "ashan", "Ashan", "business", "Business"})
+			s.snapshotMgr.TriggerAsyncWarmup(defaultSnapshotFiles)
 		}
 
 		customlog.Audit("delete_external_source", c.IP(), target, "success", fmt.Sprintf("Removed source: %s (purge=%v)", target, purge))
@@ -2456,7 +2472,7 @@ func (s *APIServer) handleTriggerSnapshotWarmup(c *fiber.Ctx) error {
 		files = req.FileNames
 	}
 	if len(files) == 0 {
-		files = []string{"ashan", "Ashan", "Q", "q", "business", "Business"}
+		files = defaultSnapshotFiles
 	}
 	s.snapshotMgr.TriggerAsyncWarmup(files)
 	return c.JSON(fiber.Map{
@@ -2582,7 +2598,7 @@ func (s *APIServer) handleSaveCustomGroup(c *fiber.Ctx) error {
 	if syncNow && s.orchestrator != nil {
 		_ = s.orchestrator.SyncAllCustomGroups(c.Context())
 		if s.snapshotMgr != nil {
-			s.snapshotMgr.TriggerAsyncWarmup([]string{def.Name, "ashan", "Ashan", "Q", "q", "business", "Business"})
+			s.snapshotMgr.TriggerAsyncWarmup(append([]string{def.Name}, defaultSnapshotFiles...))
 		}
 	}
 
@@ -2608,6 +2624,12 @@ func (s *APIServer) handleDeleteCustomGroup(c *fiber.Ctx) error {
 	purge := c.QueryBool("purge", false)
 	if purge && s.substoreClient != nil {
 		_ = s.substoreClient.DeleteSubscription(c.Context(), name)
+	}
+
+	// 自定义分组删除后同步清理它的快照，避免 /api/sub/snapshot/status 里
+	// 长期挂着一条 failed 的幽灵记录。默认 share 不在此列。
+	if s.snapshotMgr != nil && !isDefaultSnapshotFile(name) {
+		s.snapshotMgr.Remove(name)
 	}
 
 	return c.JSON(fiber.Map{
@@ -2641,7 +2663,7 @@ func (s *APIServer) handleRebuildChains(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 	}
 	if s.snapshotMgr != nil {
-		s.snapshotMgr.TriggerAsyncWarmup([]string{"ashan-master", "ashan-纯净", "ashan", "Ashan", "Q", "q", "business", "Business"})
+		s.snapshotMgr.TriggerAsyncWarmup(append([]string{"ashan-master", "ashan-纯净"}, defaultSnapshotFiles...))
 	}
 	return c.JSON(fiber.Map{
 		"status":  "ok",
@@ -2703,7 +2725,7 @@ func (s *APIServer) handleBindCustomChain(c *fiber.Ctx) error {
 			defer cancel()
 			_ = s.scheduler.SyncFiveGroupsNow(ctx)
 			if s.snapshotMgr != nil {
-				s.snapshotMgr.TriggerAsyncWarmup([]string{"ashan-master", "ashan-纯净", "ashan", "Ashan", "Q", "q", "business", "Business"})
+				s.snapshotMgr.TriggerAsyncWarmup(append([]string{"ashan-master", "ashan-纯净"}, defaultSnapshotFiles...))
 			}
 		}()
 	}
@@ -2745,7 +2767,7 @@ func (s *APIServer) handleUnbindCustomChain(c *fiber.Ctx) error {
 			defer cancel()
 			_ = s.scheduler.SyncFiveGroupsNow(ctx)
 			if s.snapshotMgr != nil {
-				s.snapshotMgr.TriggerAsyncWarmup([]string{"ashan-master", "ashan-纯净", "ashan", "Ashan", "Q", "q", "business", "Business"})
+				s.snapshotMgr.TriggerAsyncWarmup(append([]string{"ashan-master", "ashan-纯净"}, defaultSnapshotFiles...))
 			}
 		}()
 	}

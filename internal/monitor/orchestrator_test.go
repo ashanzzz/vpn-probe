@@ -727,7 +727,7 @@ func TestOrchestrator_CollectAtoms_LandingEmojiFallbackInheritance(t *testing.T)
 		{
 			ID:              "bind-emoji-fallback",
 			TransitName:     "JP-Tokyo-Softbank", // 无 emoji
-			ResidentialName: "LZ-US-Pavlov-家宽",  // 无 emoji
+			ResidentialName: "LZ-US-Pavlov-家宽",   // 无 emoji
 			ChainName:       "链式|JP-Tokyo-Softbank ➔ LZ-US-Pavlov-家宽",
 			ChainURL:        "vless://u1@1.1.1.1:443?dialerProxy=JP-Tokyo-Softbank#链式|JP-Tokyo-Softbank ➔ LZ-US-Pavlov-家宽",
 		},
@@ -1455,4 +1455,3 @@ func TestGetCategoriesSummary_TransitIsolationFromResidentialCategories(t *testi
 		}
 	}
 }
-

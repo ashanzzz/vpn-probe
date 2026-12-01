@@ -297,7 +297,7 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
     const resiClean = residentialAtoms.filter((r) => !r.china_exit).length;
     const resiChained = customChains.length;
 
-    const rttList = residentialAtoms.map((r) => r.latency_ms).filter((r) => r > 0);
+    const rttList = residentialAtoms.filter((r) => r.online && typeof r.latency_ms === 'number').map((r) => r.latency_ms);
     const avgLatency = rttList.length > 0 
       ? Math.round(rttList.reduce((a, b) => a + b, 0) / rttList.length) 
       : 0;
@@ -744,7 +744,7 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
                 id: atom.id,
                 name: atom.name,
                 protocol: atom.protocol || 'vless',
-                online: atom.latency_ms > 0,
+                online: atom.online ?? false,
                 latency_ms: atom.latency_ms,
                 china_exit: atom.china_exit,
                 exit_country: atom.country,
@@ -819,15 +819,15 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
                     >
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-semibold text-slate-700 flex items-center">
-                          <span className={`w-2 h-2 rounded-full ${atom.latency_ms > 0 ? 'bg-emerald-500' : 'bg-slate-400'} mr-1.5`} />
+                          <span className={`w-2 h-2 rounded-full ${atom.online ? 'bg-emerald-500' : 'bg-slate-400'} mr-1.5`} />
                           🔌 原生直连通道
                         </span>
                         <span className="text-2xs font-medium text-slate-500">
-                          {atom.latency_ms > 0 ? '已连通' : '待巡检'}
+                          {atom.online ? '已连通' : '离线/待巡检'}
                         </span>
                       </div>
                       <div className="flex items-center justify-between text-xs font-mono pt-1 text-slate-600">
-                        <span>直连 RTT: <b className="text-slate-800">{atom.latency_ms > 0 ? `${atom.latency_ms} ms` : '—'}</b></span>
+                        <span>直连 RTT: <b className="text-slate-800">{atom.online && typeof atom.latency_ms === 'number' ? `${atom.latency_ms} ms` : '—'}</b></span>
                         <span>国家: <b className="text-slate-800">{atom.country}</b></span>
                       </div>
                     </div>

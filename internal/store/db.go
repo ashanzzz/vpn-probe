@@ -111,6 +111,10 @@ func (s *Store) initSchema() error {
 	_, _ = s.db.Exec("ALTER TABLE probe_history ADD COLUMN exit_ip_type TEXT")
 	// speed_history 表通过 CREATE TABLE IF NOT EXISTS 确保存在
 
+	if err := s.initRecordTables(); err != nil {
+		return err
+	}
+
 	// 初始化动态多选选项卡与嵌套节点组数据表及默认预设
 	return s.InitTabTables()
 }
@@ -201,9 +205,15 @@ func (s *Store) SaveResult(ctx context.Context, res *model.NodeProbeResult) erro
 	query := `
 	INSERT INTO probe_history (
 		id, original_url, name, protocol, is_self, online, latency_ms,
-		china_exit, exit_ip, exit_country, exit_city, exit_isp, exit_ip_type, category, status_text, error_msg, diagnostic_json, split_json, tested_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		china_exit, exit_ip, exit_country, exit_city, exit_isp, exit_ip_type, category, status_text, error_msg, diagnostic_json, split_json, tested_at,
+		node_id, node_type, fault_type, offline_reason, probe_kind, run_id
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
+	res.EnsureNodeID()
+	faultType := ""
+	if res.Diagnostic != nil {
+		faultType = string(res.Diagnostic.FaultType)
+	}
 
 	isSelfInt := 0
 	if res.IsSelf {
@@ -250,6 +260,12 @@ func (s *Store) SaveResult(ctx context.Context, res *model.NodeProbeResult) erro
 		diagJSON,
 		splitJSON,
 		res.TestedAt.Format(time.RFC3339),
+		res.NodeID,
+		res.NodeType,
+		faultType,
+		res.OfflineReason,
+		res.ProbeKind,
+		res.RunID,
 	)
 	return err
 }
@@ -259,77 +275,13 @@ func (s *Store) GetRecentResults(ctx context.Context, limit int) ([]*model.NodeP
 	if limit <= 0 {
 		limit = 50
 	}
-
-	query := `
-	SELECT id, original_url, name, protocol, is_self, online, latency_ms,
-	       china_exit, exit_ip, exit_country, COALESCE(exit_city, ''), COALESCE(exit_isp, ''), COALESCE(exit_ip_type, ''),
-	       category, COALESCE(status_text, ''), error_msg,
-	       COALESCE(diagnostic_json, ''), COALESCE(split_json, ''), tested_at
-	FROM probe_history
-	ORDER BY tested_at DESC
-	LIMIT ?
-	`
+	query := `SELECT ` + probeHistoryCols + ` FROM probe_history ORDER BY tested_at DESC LIMIT ?`
 	rows, err := s.db.QueryContext(ctx, query, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
-	list := make([]*model.NodeProbeResult, 0)
-	for rows.Next() {
-		var r model.NodeProbeResult
-		var isSelfInt, onlineInt, chinaExitInt int
-		var catStr, statusText, diagJSON, splitJSON, testedAtStr string
-
-		err := rows.Scan(
-			&r.ID,
-			&r.OriginalURL,
-			&r.Name,
-			&r.Protocol,
-			&isSelfInt,
-			&onlineInt,
-			&r.LatencyMs,
-			&chinaExitInt,
-			&r.ExitIP,
-			&r.ExitCountry,
-			&r.ExitCity,
-			&r.ExitISP,
-			&r.ExitIPType,
-			&catStr,
-			&statusText,
-			&r.ErrorMsg,
-			&diagJSON,
-			&splitJSON,
-			&testedAtStr,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		r.IsSelf = isSelfInt == 1
-		r.Online = onlineInt == 1
-		r.ChinaExit = chinaExitInt == 1
-		r.Category = model.Category(catStr)
-		r.StatusText = statusText
-		r.TestedAt, _ = time.Parse(time.RFC3339, testedAtStr)
-
-		if diagJSON != "" {
-			var diag model.DiagnosticInfo
-			if json.Unmarshal([]byte(diagJSON), &diag) == nil {
-				r.Diagnostic = &diag
-			}
-		}
-
-		if splitJSON != "" {
-			var sp model.SplitInfo
-			if json.Unmarshal([]byte(splitJSON), &sp) == nil {
-				r.Split = &sp
-			}
-		}
-
-		list = append(list, &r)
-	}
-	return list, nil
+	return scanProbeRows(rows)
 }
 
 // SpeedHistoryItem 单条测速历史记录 (用于前端展示)

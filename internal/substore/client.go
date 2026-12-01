@@ -114,9 +114,9 @@ func (c *Client) SyncGroups(ctx context.Context, groups GroupUpdateMap) error {
 
 	targetSubLinks := make(map[string][]string)
 	for cat, links := range groups {
-		if len(links) == 0 {
-			continue
-		}
+		// 显式传入的空分组也要清零，避免某类节点全灭后旧订阅残留；
+		// 未传入的分类不在 map 中，不受影响。
+		_ = links
 		subName := c.getSubscriptionNameForCategory(cat)
 		if subName == "" {
 			logger.Warnf("[SUBSTORE] ⚠️ Subscription group for category '%s' is not configured; skipping to avoid polluting other groups", cat)

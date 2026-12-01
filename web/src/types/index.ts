@@ -131,6 +131,11 @@ export interface NodeProbeResult {
   tested_at?: string;
   sandbox_logs?: string[];
   speed_history?: SpeedTestHistoryItem[];
+  // 记录与日志：离线率规则字段（后端可选下发，前端容错读取）
+  offline_rate_30m?: number;
+  group_rule_state?: GroupRuleState;
+  current_group?: string;
+  last_offline_at?: string;
 }
 
 export interface TopologySummary {
@@ -225,6 +230,11 @@ export interface MonitoredNodeState {
   last_result: NodeProbeResult | null;
   last_checked: string;
   last_error?: string;
+  // 记录与日志：后端追加的只读字段（NodeState 层或 last_result 层，前端两处兼容）
+  offline_rate_30m?: number;
+  group_rule_state?: GroupRuleState;
+  current_group?: string;
+  last_offline_at?: string;
 }
 
 export type MonitorStatusMap = Record<string, MonitoredNodeState>;
@@ -522,6 +532,8 @@ export interface AtomNode {
   latency_ms: number;
   online: boolean;
   tested_at: string;
+  // 后端 AtomNode 将增加 is_self 字段（自建/外部区分）；旧响应可能缺失，前端容错
+  is_self?: boolean;
 }
 
 export type InfraType = 'nat_resi' | 'vps_resi' | 'nat_line' | 'vps_line' | 'commercial';
@@ -749,3 +761,205 @@ export interface HubCandidate {
   status?: string;
   managed: boolean;
 }
+
+// ---- 记录与日志（延迟记录 / 家宽记录 / 离线率 / 分组变更）----
+export type GroupRuleState =
+  | 'normal'
+  | 'watch'
+  | 'removed'
+  | 'recovering'
+  | 'insufficient_data'
+  | 'not_applicable';
+
+export interface OfflineRateRule {
+  window_min?: number;
+  remove_threshold?: number;
+  restore_threshold?: number;
+  watch_threshold?: number;
+  min_slots?: number;
+  min_coverage?: number;
+  restore_consecutive_online?: number;
+}
+
+export interface LatencySeriesPoint {
+  t: string;
+  online?: boolean;
+  latency_ms?: number | null;
+}
+
+export interface LatencyStats {
+  avg_ms?: number;
+  p50_ms?: number;
+  p95_ms?: number;
+  max_ms?: number;
+  sample_count?: number;
+  online_count?: number;
+  online_rate?: number;
+}
+
+export interface NodeLatencySeries {
+  node_id: string;
+  name: string;
+  is_self?: boolean;
+  node_type?: NodeType | string;
+  points: LatencySeriesPoint[];
+  stats?: LatencyStats;
+  last_checked?: string;
+}
+
+export interface LatencySeriesResponse {
+  generated_at?: string;
+  series: NodeLatencySeries[];
+}
+
+export interface ProbeRecordsResponse {
+  generated_at?: string;
+  node_id: string;
+  records: NodeProbeResult[];
+}
+
+export interface ChainSegmentState {
+  name: string;
+  online?: boolean;
+  latency_ms?: number | null;
+}
+
+export interface ResidentialChainState {
+  segments?: ChainSegmentState[];
+  composite_online?: boolean;
+}
+
+export interface SparklinePoint {
+  t: string;
+  latency_ms?: number | null;
+}
+
+export interface ResidentialRecord {
+  node_id: string;
+  name: string;
+  region?: string;
+  protocol?: string;
+  is_self?: boolean;
+  online?: boolean;
+  latency_ms?: number | null;
+  china_exit?: boolean;
+  exit_ip?: string;
+  exit_country?: string;
+  exit_city?: string;
+  exit_isp?: string;
+  exit_ip_type?: string;
+  last_offline_at?: string;
+  last_recovered_at?: string;
+  current_streak_sec?: number;
+  current_streak_state?: string;
+  offline_rate_30m?: number;
+  sample_count_30m?: number;
+  offline_count_30m?: number;
+  group_rule_state?: GroupRuleState;
+  current_group?: string;
+  removed_at?: string;
+  removed_reason?: string;
+  relay_name?: string;
+  chain?: ResidentialChainState;
+  sparkline?: SparklinePoint[];
+}
+
+export interface ResidentialRecordsResponse {
+  generated_at?: string;
+  rule?: OfflineRateRule;
+  records: ResidentialRecord[];
+}
+
+export interface OfflineEvent {
+  started_at: string;
+  ended_at?: string | null;
+  duration_sec?: number;
+  fault_type?: string;
+  status_text?: string;
+  troubleshoot_tip?: string;
+}
+
+export interface ExitIPChange {
+  changed_at: string;
+  from_ip?: string;
+  to_ip?: string;
+  from_country?: string;
+  to_country?: string;
+  from_city?: string;
+  to_city?: string;
+  from_isp?: string;
+  to_isp?: string;
+  china_exit_before?: boolean;
+  china_exit_after?: boolean;
+}
+
+export type GroupChangeReason =
+  | 'rate_remove'
+  | 'rate_restore'
+  | 'rate_watch'
+  | 'insufficient_data'
+  | 'china_change'
+  | 'online_state'
+  | 'manual'
+  | 'chain_rebuild'
+  | 'heal';
+
+export interface GroupChangeItem {
+  id: string | number;
+  changed_at: string;
+  node_id: string;
+  name: string;
+  is_self?: boolean;
+  from_group?: string;
+  to_group?: string;
+  reason?: GroupChangeReason | string;
+  evidence?: Record<string, unknown>;
+  actor?: string;
+  chain_id?: string;
+  chain_segments?: ChainSegmentState[];
+}
+
+export interface GroupChangesResponse {
+  generated_at?: string;
+  items: GroupChangeItem[];
+  next_cursor?: string | null;
+}
+
+export interface ResidentialDetail extends ResidentialRecord {
+  offline_events?: OfflineEvent[];
+  exit_ip_changes?: ExitIPChange[];
+  group_history?: GroupChangeItem[];
+}
+
+export interface ResidentialDetailResponse {
+  generated_at?: string;
+  rule?: OfflineRateRule;
+  record?: ResidentialDetail;
+  // 契约未明确详情信封：兼容直接返回记录字段的情况
+  offline_events?: OfflineEvent[];
+  exit_ip_changes?: ExitIPChange[];
+  group_history?: GroupChangeItem[];
+}
+
+export interface OfflineRateItem {
+  node_id: string;
+  name: string;
+  is_self?: boolean;
+  node_type?: NodeType | string;
+  offline_rate_30m?: number;
+  sample_count_30m?: number;
+  offline_count_30m?: number;
+  group_rule_state?: GroupRuleState;
+  current_group?: string;
+  removed_at?: string;
+}
+
+export interface OfflineRateResponse {
+  generated_at?: string;
+  rule?: OfflineRateRule;
+  items: OfflineRateItem[];
+}
+
+export type LatencyScope = 'self' | 'external' | 'all' | 'residential' | 'transit' | 'chain';
+export type LatencyWindow = '30m' | '6h' | '24h' | '7d';
+export type LatencyBucket = 'raw' | '1m' | '5m' | '1h';

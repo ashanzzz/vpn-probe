@@ -9,6 +9,7 @@ import { HealingWizard } from './components/HealingWizard';
 import { VPSCenter } from './components/VPSCenter';
 import { PipelineHub } from './components/PipelineHub';
 import { SettingsLogs } from './components/SettingsLogs';
+import { RecordsWorkspace } from './components/RecordsWorkspace';
 import { ActivityConsoleDrawer } from './components/ActivityConsoleDrawer';
 import { FeedbackProvider, useFeedback, WorkspaceTab } from './context/FeedbackContext';
 
@@ -241,6 +242,7 @@ const MainShell: React.FC<{
 
         {currentTab === 'pipeline' && <PipelineHub onRefreshGlobal={fetchStatus} />}
         {currentTab === 'vps' && <VPSCenter onOpenHealingWizard={handleOpenHealingWizard} />}
+        {currentTab === 'records' && <RecordsWorkspace />}
         {currentTab === 'settings' && <SettingsLogs focusSection={focusSection} />}
       </main>
 

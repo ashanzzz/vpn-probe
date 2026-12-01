@@ -368,6 +368,10 @@ func (e *Engine) ProbeOneAdvanced(ctx context.Context, link string, isSelf bool,
 	defer gfwCancel()
 	gfwRes := CheckGFW(gfwCtx, inst.Port, e.cfg.Probe.GoogleNCRURL, e.cfg.Probe.CloudflareTrace, timeout)
 	result.ChinaExit = gfwRes.IsChina
+	if !gfwRes.Certain {
+		// 双路判定均失败：结论不确定，标记后由调度层保持上一轮判定并隔离
+		result.ChinaExitUncertain = true
+	}
 	result.ExitIP = gfwRes.ExitIP
 	result.ExitCountry = gfwRes.ExitCountry
 	result.ExitCity = gfwRes.ExitCity
@@ -395,8 +399,8 @@ func (e *Engine) ProbeOneAdvanced(ctx context.Context, link string, isSelf bool,
 		logger.Probe("[%s] GFW check: [送中] (exit: %s, %s, %s)", parsed.Tag, gfwRes.ExitCountry, gfwRes.ExitIP, result.ExitIPType)
 	} else {
 		logger.Probe("[%s] GFW check: [不送中] (exit: %s, %s, %s)", parsed.Tag, gfwRes.ExitCountry, gfwRes.ExitIP, result.ExitIPType)
-		// 优先将不送中的健康海外节点加入探针池
-		if serverHost != "" && serverPort > 0 {
+		// 优先将不送中的健康海外节点加入探针池（判定不确定时不加入，避免污染探针池）
+		if !result.ChinaExitUncertain && serverHost != "" && serverPort > 0 {
 			e.UpdateHealthyPeer(PeerProxyCandidate{
 				Name: parsed.Tag,
 				URL:  link,
@@ -692,6 +696,9 @@ func (e *Engine) ProbeChainFast(ctx context.Context, chainLink string, inheritRe
 		defer gfwCancel()
 		gfwRes := CheckGFW(gfwCtx, inst.Port, e.cfg.Probe.GoogleNCRURL, e.cfg.Probe.CloudflareTrace, timeout)
 		result.ChinaExit = transitChinaExit || gfwRes.IsChina
+		if !gfwRes.Certain && !transitChinaExit {
+			result.ChinaExitUncertain = true
+		}
 		result.ExitIP = gfwRes.ExitIP
 		result.ExitCountry = gfwRes.ExitCountry
 		result.ExitCity = gfwRes.ExitCity

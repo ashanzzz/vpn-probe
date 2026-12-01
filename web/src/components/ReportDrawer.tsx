@@ -22,8 +22,9 @@ import {
   Compass,
   AlertTriangle
 } from 'lucide-react';
-import { NodeProbeResult, SpeedTestHistoryItem } from '../types';
+import { NodeProbeResult, SpeedTestHistoryItem, NodeLatencySeries, LatencyWindow } from '../types';
 import { api } from '../api/client';
+import { LatencyChart } from './LatencyChart';
 
 interface ReportDrawerProps {
   node: NodeProbeResult | null;
@@ -50,6 +51,10 @@ export const ReportDrawer: React.FC<ReportDrawerProps> = ({
   const [remoteHistory, setRemoteHistory] = useState<SpeedTestHistoryItem[]>([]);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [isSpeedTestingLocal, setIsSpeedTestingLocal] = useState(false);
+  const [latencyWindow, setLatencyWindow] = useState<LatencyWindow>('6h');
+  const [latencySeries, setLatencySeries] = useState<NodeLatencySeries[]>([]);
+  const [isLoadingLatency, setIsLoadingLatency] = useState(false);
+  const [latencyError, setLatencyError] = useState<string | null>(null);
 
   const nodeKey = node?.id || node?.name || '';
   const latestSpeed = node?.speed ?? node?.speed_result;
@@ -86,6 +91,42 @@ export const ReportDrawer: React.FC<ReportDrawerProps> = ({
       cancelled = true;
     };
   }, [node?.name, node?.id, latestSpeed?.tested_at]);
+
+  useEffect(() => {
+    if (activeSubTab !== 'history') return;
+    const targetId = node?.id || node?.name;
+    if (!targetId) {
+      setLatencySeries([]);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingLatency(true);
+    api.getLatencySeries({ window: latencyWindow, node_ids: [targetId] })
+      .then((res) => {
+        if (cancelled) return;
+        const list = res.series || [];
+        // 兼容按名称查询：后端未命中时再按 name 兜底匹配一次
+        if (list.length === 0 && node?.name && node.name !== targetId) {
+          return api.getLatencySeries({ window: latencyWindow, node_ids: [node.name] }).then((r2) => {
+            if (!cancelled) setLatencySeries(r2.series || []);
+          });
+        }
+        setLatencySeries(list);
+        setLatencyError(null);
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) {
+          setLatencyError(e instanceof Error ? e.message : '加载失败');
+          setLatencySeries([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingLatency(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSubTab, node?.id, node?.name, latencyWindow]);
 
   const handleRunSpeedTest = async () => {
     if (!node || isSpeedTestingLocal) return;
@@ -779,11 +820,59 @@ export const ReportDrawer: React.FC<ReportDrawerProps> = ({
           {/* TAB 2: SPEED & LATENCY HISTORY */}
           {activeSubTab === 'history' && (
             <div className="space-y-4">
+              {/* 延迟历史（探测延迟，与下方测速历史分开） */}
+              <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-900 flex items-center">
+                      <Activity className="w-4 h-4 mr-1.5 text-blue-600" />
+                      延迟历史（探测）
+                    </h4>
+                    <p className="text-2xs text-slate-500 mt-0.5">巡检探测延迟曲线，离线时段断线；与下方 10MB 测速历史分开统计</p>
+                  </div>
+                  <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+                    {(['30m', '6h', '24h', '7d'] as LatencyWindow[]).map((w) => (
+                      <button
+                        key={w}
+                        type="button"
+                        onClick={() => setLatencyWindow(w)}
+                        className={`px-2.5 py-1 rounded-md font-semibold ${latencyWindow === w ? 'bg-white text-blue-700 shadow-2xs' : 'text-slate-600'}`}
+                      >
+                        {w === '30m' ? '30 分钟' : w === '6h' ? '6 小时' : w === '24h' ? '24 小时' : '7 天'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {latencySeries[0]?.stats && (
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+                    {[
+                      { label: '平均', value: typeof latencySeries[0].stats.avg_ms === 'number' ? `${Math.round(latencySeries[0].stats.avg_ms)} ms` : '—' },
+                      { label: 'P50', value: typeof latencySeries[0].stats.p50_ms === 'number' ? `${Math.round(latencySeries[0].stats.p50_ms)} ms` : '—' },
+                      { label: 'P95', value: typeof latencySeries[0].stats.p95_ms === 'number' ? `${Math.round(latencySeries[0].stats.p95_ms)} ms` : '—' },
+                      { label: '最大', value: typeof latencySeries[0].stats.max_ms === 'number' ? `${Math.round(latencySeries[0].stats.max_ms)} ms` : '—' },
+                      { label: '在线率', value: typeof latencySeries[0].stats.online_rate === 'number' ? `${(latencySeries[0].stats.online_rate * 100).toFixed(1)}%` : '—' },
+                    ].map((c) => (
+                      <div key={c.label} className="p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                        <div className="text-2xs text-slate-500">{c.label}</div>
+                        <div className="font-mono font-bold text-xs text-slate-900 mt-0.5">{c.value}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {latencyError ? (
+                  <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">延迟历史加载失败：{latencyError}</div>
+                ) : isLoadingLatency && latencySeries.length === 0 ? (
+                  <div className="h-[200px] rounded-lg bg-slate-100 animate-pulse" />
+                ) : (
+                  <LatencyChart series={latencySeries} height={200} emptyText="该节点在所选窗口内暂无延迟样本" />
+                )}
+              </div>
+
               <div className="flex items-center justify-between">
                 <div>
                   <h4 className="text-xs font-bold text-slate-900 flex items-center">
                     <TrendingUp className="w-4 h-4 mr-1.5 text-blue-600" />
-                    10MB 历史测速与延迟采样记录
+                    10MB 历史测速记录
                   </h4>
                   <p className="text-2xs text-slate-500 mt-0.5">
                     每日高峰期 (20:30±15m) 与闲时 (04:30±15m) 平滑轮番测速沉淀，为智能分配提供参考

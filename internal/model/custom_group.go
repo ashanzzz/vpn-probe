@@ -26,18 +26,26 @@ type NodeMetadata struct {
 
 // AtomNode is a probe result with editable, non-secret classification metadata.
 type AtomNode struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	URL       string    `json:"url"`
-	Protocol  string    `json:"protocol"`
-	Country   string    `json:"country"`
-	Kind      string    `json:"kind"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	Protocol string `json:"protocol"`
+	Country  string `json:"country"`
+	Kind     string `json:"kind"`
+	// IsSelf 显式区分自建/外部导入，不再靠命名前缀猜测。
+	IsSelf    bool      `json:"is_self"`
 	InfraType InfraType `json:"infra_type,omitempty"`
 	Tags      []string  `json:"tags,omitempty"`
 	ChinaExit bool      `json:"china_exit"`
 	LatencyMs int       `json:"latency_ms"`
 	Online    bool      `json:"online"`
 	TestedAt  time.Time `json:"tested_at"`
+	// 离线率发布资格（仅自建节点适用；外部节点 GroupRuleState=not_applicable）
+	OfflineRate30m *float64   `json:"offline_rate_30m,omitempty"`
+	SampleCount30m int        `json:"sample_count_30m,omitempty"`
+	GroupRuleState string     `json:"group_rule_state,omitempty"`
+	CurrentGroup   string     `json:"current_group,omitempty"`
+	LastOfflineAt  *time.Time `json:"last_offline_at,omitempty"`
 }
 
 // GroupFilter supports the former three-kind API as well as a single canonical new contract.

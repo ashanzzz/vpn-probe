@@ -26,6 +26,15 @@ import {
   SubscriptionInspectResponse,
   VerifySubscriptionResponse,
   TopologyOverviewResponse,
+  LatencySeriesResponse,
+  ProbeRecordsResponse,
+  ResidentialRecordsResponse,
+  ResidentialDetailResponse,
+  GroupChangesResponse,
+  OfflineRateResponse,
+  LatencyScope,
+  LatencyWindow,
+  LatencyBucket,
 } from '../types';
 
 const TOKEN_KEY = 'vpn_probe_admin_token';
@@ -589,6 +598,61 @@ export const api = {
 
   async getHubStatus(): Promise<{ status: string; url: string; configured: boolean; last_sync?: string; last_error?: string }> {
     return request('/api/vps/hub/status');
+  },
+
+  // ---- 记录与日志：延迟序列 / 探测记录 / 家宽记录 / 分组变更 / 离线率 ----
+  async getLatencySeries(params?: {
+    scope?: LatencyScope;
+    window?: LatencyWindow;
+    bucket?: LatencyBucket;
+    node_ids?: string[];
+  }): Promise<LatencySeriesResponse> {
+    const q = new URLSearchParams();
+    if (params?.scope) q.set('scope', params.scope);
+    if (params?.window) q.set('window', params.window);
+    if (params?.bucket) q.set('bucket', params.bucket);
+    if (params?.node_ids && params.node_ids.length > 0) q.set('node_ids', params.node_ids.join(','));
+    const qs = q.toString();
+    return request<LatencySeriesResponse>(`/api/nodes/latency-series${qs ? '?' + qs : ''}`);
+  },
+
+  async getProbeRecords(nodeId: string, params?: { limit?: number; before?: string }): Promise<ProbeRecordsResponse> {
+    const q = new URLSearchParams();
+    if (params?.limit != null) q.set('limit', String(params.limit));
+    if (params?.before) q.set('before', params.before);
+    const qs = q.toString();
+    return request<ProbeRecordsResponse>(`/api/nodes/${encodeURIComponent(nodeId)}/probe-records${qs ? '?' + qs : ''}`);
+  },
+
+  async getResidentialRecords(): Promise<ResidentialRecordsResponse> {
+    return request<ResidentialRecordsResponse>('/api/residential/records');
+  },
+
+  async getResidentialDetail(id: string): Promise<ResidentialDetailResponse> {
+    return request<ResidentialDetailResponse>(`/api/residential/records/${encodeURIComponent(id)}`);
+  },
+
+  async getGroupChanges(params?: {
+    node_id?: string;
+    reason?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    cursor?: string;
+  }): Promise<GroupChangesResponse> {
+    const q = new URLSearchParams();
+    if (params?.node_id) q.set('node_id', params.node_id);
+    if (params?.reason) q.set('reason', params.reason);
+    if (params?.from) q.set('from', params.from);
+    if (params?.to) q.set('to', params.to);
+    if (params?.limit != null) q.set('limit', String(params.limit));
+    if (params?.cursor) q.set('cursor', params.cursor);
+    const qs = q.toString();
+    return request<GroupChangesResponse>(`/api/group-changes${qs ? '?' + qs : ''}`);
+  },
+
+  async getOfflineRate(): Promise<OfflineRateResponse> {
+    return request<OfflineRateResponse>('/api/nodes/offline-rate');
   },
 };
 

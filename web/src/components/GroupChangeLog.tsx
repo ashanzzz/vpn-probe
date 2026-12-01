@@ -2,12 +2,12 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
 import type { GroupChangeItem } from '../types';
-import { GROUP_CHANGE_REASON_LABELS, evidenceSummary, fmtTime, reasonLabel } from './records/format';
+import { GROUP_CHANGE_REASON_LABELS, evidenceSummary, fmtTime, groupRuleLabel, reasonLabel } from './records/format';
 
 const PAGE_SIZE = 50;
 
 function toCsv(items: GroupChangeItem[]): string {
-  const header = ['id', 'changed_at', 'node_id', 'name', 'is_self', 'from_group', 'to_group', 'reason', 'actor', 'chain_id', 'evidence'];
+  const header = ['id', 'changed_at', 'node_id', 'name', 'is_self', 'from_state', 'to_state', 'from_group', 'to_group', 'reason', 'actor', 'chain_id', 'evidence'];
   const esc = (v: unknown) => {
     const s = v === undefined || v === null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
     return `"${s.replace(/"/g, '""')}"`;
@@ -235,7 +235,12 @@ export const GroupChangeLog: React.FC = () => {
                       <div className="font-semibold text-slate-900">{i.name || i.node_id}</div>
                       <div className="text-2xs text-slate-400 font-mono">{i.node_id} · {i.is_self === false ? '外部' : '自建'}</div>
                     </td>
-                    <td className="px-3 py-2 font-mono">{i.from_group || '—'} → <b>{i.to_group || '—'}</b></td>
+                    <td className="px-3 py-2 font-mono">
+                      <div>{i.from_group || '—'} → <b>{i.to_group || '—'}</b></div>
+                      {(i.from_state || i.to_state) && (
+                        <div className="text-2xs text-slate-400 font-sans">{groupRuleLabel(i.from_state)} → {groupRuleLabel(i.to_state)}</div>
+                      )}
+                    </td>
                     <td className="px-3 py-2">
                       <span className="inline-flex px-1.5 py-0.5 rounded text-2xs font-mono bg-blue-50 text-blue-700 border border-blue-200">
                         {reasonLabel(i.reason)}

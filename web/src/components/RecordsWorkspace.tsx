@@ -176,7 +176,7 @@ const LatencySegment: React.FC = () => {
                   <th className="px-3 py-2">出口 IP</th>
                   <th className="px-3 py-2">国家</th>
                   <th className="px-3 py-2">送中</th>
-                  <th className="px-3 py-2">分类</th>
+                  <th className="px-3 py-2">故障类型</th>
                   <th className="px-3 py-2">状态文本</th>
                 </tr>
               </thead>
@@ -187,15 +187,15 @@ const LatencySegment: React.FC = () => {
                   <tr><td colSpan={8} className="px-3 py-6 text-center text-slate-400 font-sans">暂无原始探测记录</td></tr>
                 ) : (
                   (probePoll.data?.records || []).map((r, i) => (
-                    <tr key={r.id || i} className="hover:bg-slate-50">
+                    <tr key={i} className="hover:bg-slate-50">
                       <td className="px-3 py-2 text-slate-600">{fmtTime(r.tested_at)}</td>
                       <td className="px-3 py-2">{r.online ? <span className="text-emerald-700">在线</span> : <span className="text-red-700">离线</span>}</td>
                       <td className="px-3 py-2">{r.online ? fmtMs(r.latency_ms) : '—'}</td>
                       <td className="px-3 py-2">{r.exit_ip || '—'}</td>
                       <td className="px-3 py-2">{r.exit_country || '—'}</td>
                       <td className="px-3 py-2">{r.china_exit ? '送中' : '不送中'}</td>
-                      <td className="px-3 py-2">{r.category || '—'}</td>
-                      <td className="px-3 py-2 text-slate-500">{r.diagnostic?.status_text || '—'}</td>
+                      <td className="px-3 py-2">{r.fault_type || r.offline_reason || '—'}</td>
+                      <td className="px-3 py-2 text-slate-500">{r.status_text || '—'}</td>
                     </tr>
                   ))
                 )}
@@ -215,6 +215,9 @@ const OfflineSegment: React.FC = () => {
     autoRefresh ? 30 : 0,
     []
   );
+  // summary 计数（后端 /api/summary 的离线率附加字段，验收 L3）
+  const summaryPoll = usePolling(() => api.getSummary(), autoRefresh ? 30 : 0, []);
+  const summaryCounts = summaryPoll.data?.summary;
   const items = useMemo(() => {
     const list = [...(data?.items || [])];
     list.sort((a, b) => (b.offline_rate_30m ?? -1) - (a.offline_rate_30m ?? -1));
@@ -230,6 +233,8 @@ const OfflineSegment: React.FC = () => {
           <h3 className="text-sm font-bold text-slate-900">离线率与分组状态</h3>
           <p className="text-2xs text-slate-500 mt-0.5">
             {ruleSummaryText(data?.rule) || '阈值以后端规则下发为准'} · 已剔除 {removedCount} · 观察/恢复中 {watchCount}
+            {typeof summaryCounts?.removed_by_offline_rate_nodes === 'number' && ` · 汇总已剔除 ${summaryCounts.removed_by_offline_rate_nodes}`}
+            {typeof summaryCounts?.near_threshold_nodes === 'number' && ` · 近阈值 ${summaryCounts.near_threshold_nodes}`}
             {lastUpdated ? ` · 更新于 ${fmtTime(lastUpdated)}` : ''}
           </p>
         </div>

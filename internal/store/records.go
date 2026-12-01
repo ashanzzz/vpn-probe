@@ -282,9 +282,19 @@ const probeHistoryCols = `id, original_url, name, protocol, is_self, online, lat
 	COALESCE(node_id,''), COALESCE(node_type,''), COALESCE(fault_type,''), COALESCE(offline_reason,''), COALESCE(probe_kind,''), COALESCE(run_id,'')`
 
 // GetNodeSamples 按节点 + 时间窗查询探测样本（升序）。
+// node_id 精确匹配无结果时回退按 name 匹配（兼容历史行 node_id 未回填、
+// 前端以名称查询的场景，见验收 H1）。
 func (s *Store) GetNodeSamples(ctx context.Context, nodeID string, from, to time.Time, probeKinds []string) ([]*model.NodeProbeResult, error) {
-	q := `SELECT ` + probeHistoryCols + ` FROM probe_history WHERE node_id = ? AND tested_at >= ? AND tested_at <= ?`
-	args := []any{nodeID, from.Format(time.RFC3339), to.Format(time.RFC3339)}
+	out, err := s.getNodeSamplesBy(ctx, "node_id", nodeID, from, to, probeKinds)
+	if err != nil || len(out) > 0 {
+		return out, err
+	}
+	return s.getNodeSamplesBy(ctx, "name", nodeID, from, to, probeKinds)
+}
+
+func (s *Store) getNodeSamplesBy(ctx context.Context, col, val string, from, to time.Time, probeKinds []string) ([]*model.NodeProbeResult, error) {
+	q := `SELECT ` + probeHistoryCols + ` FROM probe_history WHERE ` + col + ` = ? AND tested_at >= ? AND tested_at <= ?`
+	args := []any{val, from.Format(time.RFC3339), to.Format(time.RFC3339)}
 	if len(probeKinds) > 0 {
 		ph := make([]string, len(probeKinds))
 		for i, k := range probeKinds {
@@ -324,12 +334,21 @@ func (s *Store) GetSamplesInWindow(ctx context.Context, from, to time.Time, prob
 }
 
 // GetProbeRecords 单节点原始探测记录（降序，游标分页）。
+// node_id 精确匹配无结果时回退按 name 匹配（与 GetNodeSamples 一致）。
 func (s *Store) GetProbeRecords(ctx context.Context, nodeID string, limit int, before time.Time) ([]*model.NodeProbeResult, error) {
+	out, err := s.getProbeRecordsBy(ctx, "node_id", nodeID, limit, before)
+	if err != nil || len(out) > 0 {
+		return out, err
+	}
+	return s.getProbeRecordsBy(ctx, "name", nodeID, limit, before)
+}
+
+func (s *Store) getProbeRecordsBy(ctx context.Context, col, val string, limit int, before time.Time) ([]*model.NodeProbeResult, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	q := `SELECT ` + probeHistoryCols + ` FROM probe_history WHERE node_id = ?`
-	args := []any{nodeID}
+	q := `SELECT ` + probeHistoryCols + ` FROM probe_history WHERE ` + col + ` = ?`
+	args := []any{val}
 	if !before.IsZero() {
 		q += ` AND tested_at < ?`
 		args = append(args, before.Format(time.RFC3339))
@@ -374,7 +393,7 @@ func (s *Store) SaveChainResult(ctx context.Context, res *model.NodeProbeResult,
 	return err
 }
 
-// ChainHistoryItem 链历史行（供整链离线率计算）。
+// ChainHistoryItem 链历史行（供整链离线率计算与家宽链状态展示）。
 type ChainHistoryItem struct {
 	ChainID       string
 	ChainName     string
@@ -385,29 +404,56 @@ type ChainHistoryItem struct {
 	ChinaExit     bool
 	FailedSegment string
 	OfflineReason string
+	Segments      []model.ChainSegmentResult
 	TestedAt      time.Time
 }
 
-func (s *Store) GetChainSamples(ctx context.Context, from, to time.Time) ([]*ChainHistoryItem, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT chain_id, COALESCE(chain_name,''), COALESCE(transit_name,''), COALESCE(landing_name,''), online, latency_ms, china_exit, COALESCE(failed_segment,''), COALESCE(offline_reason,''), tested_at FROM chain_history WHERE tested_at >= ? AND tested_at <= ? ORDER BY tested_at ASC`, from.Format(time.RFC3339), to.Format(time.RFC3339))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+const chainHistoryCols = `chain_id, COALESCE(chain_name,''), COALESCE(transit_name,''), COALESCE(landing_name,''), online, latency_ms, china_exit, COALESCE(failed_segment,''), COALESCE(offline_reason,''), COALESCE(segments_json,''), tested_at`
+
+func scanChainRows(rows *sql.Rows) ([]*ChainHistoryItem, error) {
 	var out []*ChainHistoryItem
 	for rows.Next() {
 		var it ChainHistoryItem
 		var onlineInt, chinaInt int
-		var tested string
-		if err := rows.Scan(&it.ChainID, &it.ChainName, &it.TransitName, &it.LandingName, &onlineInt, &it.LatencyMs, &chinaInt, &it.FailedSegment, &it.OfflineReason, &tested); err != nil {
+		var segJSON, tested string
+		if err := rows.Scan(&it.ChainID, &it.ChainName, &it.TransitName, &it.LandingName, &onlineInt, &it.LatencyMs, &chinaInt, &it.FailedSegment, &it.OfflineReason, &segJSON, &tested); err != nil {
 			return nil, err
 		}
 		it.Online = onlineInt == 1
 		it.ChinaExit = chinaInt == 1
+		if segJSON != "" {
+			_ = json.Unmarshal([]byte(segJSON), &it.Segments)
+		}
 		it.TestedAt, _ = time.Parse(time.RFC3339, tested)
 		out = append(out, &it)
 	}
 	return out, nil
+}
+
+func (s *Store) GetChainSamples(ctx context.Context, from, to time.Time) ([]*ChainHistoryItem, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+chainHistoryCols+` FROM chain_history WHERE tested_at >= ? AND tested_at <= ? ORDER BY tested_at ASC`, from.Format(time.RFC3339), to.Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanChainRows(rows)
+}
+
+// GetLatestChainForLanding 返回某家宽（落地端）最近一条链探测结果，无记录时返回 nil。
+func (s *Store) GetLatestChainForLanding(ctx context.Context, landingName string) (*ChainHistoryItem, error) {
+	if landingName == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+chainHistoryCols+` FROM chain_history WHERE landing_name = ? ORDER BY tested_at DESC LIMIT 1`, landingName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items, err := scanChainRows(rows)
+	if err != nil || len(items) == 0 {
+		return nil, err
+	}
+	return items[0], nil
 }
 
 // SaveGroupChange 写一条分组变更流水。
@@ -537,6 +583,22 @@ func (s *Store) SaveNodeEvent(ctx context.Context, e *model.NodeEvent) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO node_events (node_id, name, event_type, started_at, ended_at, fault_type, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.NodeID, e.Name, e.EventType, e.StartedAt.Format(time.RFC3339), ended, e.FaultType, detail, created.Format(time.RFC3339))
 	return err
+}
+
+// CloseOfflineEvent 回填该节点最近一条未闭合 offline_start 事件的 ended_at（恢复配对）。
+// 返回是否命中一行。
+func (s *Store) CloseOfflineEvent(ctx context.Context, nodeID string, endedAt time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE node_events SET ended_at = ?
+		WHERE id = (SELECT id FROM node_events
+			WHERE node_id = ? AND event_type = 'offline_start' AND (ended_at IS NULL OR ended_at = '')
+			ORDER BY started_at DESC LIMIT 1)`,
+		endedAt.Format(time.RFC3339), nodeID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (s *Store) GetNodeEvents(ctx context.Context, nodeID string, limit int) ([]*model.NodeEvent, error) {

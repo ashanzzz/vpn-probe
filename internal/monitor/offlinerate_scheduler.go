@@ -156,6 +156,11 @@ func (s *Scheduler) evaluateOfflineRates(ctx context.Context, runID string, engi
 		if changed {
 			stateSince = now
 			home := ResolveHomeGroup(ni.nodeType, ni.online, ni.chinaExit, ni.region)
+			// FromGroup 取上一条变更流水的 ToGroup（无历史时为空），使分组迁移可追溯（验收 M4）
+			fromGroup := ""
+			if prev, _, err := s.store.GetGroupChanges(ctx, store.GroupChangeFilter{NodeID: ni.nodeID, Limit: 1}); err == nil && len(prev) > 0 {
+				fromGroup = prev[0].ToGroup
+			}
 			_ = s.store.SaveGroupChange(ctx, &model.GroupChangeLogEntry{
 				ChangedAt: now,
 				NodeID:    ni.nodeID,
@@ -164,6 +169,7 @@ func (s *Scheduler) evaluateOfflineRates(ctx context.Context, runID string, engi
 				NodeKind:  ni.nodeType,
 				FromState: string(prevState),
 				ToState:   string(machine.State),
+				FromGroup: fromGroup,
 				ToGroup:   home,
 				Reason:    reason,
 				Actor:     "scheduler",
@@ -227,9 +233,23 @@ func (s *Scheduler) evaluateOfflineRates(ctx context.Context, runID string, engi
 			}
 			if changed && meta != nil {
 				stateSince = now
+				// 链条目补 FromGroup/ToGroup（验收 M4）：FromGroup 取上一条流水 ToGroup；
+				// ToGroup 按落地端家宽的地区与送中结论推导（与五组编排的链归组口径一致）。
+				fromGroup := ""
+				if prev, _, err := s.store.GetGroupChanges(ctx, store.GroupChangeFilter{NodeID: chainID, Limit: 1}); err == nil && len(prev) > 0 {
+					fromGroup = prev[0].ToGroup
+				}
+				landingRegion := ""
+				s.mu.RLock()
+				if st, ok := s.nodeStates[meta.LandingName]; ok && st != nil && st.LastResult != nil {
+					landingRegion = model.ResolveCountry(st.LastResult.ExitCountry, st.LastResult.Name)
+				}
+				s.mu.RUnlock()
+				toGroup := ResolveHomeGroup("residential", meta.Online, meta.ChinaExit, landingRegion)
 				_ = s.store.SaveGroupChange(ctx, &model.GroupChangeLogEntry{
 					ChangedAt: now, NodeID: chainID, Name: meta.ChainName, IsSelf: true, NodeKind: "chain",
 					FromState: string(prevState), ToState: string(machine.State), Reason: reason,
+					FromGroup: fromGroup, ToGroup: toGroup,
 					Actor: "scheduler", RunID: runID, ChainID: chainID,
 					Evidence: map[string]any{
 						"offline_rate": snap.OfflineRate, "slots_valid": snap.SlotsValid,
@@ -310,6 +330,9 @@ func (s *Scheduler) recordNodeEvents(ctx context.Context, old, newRes *model.Nod
 		})
 	}
 	if !old.Online && newRes.Online {
+		// 恢复时先回填未闭合 offline_start 的 ended_at（事件配对，验收 M3），
+		// 再保留 offline_end 行供最近恢复时间等既有消费方使用。
+		_, _ = s.store.CloseOfflineEvent(ctx, nodeID, now)
 		_ = s.store.SaveNodeEvent(ctx, &model.NodeEvent{
 			NodeID: nodeID, Name: newRes.Name, EventType: "offline_end", StartedAt: now, EndedAt: &now,
 			Detail: map[string]any{"latency_ms": newRes.LatencyMs},

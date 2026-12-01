@@ -92,3 +92,76 @@ func TestCleanupRetentionDeletesOld(t *testing.T) {
 		t.Fatalf("hourly aggregate missing: %v len=%d", err, len(hourly))
 	}
 }
+
+func TestGetNodeSamplesNameFallback(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+	res := &model.NodeProbeResult{
+		ID: "id-fb", NodeID: "stable-1", Name: "node-a", OriginalURL: "vless://x@1.2.3.4:443#node-a",
+		Protocol: "vless", NodeType: "transit", IsSelf: true, Online: true, LatencyMs: 120,
+		ProbeKind: model.ProbeKindHealth, TestedAt: now,
+	}
+	if err := s.SaveResult(ctx, res); err != nil {
+		t.Fatalf("SaveResult: %v", err)
+	}
+	// 按名称查询：node_id 精确匹配未命中时回退 name（验收 H1 后端兜底）
+	samples, err := s.GetNodeSamples(ctx, "node-a", now.Add(-time.Hour), now.Add(time.Hour), nil)
+	if err != nil || len(samples) != 1 {
+		t.Fatalf("GetNodeSamples by name: %v len=%d", err, len(samples))
+	}
+	recs, err := s.GetProbeRecords(ctx, "node-a", 10, time.Time{})
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("GetProbeRecords by name: %v len=%d", err, len(recs))
+	}
+	// 按稳定 ID 查询仍命中
+	samples, err = s.GetNodeSamples(ctx, "stable-1", now.Add(-time.Hour), now.Add(time.Hour), nil)
+	if err != nil || len(samples) != 1 {
+		t.Fatalf("GetNodeSamples by stable id: %v len=%d", err, len(samples))
+	}
+}
+
+func TestCloseOfflineEventAndChainSegments(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+	start := now.Add(-10 * time.Minute)
+	if err := s.SaveNodeEvent(ctx, &model.NodeEvent{
+		NodeID: "resi-a", Name: "resi-a", EventType: "offline_start", StartedAt: start,
+	}); err != nil {
+		t.Fatalf("SaveNodeEvent: %v", err)
+	}
+	closed, err := s.CloseOfflineEvent(ctx, "resi-a", now)
+	if err != nil || !closed {
+		t.Fatalf("CloseOfflineEvent: closed=%v err=%v", closed, err)
+	}
+	events, err := s.GetNodeEvents(ctx, "resi-a", 10)
+	if err != nil || len(events) != 1 || events[0].EndedAt == nil || !events[0].EndedAt.Equal(now) {
+		t.Fatalf("event not closed: %v %+v", err, events)
+	}
+	// 无未闭合事件时返回 false
+	closed, err = s.CloseOfflineEvent(ctx, "resi-a", now)
+	if err != nil || closed {
+		t.Fatalf("CloseOfflineEvent second time: closed=%v err=%v", closed, err)
+	}
+
+	// 链结果带分段落库，按落地端取最近一条
+	chainRes := &model.NodeProbeResult{
+		ID: "chain-1", NodeID: "chain-a", Name: "transit-a→resi-a", Online: true, LatencyMs: 200,
+		ProbeKind: model.ProbeKindChain, TestedAt: now,
+		Segments: []model.ChainSegmentResult{
+			{Name: "transit-a", Role: "transit", Online: true, LatencyMs: 80, LatencySource: "measured", TestedAt: now},
+			{Name: "resi-a", Role: "landing", Online: true, LatencyMs: 120, LatencySource: "measured", TestedAt: now},
+		},
+	}
+	if err := s.SaveChainResult(ctx, chainRes, "transit-a", "resi-a"); err != nil {
+		t.Fatalf("SaveChainResult: %v", err)
+	}
+	latest, err := s.GetLatestChainForLanding(ctx, "resi-a")
+	if err != nil || latest == nil || latest.TransitName != "transit-a" || len(latest.Segments) != 2 {
+		t.Fatalf("GetLatestChainForLanding: %v %+v", err, latest)
+	}
+	if latest.Segments[1].Name != "resi-a" || latest.Segments[1].LatencyMs != 120 {
+		t.Fatalf("segments lost: %+v", latest.Segments)
+	}
+}

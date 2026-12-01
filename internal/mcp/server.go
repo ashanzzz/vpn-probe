@@ -145,7 +145,8 @@ func (m *MCPServer) handleProbeLinks(ctx context.Context, request mcp.CallToolRe
 
 	// 同步到 SubStore
 	if syncSubstore && m.substoreClient != nil && m.cfg.SubStore.Enabled {
-		groups := make(substore.GroupUpdateMap)
+		// 显式包含全部已知分类（空分类传空切片），使 SyncGroups 空组清零可达（验收 G2）
+		groups := substore.NewFullGroupUpdateMap()
 		for _, res := range resp.Results {
 			groups[res.Category] = append(groups[res.Category], res.OriginalURL)
 		}

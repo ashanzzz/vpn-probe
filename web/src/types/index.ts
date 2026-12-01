@@ -103,13 +103,34 @@ export interface ChainInfo {
   optimized_speed_mb_s?: number;
 }
 
+export interface ChainSegmentResult {
+  name: string;
+  role?: string; // transit | landing
+  online: boolean;
+  latency_ms: number;
+  latency_source?: string; // measured | inherited | composite
+  china_exit?: boolean;
+  fault_type?: string;
+  tested_at?: string;
+}
+
 export interface NodeProbeResult {
   id: string;
+  node_id?: string; // 稳定节点身份键（后端 StableNodeID，记录类接口以此查询）
+  probe_kind?: string; // health | split | manual | chain
+  run_id?: string;
   name: string;
   protocol: string;
   online: boolean;
   latency_ms: number;
   china_exit: boolean;
+  china_exit_uncertain?: boolean;
+  failed_segment?: string;
+  segments?: ChainSegmentResult[];
+  status_text?: string;
+  error_msg?: string;
+  offline_reason?: string;
+  score?: number;
   exit_ip?: string;
   exit_country: string;
   exit_city?: string;
@@ -794,7 +815,9 @@ export interface LatencyStats {
   max_ms?: number;
   sample_count?: number;
   online_count?: number;
+  offline_count?: number;
   online_rate?: number;
+  offline_rate_30m?: number | null;
 }
 
 export interface NodeLatencySeries {
@@ -809,13 +832,31 @@ export interface NodeLatencySeries {
 
 export interface LatencySeriesResponse {
   generated_at?: string;
+  window?: string;
+  bucket?: string;
+  scope?: string;
   series: NodeLatencySeries[];
+}
+
+// 后端 probe-records 返回的精简记录形状（非完整 NodeProbeResult）
+export interface ProbeRecordItem {
+  tested_at?: string;
+  online: boolean;
+  latency_ms: number;
+  fault_type?: string;
+  offline_reason?: string;
+  probe_kind?: string;
+  china_exit?: boolean;
+  exit_ip?: string;
+  exit_country?: string;
+  status_text?: string;
 }
 
 export interface ProbeRecordsResponse {
   generated_at?: string;
   node_id: string;
-  records: NodeProbeResult[];
+  records: ProbeRecordItem[];
+  next_before?: string | null;
 }
 
 export interface ChainSegmentState {
@@ -904,12 +945,22 @@ export type GroupChangeReason =
   | 'chain_rebuild'
   | 'heal';
 
+export interface ChinaExitChange {
+  changed_at: string;
+  from?: boolean;
+  to?: boolean;
+  exit_ip?: string;
+}
+
 export interface GroupChangeItem {
   id: string | number;
   changed_at: string;
   node_id: string;
   name: string;
   is_self?: boolean;
+  node_kind?: string;
+  from_state?: string;
+  to_state?: string;
   from_group?: string;
   to_group?: string;
   reason?: GroupChangeReason | string;
@@ -928,6 +979,7 @@ export interface GroupChangesResponse {
 export interface ResidentialDetail extends ResidentialRecord {
   offline_events?: OfflineEvent[];
   exit_ip_changes?: ExitIPChange[];
+  china_exit_changes?: ChinaExitChange[];
   group_history?: GroupChangeItem[];
 }
 
@@ -938,6 +990,7 @@ export interface ResidentialDetailResponse {
   // 契约未明确详情信封：兼容直接返回记录字段的情况
   offline_events?: OfflineEvent[];
   exit_ip_changes?: ExitIPChange[];
+  china_exit_changes?: ChinaExitChange[];
   group_history?: GroupChangeItem[];
 }
 
@@ -962,4 +1015,18 @@ export interface OfflineRateResponse {
 
 export type LatencyScope = 'self' | 'external' | 'all' | 'residential' | 'transit' | 'chain';
 export type LatencyWindow = '30m' | '6h' | '24h' | '7d';
-export type LatencyBucket = 'raw' | '1m' | '5m' | '1h';
+export type LatencyBucket = 'raw' | '5m' | '1h';
+
+// /api/summary 汇总计数（离线率看板消费）
+export interface SummaryResponse {
+  summary?: {
+    total_nodes?: number;
+    removed_by_offline_rate_nodes?: number;
+    near_threshold_nodes?: number;
+    healthy_nodes?: number;
+    nodes_requiring_action?: number;
+    [key: string]: unknown;
+  };
+  healthy_nodes?: unknown[];
+  nodes_requiring_action?: unknown[];
+}

@@ -267,8 +267,9 @@ func (s *APIServer) setupRoutes() {
 				return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "admin privilege required to reveal unmasked urls"})
 			}
 			customlog.Audit("reveal_nodes", c.IP(), "/api/monitor/status", "success", "Caller retrieved unmasked node URLs")
-			return c.JSON(status)
 		}
+		// reveal 与非 reveal 共用同一条目构造，保证离线率字段形状一致（验收 M7）；
+		// 差别仅在 URL 是否脱敏。
 		masked := make(map[string]any, len(status))
 		for k, v := range status {
 			if v == nil {
@@ -276,12 +277,16 @@ func (s *APIServer) setupRoutes() {
 			}
 			clone := *v
 			cfgClone := clone.Config
-			cfgClone.URL = MaskNodeURL(cfgClone.URL)
+			if !reveal {
+				cfgClone.URL = MaskNodeURL(cfgClone.URL)
+			}
 			clone.Config = cfgClone
 			nodeID := cfgClone.Name
 			if clone.LastResult != nil {
 				resClone := *clone.LastResult
-				resClone.OriginalURL = MaskNodeURL(resClone.OriginalURL)
+				if !reveal {
+					resClone.OriginalURL = MaskNodeURL(resClone.OriginalURL)
+				}
 				clone.LastResult = &resClone
 				nodeID = model.StableNodeID(&resClone)
 			}
@@ -1560,7 +1565,8 @@ func (s *APIServer) handleProbe(c *fiber.Ctx) error {
 
 	// 同步到 SubStore
 	if req.SyncSubStore && s.substoreClient != nil && s.cfg.SubStore.Enabled {
-		groups := make(substore.GroupUpdateMap)
+		// 显式包含全部已知分类（空分类传空切片），使 SyncGroups 空组清零可达（验收 G2）
+		groups := substore.NewFullGroupUpdateMap()
 		for _, res := range resp.Results {
 			groups[res.Category] = append(groups[res.Category], res.OriginalURL)
 		}
@@ -1595,19 +1601,57 @@ func (s *APIServer) handleGetHistory(c *fiber.Ctx) error {
 	return c.JSON(records)
 }
 
-// handleGetGroupSubscription 提供纯文本节点订阅列表，可直接配置给 SubStore 作为订阅源
+// removedNodeKeySet 汇总离线率剔除节点的匹配键（node_id/名称/URL）。
+// 调度器内存剔除集合优先，持久化状态表（published=0）兜底，覆盖重启后状态机尚未重算的窗口。
+func (s *APIServer) removedNodeKeySet(ctx context.Context) map[string]bool {
+	out := map[string]bool{}
+	if s.scheduler != nil {
+		for _, st := range s.scheduler.GetStatus() {
+			if st == nil {
+				continue
+			}
+			id := st.Config.Name
+			if st.LastResult != nil {
+				id = model.StableNodeID(st.LastResult)
+			}
+			if s.scheduler.IsNodeRemoved(id, st.Config.Name, st.Config.URL) {
+				out[id] = true
+				out[st.Config.Name] = true
+				out[st.Config.URL] = true
+			}
+		}
+	}
+	if s.store != nil {
+		if rows, err := s.store.ListOfflineRateStates(ctx); err == nil {
+			for _, row := range rows {
+				if !row.Published {
+					out[row.NodeID] = true
+					out[row.Name] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// handleGetGroupSubscription 提供纯文本节点订阅列表，可直接配置给 SubStore 作为订阅源。
+// 离线率规则已剔除（未发布）的节点一律排除，避免从反向订阅残留进 SubStore（验收 G1）。
 func (s *APIServer) handleGetGroupSubscription(c *fiber.Ctx) error {
 	groupName := c.Params("group")
 	records, err := s.store.GetRecentResults(c.Context(), 200)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).SendString(err.Error())
 	}
+	removed := s.removedNodeKeySet(c.Context())
 
 	var matchedLinks []string
 	seen := make(map[string]bool)
 
 	for _, r := range records {
 		if seen[r.OriginalURL] {
+			continue
+		}
+		if removed[model.StableNodeID(r)] || removed[r.Name] || removed[r.OriginalURL] {
 			continue
 		}
 

@@ -104,6 +104,30 @@ func (c *Client) GetConfig() *config.SubStoreConfig {
 // GroupUpdateMap 按类别分组的节点链接集合
 type GroupUpdateMap map[model.Category][]string
 
+// AllCategories 返回 SyncGroups 认识的全部已知分类（含无订阅映射的离线类，同步时跳过）。
+func AllCategories() []model.Category {
+	return []model.Category{
+		model.CategorySelfOnline,
+		model.CategorySelfOffline,
+		model.CategorySelfOnlineChina,
+		model.CategorySelfOnlineClean,
+		model.CategoryExtOnlineClean,
+		model.CategoryExtOnlineChina,
+		model.CategoryExtOffline,
+	}
+}
+
+// NewFullGroupUpdateMap 构造包含全部已知分类的空 map（空分类为空切片）。
+// 调用方用它初始化后再 append 本批次结果，缺席分类会以显式空组进入 SyncGroups
+// 并被清零，避免某类节点全灭后旧订阅残留（验收 G2）。
+func NewFullGroupUpdateMap() GroupUpdateMap {
+	m := make(GroupUpdateMap, len(AllCategories()))
+	for _, cat := range AllCategories() {
+		m[cat] = []string{}
+	}
+	return m
+}
+
 // SyncGroups 将分类好的节点链接更新到远程 SubStore 的指定分组/订阅
 func (c *Client) SyncGroups(ctx context.Context, groups GroupUpdateMap) error {
 	cfg := c.GetConfig()

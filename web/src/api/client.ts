@@ -32,6 +32,7 @@ import {
   ResidentialDetailResponse,
   GroupChangesResponse,
   OfflineRateResponse,
+  SummaryResponse,
   LatencyScope,
   LatencyWindow,
   LatencyBucket,
@@ -122,7 +123,9 @@ export const api = {
       'Authorization': `Bearer ${token}`,
       'X-API-Key': token,
     });
-    const resp = await fetch(`/api/monitor/status?reveal=true`, { headers });
+    // 走非 reveal 接口验 token：read/write/admin 均可登录（验收 M8），
+    // reveal=true 仅 admin 的语义保持不变（仅在显式 reveal 调用点使用）。
+    const resp = await fetch(`/api/version`, { headers });
     return resp.ok;
   },
 
@@ -653,6 +656,10 @@ export const api = {
 
   async getOfflineRate(): Promise<OfflineRateResponse> {
     return request<OfflineRateResponse>('/api/nodes/offline-rate');
+  },
+
+  async getSummary(): Promise<SummaryResponse> {
+    return request<SummaryResponse>('/api/summary');
   },
 };
 

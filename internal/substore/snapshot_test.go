@@ -2,6 +2,7 @@ package substore
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"vpn-probe/internal/config"
+	"vpn-probe/internal/model"
+	"vpn-probe/internal/store"
 )
 
 func TestSnapshotManager(t *testing.T) {
@@ -289,5 +292,98 @@ func TestSnapshotManager_WarmupFailedMetaRecorded(t *testing.T) {
 	}
 	if recorded.LastError == "" {
 		t.Errorf("expected LastError to be populated, got empty")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestSnapshotAndAudit_EmptyFallbackDoesNotAppendEmptyURL(t *testing.T) {
+	t.Setenv("VPN_PROBE_SUBSTORE_FALLBACK_URL", "")
+	var requestedURLs []string
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			requestedURLs = append(requestedURLs, r.URL.String())
+			return &http.Response{
+				StatusCode: http.StatusGatewayTimeout,
+				Body:       io.NopCloser(strings.NewReader("error code: 504")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	cfg := &config.SubStoreConfig{
+		Enabled: true,
+		URL:     "https://sub.prod-mock.invalid/secret",
+	}
+	client := NewClient(cfg)
+	client.SetHTTPClient(mockClient)
+
+	sm := NewSnapshotManager(client, t.TempDir())
+	sm.SetHTTPClient(mockClient)
+
+	_, err := sm.WarmupOne(context.Background(), "ashan")
+	if err == nil {
+		t.Fatal("expected WarmupOne to fail on 504")
+	}
+	if strings.Contains(err.Error(), "unsupported protocol scheme") {
+		t.Fatalf("empty fallback URL leaked into WarmupOne retries: %v", err)
+	}
+	if !strings.Contains(err.Error(), "504") {
+		t.Fatalf("expected original 504 error to be preserved, got: %v", err)
+	}
+	if len(requestedURLs) != 1 || requestedURLs[0] != "https://sub.prod-mock.invalid/secret/api/file/ashan" {
+		t.Fatalf("unexpected requested URLs for WarmupOne: %v", requestedURLs)
+	}
+
+	requestedURLs = nil
+	_, auditErr := client.AuditFileGroups(context.Background(), "ashan")
+	if auditErr == nil {
+		t.Fatal("expected AuditFileGroups to fail on 504")
+	}
+	if strings.Contains(auditErr.Error(), "unsupported protocol scheme") {
+		t.Fatalf("empty fallback URL leaked into AuditFileGroups retries: %v", auditErr)
+	}
+	if len(requestedURLs) != 1 || requestedURLs[0] != "https://sub.prod-mock.invalid/secret/api/file/ashan" {
+		t.Fatalf("unexpected requested URLs for AuditFileGroups: %v", requestedURLs)
+	}
+}
+
+func TestSyncProfileToSubStore_BusinessExcludesPhantomUppercase(t *testing.T) {
+	var updatedFiles []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/file/") {
+			updatedFiles = append(updatedFiles, strings.TrimPrefix(r.URL.Path, "/api/file/"))
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"success"}`))
+	}))
+	defer srv.Close()
+
+	st, err := store.NewStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer st.Close()
+
+	client := NewClient(&config.SubStoreConfig{Enabled: true, URL: srv.URL})
+	p := &model.SubscriptionProfile{
+		Name:        "business",
+		DisplayName: "Business",
+	}
+	bound, err := client.SyncProfileToSubStore(context.Background(), p, st)
+	if err != nil {
+		t.Fatalf("SyncProfileToSubStore: %v", err)
+	}
+	if len(bound) != 1 || bound[0] != "business" {
+		t.Fatalf("expected bound files [business], got %v", bound)
+	}
+	for _, f := range updatedFiles {
+		if f == "Business" {
+			t.Fatalf("must not update phantom uppercase share Business, got %v", updatedFiles)
+		}
 	}
 }

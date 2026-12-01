@@ -1,6 +1,10 @@
 package api
 
-import "testing"
+import (
+	"os"
+	"strings"
+	"testing"
+)
 
 // Business 并不是 Sub-Store 里真实存在的 share，只有小写的 business。
 // 把它放进 warmup 列表会让每轮预烘焙都请求一个不存在的文件。
@@ -9,6 +13,14 @@ func TestDefaultSnapshotFilesExcludePhantomShares(t *testing.T) {
 		if f == "Business" {
 			t.Fatalf("defaultSnapshotFiles must not contain phantom share %q", f)
 		}
+	}
+
+	raw, err := os.ReadFile("policy_publish.go")
+	if err != nil {
+		t.Fatalf("read policy_publish.go: %v", err)
+	}
+	if strings.Contains(string(raw), `"Business"`) {
+		t.Fatalf("policy_publish.go must not trigger warmup for phantom share \"Business\"")
 	}
 }
 

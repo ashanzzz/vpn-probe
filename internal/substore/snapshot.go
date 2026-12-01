@@ -398,18 +398,20 @@ func (sm *SnapshotManager) fetchRenderedYAML(ctx context.Context, fileName strin
 	if cfg.URL != "" {
 		urlsToTry = append(urlsToTry, strings.TrimRight(cfg.URL, "/"))
 	}
-	// 直连兜底端点 (仅在外网生产环境且未包含该端点时按需补充，动态提取 Token，避免单测或硬编码凭据泄漏)
+	// 直连兜底端点 (仅在外网生产环境且配置了兜底端点时按需补充，避免空字符串触发 unsupported protocol scheme "")
 	if !isLocalOrTestEndpoint(cfg.URL) {
 		fallbackURL := ResolveFallbackURL(cfg)
-		hasDirect := false
-		for _, u := range urlsToTry {
-			if strings.Contains(u, "156.231.113.91") {
-				hasDirect = true
-				break
+		if fallbackURL != "" {
+			hasDirect := false
+			for _, u := range urlsToTry {
+				if strings.Contains(u, "156.231.113.91") || strings.EqualFold(u, fallbackURL) {
+					hasDirect = true
+					break
+				}
 			}
-		}
-		if !hasDirect {
-			urlsToTry = append(urlsToTry, fallbackURL)
+			if !hasDirect {
+				urlsToTry = append(urlsToTry, fallbackURL)
+			}
 		}
 	}
 

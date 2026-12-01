@@ -543,7 +543,7 @@ func (c *Client) AuditFileGroups(ctx context.Context, fileName string) (*GroupAu
 	}
 	if !isLocalOrTestEndpoint(cfg.URL) {
 		fallbackURL := ResolveFallbackURL(cfg)
-		if !strings.Contains(cfg.URL, "156.231.113.91") {
+		if fallbackURL != "" && !strings.Contains(cfg.URL, "156.231.113.91") && !strings.EqualFold(strings.TrimRight(cfg.URL, "/"), fallbackURL) {
 			urlsToTry = append(urlsToTry, fallbackURL)
 		}
 	}

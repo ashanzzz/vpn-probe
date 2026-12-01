@@ -67,7 +67,7 @@ func (c *Client) SyncProfileToSubStore(ctx context.Context, p *model.Subscriptio
 		boundFiles = []string{"ashan", "Ashan"}
 	} else if strings.EqualFold(p.Name, "business") {
 		colName = "col-business"
-		boundFiles = []string{"business", "Business"}
+		boundFiles = []string{"business"}
 	} else {
 		boundFiles = []string{p.Name}
 	}

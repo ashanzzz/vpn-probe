@@ -38,6 +38,7 @@ export const ResidentialDetailView: React.FC<ResidentialDetailProps> = ({ record
       ...base,
       offline_events: d.offline_events || base.offline_events || [],
       exit_ip_changes: d.exit_ip_changes || base.exit_ip_changes || [],
+      china_exit_changes: d.china_exit_changes || base.china_exit_changes || [],
       group_history: d.group_history || base.group_history || [],
     };
   }, [detailPoll.data, record]);

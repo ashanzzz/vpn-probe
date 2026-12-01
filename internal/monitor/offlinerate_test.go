@@ -1,11 +1,15 @@
 package monitor
 
 import (
+	"context"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"vpn-probe/internal/config"
 	"vpn-probe/internal/model"
+	"vpn-probe/internal/store"
 )
 
 func testParams() rateParams {
@@ -202,5 +206,69 @@ func TestFiveGroupPolicyChainFreshnessAndOfflineResi(t *testing.T) {
 		FiveGroupPolicy{ChainResults: map[string]*model.NodeProbeResult{chain: chainStale}, Now: now, ChainFreshness: 10 * time.Minute})
 	if len(payload.JPResiNodes) != 1 {
 		t.Fatalf("stale chain result must not be published, jp=%v", payload.JPResiNodes)
+	}
+}
+
+func TestEvaluateOfflineRatesWritesFromGroup(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Monitor.OfflineRate = config.DefaultOfflineRateConfig()
+	cfg.Monitor.HealthCheckInterval = "2m"
+	cfg.Monitor.ResidentialSource.CachePath = filepath.Join(t.TempDir(), "resi-cache.json")
+	cfg.Monitor.Nodes = []config.MonitoredNode{
+		{Name: "transit-a", URL: "vless://u@1.1.1.1:443#transit-a", IsSelf: true},
+	}
+	st, err := store.NewStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer st.Close()
+	s := NewScheduler(cfg, nil, st, nil)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	// 先写一条历史变更（ToGroup=transit），本轮迁移的 FromGroup 应取它
+	if err := st.SaveGroupChange(ctx, &model.GroupChangeLogEntry{
+		NodeID: "transit-a", Name: "transit-a", IsSelf: true, NodeKind: "transit",
+		FromState: "normal", ToState: "watch", FromGroup: "", ToGroup: "transit",
+		Reason: model.ChangeReasonRateWatch, ChangedAt: now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveGroupChange: %v", err)
+	}
+
+	// 15 个槽、12 离线 → 离线率 80% 触发剔除
+	start := now.Add(-30 * time.Minute)
+	for i := 0; i < 15; i++ {
+		online := i >= 12
+		r := &model.NodeProbeResult{
+			ID: fmt.Sprintf("fg-%d", i), Name: "transit-a", OriginalURL: "vless://u@1.1.1.1:443#transit-a",
+			Protocol: "vless", NodeType: "transit", IsSelf: true, Online: online, LatencyMs: 100,
+			ProbeKind: model.ProbeKindHealth, TestedAt: start.Add(time.Duration(i)*2*time.Minute + time.Minute),
+		}
+		r.EnsureNodeID()
+		if err := st.SaveResult(ctx, r); err != nil {
+			t.Fatalf("SaveResult: %v", err)
+		}
+	}
+	// 调度器内存状态与样本对齐（最新一轮在线）
+	if stt, ok := s.nodeStates["transit-a"]; ok && stt != nil && stt.LastResult != nil {
+		stt.LastResult.Online = true
+		stt.LastResult.TestedAt = now
+	}
+
+	s.evaluateOfflineRates(ctx, "run-fg", true)
+
+	changes, _, err := st.GetGroupChanges(ctx, store.GroupChangeFilter{NodeID: "transit-a", Limit: 5})
+	if err != nil || len(changes) == 0 {
+		t.Fatalf("GetGroupChanges: %v len=%d", err, len(changes))
+	}
+	latest := changes[0]
+	if latest.ToState != string(model.RuleStateRemoved) {
+		t.Fatalf("expected removed transition, got %+v", latest)
+	}
+	if latest.FromGroup != "transit" || latest.ToGroup != "transit" {
+		t.Fatalf("from/to group wrong: from=%q to=%q", latest.FromGroup, latest.ToGroup)
+	}
+	if latest.FromState == "" {
+		t.Fatalf("from_state empty: %+v", latest)
 	}
 }

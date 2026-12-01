@@ -94,7 +94,8 @@ export const ReportDrawer: React.FC<ReportDrawerProps> = ({
 
   useEffect(() => {
     if (activeSubTab !== 'history') return;
-    const targetId = node?.id || node?.name;
+    // 记录类接口按稳定 node_id 查询（node.id 是每次探测的临时 UUID，查不到样本，验收 H1）
+    const targetId = node?.node_id || node?.name;
     if (!targetId) {
       setLatencySeries([]);
       return;
@@ -105,8 +106,9 @@ export const ReportDrawer: React.FC<ReportDrawerProps> = ({
       .then((res) => {
         if (cancelled) return;
         const list = res.series || [];
-        // 兼容按名称查询：后端未命中时再按 name 兜底匹配一次
-        if (list.length === 0 && node?.name && node.name !== targetId) {
+        // 兼容按名称查询：series 为空或 points 全空时再按 name 兜底匹配一次
+        const allEmpty = list.length === 0 || list.every((s) => !s.points || s.points.length === 0);
+        if (allEmpty && node?.name && node.name !== targetId) {
           return api.getLatencySeries({ window: latencyWindow, node_ids: [node.name] }).then((r2) => {
             if (!cancelled) setLatencySeries(r2.series || []);
           });
@@ -126,7 +128,7 @@ export const ReportDrawer: React.FC<ReportDrawerProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeSubTab, node?.id, node?.name, latencyWindow]);
+  }, [activeSubTab, node?.node_id, node?.name, latencyWindow]);
 
   const handleRunSpeedTest = async () => {
     if (!node || isSpeedTestingLocal) return;

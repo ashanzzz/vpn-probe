@@ -73,11 +73,11 @@ func TestClient_ConcurrentConfigUpdate(t *testing.T) {
 
 func TestClient_SetAuth(t *testing.T) {
 	tests := []struct {
-		name          string
-		cfg           *config.SubStoreConfig
-		expectAuth    string
-		expectKey     string
-		expectNoAuth  bool
+		name         string
+		cfg          *config.SubStoreConfig
+		expectAuth   string
+		expectKey    string
+		expectNoAuth bool
 	}{
 		{
 			name: "Basic Auth only",
@@ -553,5 +553,65 @@ func TestClient_UpdateSubscription_RetryOn5xx(t *testing.T) {
 
 	if totalAttempts != 2 {
 		t.Errorf("expected exactly 2 attempts, got %d", totalAttempts)
+	}
+}
+
+func TestClient_SyncGroups_EmptyGroupClears(t *testing.T) {
+	type patch struct {
+		path    string
+		content string
+	}
+	var mu sync.Mutex
+	var patches []patch
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name    string `json:"name"`
+			Content string `json:"content"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		patches = append(patches, patch{path: r.URL.Path, content: body.Content})
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer server.Close()
+
+	cfg := &config.SubStoreConfig{
+		Enabled:             true,
+		URL:                 server.URL,
+		GroupSelfOnline:     "sub-online",
+		GroupSelfOffline:    "sub-offline",
+		GroupExtOnlineClean: "sub-ext-clean",
+		// GroupSelfOnlineClean 未配置时回退 GroupSelfOnline（同名合并）
+	}
+	c := NewClient(cfg)
+	c.SetHTTPClient(server.Client())
+
+	groups := NewFullGroupUpdateMap()
+	groups[model.CategorySelfOnline] = append(groups[model.CategorySelfOnline], "vless://node-1")
+	// CategorySelfOffline / CategoryExtOnlineClean 保持空切片：应显式清零
+	// CategoryExtOffline 无订阅映射：应跳过不发请求
+	if err := c.SyncGroups(context.Background(), groups); err != nil {
+		t.Fatalf("SyncGroups: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	byPath := map[string][]string{}
+	for _, p := range patches {
+		byPath[p.path] = append(byPath[p.path], p.content)
+	}
+	if got := byPath["/api/sub/sub-online"]; len(got) != 1 || got[0] != "vless://node-1" {
+		t.Fatalf("sub-online patches = %v, want single non-empty (empty clean category must not clear merged group)", got)
+	}
+	if got := byPath["/api/sub/sub-offline"]; len(got) != 1 || got[0] != "" {
+		t.Fatalf("sub-offline patches = %v, want single empty-content clear", got)
+	}
+	if got := byPath["/api/sub/sub-ext-clean"]; len(got) != 1 || got[0] != "" {
+		t.Fatalf("sub-ext-clean patches = %v, want single empty-content clear", got)
+	}
+	if len(patches) != 3 {
+		t.Fatalf("expected exactly 3 PATCH requests (unconfigured categories skipped), got %d: %+v", len(patches), patches)
 	}
 }

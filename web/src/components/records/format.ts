@@ -106,12 +106,18 @@ export function evidenceSummary(evidence: unknown): string {
   if (!evidence || typeof evidence !== 'object') return DASH;
   const e = evidence as Record<string, unknown>;
   const parts: string[] = [];
-  if (typeof e.offline_rate_30m === 'number') parts.push(`离线率 ${fmtRate(e.offline_rate_30m)}`);
-  if (typeof e.sample_count === 'number') parts.push(`样本 ${e.sample_count}`);
-  if (typeof e.sample_count_30m === 'number') parts.push(`样本 ${e.sample_count_30m}`);
+  // 后端 evidence 键名（offlinerate_scheduler.go）：offline_rate/slots_valid/slots_offline/...
+  if (typeof e.offline_rate === 'number') parts.push(`离线率 ${fmtRate(e.offline_rate)}`);
+  else if (typeof e.offline_rate_30m === 'number') parts.push(`离线率 ${fmtRate(e.offline_rate_30m)}`);
+  if (typeof e.slots_valid === 'number') parts.push(`样本 ${e.slots_valid}`);
+  else if (typeof e.sample_count === 'number') parts.push(`样本 ${e.sample_count}`);
+  else if (typeof e.sample_count_30m === 'number') parts.push(`样本 ${e.sample_count_30m}`);
+  if (typeof e.slots_offline === 'number') parts.push(`离线槽 ${e.slots_offline}`);
+  if (typeof e.slots_engine_err === 'number' && e.slots_engine_err > 0) parts.push(`引擎错误槽 ${e.slots_engine_err}`);
   if (typeof e.exit_ip === 'string' && e.exit_ip) parts.push(`出口 ${e.exit_ip}`);
   if (typeof e.china_exit === 'boolean') parts.push(e.china_exit ? '送中' : '不送中');
-  if (typeof e.online === 'boolean') parts.push(e.online ? '在线' : '离线');
+  if (typeof e.last_online === 'boolean') parts.push(e.last_online ? '最近在线' : '最近离线');
+  else if (typeof e.online === 'boolean') parts.push(e.online ? '在线' : '离线');
   if (typeof e.latency_ms === 'number') parts.push(`${e.latency_ms}ms`);
   if (parts.length === 0) {
     const keys = Object.keys(e).slice(0, 3);

@@ -69,6 +69,27 @@ func NewOrchestrator(scheduler *Scheduler) *Orchestrator {
 	}
 }
 
+// fillRateFields 把离线率快照填入原子节点（无快照时外部节点标 not_applicable）。
+func (o *Orchestrator) fillRateFields(a *model.AtomNode, nodeID string) {
+	if o.scheduler == nil {
+		return
+	}
+	if snap, ok := o.scheduler.rateSnapshots[nodeID]; ok {
+		rate := snap.OfflineRate
+		a.OfflineRate30m = &rate
+		a.SampleCount30m = snap.SlotsValid
+		a.GroupRuleState = string(snap.State)
+		if !snap.LastOnline && !snap.LastTestedAt.IsZero() {
+			t := snap.LastTestedAt
+			a.LastOfflineAt = &t
+		}
+		return
+	}
+	if !a.IsSelf {
+		a.GroupRuleState = string(model.RuleStateNotApplicable)
+	}
+}
+
 // CollectAtoms 收集当前系统的所有原子节点连接与元数据
 func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 	var atoms []model.AtomNode
@@ -120,18 +141,21 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 			tID = t.Name
 		}
 		country := model.ResolveCountry(t.ExitCountry, t.Name)
-		atoms = append(atoms, model.AtomNode{
+		atom := model.AtomNode{
 			ID:        tID,
 			Name:      t.Name,
 			URL:       t.OriginalURL,
 			Protocol:  t.Protocol,
 			Country:   country,
 			Kind:      "transit",
+			IsSelf:    t.IsSelf,
 			ChinaExit: t.ChinaExit,
 			LatencyMs: t.LatencyMs,
 			Online:    t.Online,
 			TestedAt:  t.TestedAt,
-		})
+		}
+		o.fillRateFields(&atom, model.StableNodeID(t))
+		atoms = append(atoms, atom)
 	}
 
 	// 2. 家宽机原子 (直连)
@@ -142,18 +166,21 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 			rID = r.Name
 		}
 		country := model.ResolveCountry(r.ExitCountry, r.Name)
-		atoms = append(atoms, model.AtomNode{
+		atom := model.AtomNode{
 			ID:        rID,
 			Name:      r.Name,
 			URL:       r.OriginalURL,
 			Protocol:  r.Protocol,
 			Country:   country,
 			Kind:      "residential",
+			IsSelf:    r.IsSelf,
 			ChinaExit: r.ChinaExit,
 			LatencyMs: r.LatencyMs,
 			Online:    r.Online,
 			TestedAt:  r.TestedAt,
-		})
+		}
+		o.fillRateFields(&atom, model.StableNodeID(r))
+		atoms = append(atoms, atom)
 	}
 
 	// 3. 线路拉家宽链式中继原子 (方案B通用区域池化 + 显式定制绑定，优先叠加真实两跳探测结果)
@@ -236,8 +263,12 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 				chainOnline = false
 			}
 
-			// 若已存在真实两跳 sing-box detour 探测结果，以实测连通性与真实端到端延迟为准
-			if probed := chainProbedMap[ch]; probed != nil {
+			// 若已存在真实两跳 sing-box detour 探测结果，以实测连通性与真实端到端延迟为准；
+			// 结果过期（>10 分钟）时不覆盖合成判定，避免引擎异常时长期显示旧“链通”。
+			freshProbed := func(pr *model.NodeProbeResult) bool {
+				return pr != nil && time.Since(pr.TestedAt) <= 10*time.Minute
+			}
+			if probed := chainProbedMap[ch]; freshProbed(probed) {
 				chainOnline = probed.Online
 				chainLatency = probed.LatencyMs
 				testedAt = probed.TestedAt
@@ -247,7 +278,7 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 				if probed.ExitCountry != "" && probed.ExitCountry != "OTHER" {
 					country = probed.ExitCountry
 				}
-			} else if probed := chainProbedMap[chainName]; probed != nil {
+			} else if probed := chainProbedMap[chainName]; freshProbed(probed) {
 				chainOnline = probed.Online
 				chainLatency = probed.LatencyMs
 				testedAt = probed.TestedAt
@@ -259,18 +290,21 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 				}
 			}
 
-			atoms = append(atoms, model.AtomNode{
+			chainAtom := model.AtomNode{
 				ID:        fmt.Sprintf("chain-%s", chainName),
 				Name:      chainName,
 				URL:       ch,
 				Protocol:  "chain",
 				Country:   country,
 				Kind:      "chain",
+				IsSelf:    true,
 				ChinaExit: chainChinaExit,
 				LatencyMs: chainLatency,
 				Online:    chainOnline,
 				TestedAt:  testedAt,
-			})
+			}
+			o.fillRateFields(&chainAtom, chainName)
+			atoms = append(atoms, chainAtom)
 		}
 	}
 
@@ -507,25 +541,25 @@ func (o *Orchestrator) GetCategoriesSummary() map[string]any {
 		"status":      "ok",
 		"total_atoms": len(atoms),
 		"categories": map[string]any{
-			"external":       externalStat, // 外部分组
-			"residential":    allResiStat,  // 自建-家宽分组 (全量自建家宽池)
-			"transit":        transitStat,  // 自建-线路机
-			"us_resi":        usStat,       // 自建-美国家宽
-			"jp_resi":        jpStat,       // 自建-日本家宽
-			"tw_resi":        twStat,       // 自建-台湾家宽
-			"other_resi":     otherStat,    // 自建-其他
-			"china_leaks":    chinaLeaks,   // 自建-送中
+			"external":    externalStat, // 外部分组
+			"residential": allResiStat,  // 自建-家宽分组 (全量自建家宽池)
+			"transit":     transitStat,  // 自建-线路机
+			"us_resi":     usStat,       // 自建-美国家宽
+			"jp_resi":     jpStat,       // 自建-日本家宽
+			"tw_resi":     twStat,       // 自建-台湾家宽
+			"other_resi":  otherStat,    // 自建-其他
+			"china_leaks": chinaLeaks,   // 自建-送中
 			// 规范干净组命名与兼容旧字段
-			"transit_clean":  transitStat,
-			"us_clean":       usStat,
-			"jp_clean":       jpStat,
-			"tw_clean":       twStat,
-			"other_clean":    otherStat,
-			"songzhong":      chinaLeaks,
-			"us":             usStat,
-			"jp":             jpStat,
-			"tw":             twStat,
-			"other":          otherStat,
+			"transit_clean": transitStat,
+			"us_clean":      usStat,
+			"jp_clean":      jpStat,
+			"tw_clean":      twStat,
+			"other_clean":   otherStat,
+			"songzhong":     chinaLeaks,
+			"us":            usStat,
+			"jp":            jpStat,
+			"tw":            twStat,
+			"other":         otherStat,
 		},
 		"custom_groups": customSummary,
 	}

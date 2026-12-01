@@ -8,6 +8,7 @@ import {
   Radio,
   Layers,
   Terminal,
+  History,
 } from 'lucide-react';
 import { WorkspaceTab, useFeedback } from '../context/FeedbackContext';
 import { getVersion } from '../api/client';
@@ -42,6 +43,7 @@ export const Header: React.FC<HeaderProps> = ({
     { id: 'overview', label: '节点与拓扑总览', icon: Activity },
     { id: 'pipeline', label: '订阅与策略编排', icon: Layers },
     { id: 'vps', label: 'VPS 资产与自愈', icon: Wrench },
+    { id: 'records', label: '记录与日志', icon: History },
     { id: 'settings', label: '系统设置与日志', icon: Settings },
   ];
 
@@ -78,7 +80,7 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
           </div>
 
-          {/* 4 Unified Navigation Workspaces */}
+          {/* Unified Navigation Workspaces */}
           <nav className="hidden md:flex items-center space-x-1">
             {tabs.map((tab) => {
               const Icon = tab.icon;

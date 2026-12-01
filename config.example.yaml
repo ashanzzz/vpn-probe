@@ -15,7 +15,25 @@ logging:
 monitor:
   enabled: true
   health_check_interval: "2m"
+  # 送中（GFW）判定随健康巡检每轮执行，此值仅保留兼容记录，不单独定时
   gfw_check_interval: "15m"
+  # 离线率分组规则（仅自建节点含线路机适用；外部导入节点永不适用）
+  offline_rate:
+    enabled: true
+    window: "30m"               # 滑动窗口
+    min_slots: 8                # 窗口内最少有效时间槽，不足不剔除不恢复
+    min_coverage: 0.5           # 最低覆盖率
+    remove_threshold: 0.70      # 离线率严格大于此值剔除出当前分组（不发布）
+    watch_threshold: 0.50       # 观察阈值
+    restore_threshold: 0.50     # 恢复阈值（迟滞）
+    restore_consecutive_online: 2  # 恢复需连续在线槽数
+    restore_observe_rounds: 1      # 恢复观察轮数
+    min_removed_slots: 5           # 剔除后最短停留槽数
+    engine_freeze_ratio: 0.30      # 单轮引擎错误占比达到此值冻结全部变更
+    history_retention: "720h"      # 原始探测样本保留 30 天
+    speed_retention: "2160h"       # 测速历史保留 90 天
+    change_log_retention: "4320h"  # 分组变更/节点事件流水保留 180 天
+    aggregate_retention: "4320h"   # 小时聚合保留 180 天
   split_check_interval: "30m"
   auto_sync_substore: true
 

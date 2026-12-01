@@ -278,12 +278,22 @@ func (s *APIServer) setupRoutes() {
 			cfgClone := clone.Config
 			cfgClone.URL = MaskNodeURL(cfgClone.URL)
 			clone.Config = cfgClone
+			nodeID := cfgClone.Name
 			if clone.LastResult != nil {
 				resClone := *clone.LastResult
 				resClone.OriginalURL = MaskNodeURL(resClone.OriginalURL)
 				clone.LastResult = &resClone
+				nodeID = model.StableNodeID(&resClone)
 			}
-			masked[k] = clone
+			entry := fiber.Map{
+				"config":       clone.Config,
+				"last_result":  clone.LastResult,
+				"last_checked": clone.LastChecked,
+			}
+			for fk, fv := range s.rateFieldsFor(nodeID) {
+				entry[fk] = fv
+			}
+			masked[k] = entry
 		}
 		return c.JSON(masked)
 	})
@@ -401,6 +411,21 @@ func (s *APIServer) setupRoutes() {
 
 	// 3. 历史记录查询 API
 	s.app.Get("/api/history", s.handleGetHistory)
+
+	// 记录与日志（只读）：延迟序列、单节点记录、家宽独立记录、分组变更、离线率
+	s.app.Get("/api/monitor/latency-series", s.handleLatencySeries)
+	s.app.Get("/api/monitor/nodes/offline-rate", s.handleOfflineRate)
+	s.app.Get("/api/monitor/nodes/:id/probe-records", s.handleNodeProbeRecords)
+	s.app.Get("/api/monitor/residential/records", s.handleResidentialRecords)
+	s.app.Get("/api/monitor/residential/records/:id", s.handleResidentialRecordDetail)
+	s.app.Get("/api/monitor/group-changes", s.handleGroupChanges)
+	// 前端记录页使用的别名路径（与上方等价）
+	s.app.Get("/api/nodes/latency-series", s.handleLatencySeries)
+	s.app.Get("/api/nodes/offline-rate", s.handleOfflineRate)
+	s.app.Get("/api/nodes/:id/probe-records", s.handleNodeProbeRecords)
+	s.app.Get("/api/residential/records", s.handleResidentialRecords)
+	s.app.Get("/api/residential/records/:id", s.handleResidentialRecordDetail)
+	s.app.Get("/api/group-changes", s.handleGroupChanges)
 
 	// 3. 动态订阅拉取接口（给 SubStore 或客户端直接订阅用）
 	s.app.Get("/api/sub/:group", s.handleGetGroupSubscription)
@@ -1846,9 +1871,13 @@ func (s *APIServer) handleAISummary(c *fiber.Ctx) error {
 		overallPrompt = "所有监控节点均正常在线，无需执行自愈操作。"
 	}
 
+	removedByRate, nearThreshold := s.offlineRateSummaryCounts()
+
 	return c.JSON(fiber.Map{
 		"summary": fiber.Map{
 			"total_nodes":                      total,
+			"removed_by_offline_rate_nodes":    removedByRate,
+			"near_threshold_nodes":             nearThreshold,
 			"healthy_nodes":                    healthyCount,
 			"nodes_requiring_action":           len(actionList),
 			"port_blocked_nodes":               portBlockedCount,

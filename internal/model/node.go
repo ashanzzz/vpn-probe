@@ -9,57 +9,57 @@ import (
 type Category string
 
 const (
-	CategorySelfOnline        Category = "在线自有服务"
-	CategorySelfOffline       Category = "离线自有服务"
-	CategorySelfOnlineChina   Category = "在线自有服务送中"
-	CategorySelfOnlineClean   Category = "在线自有服务不送中"
-	CategoryExtOnlineClean    Category = "不送中"
-	CategoryExtOnlineChina    Category = "送中"
-	CategoryExtOffline        Category = "离线"
+	CategorySelfOnline      Category = "在线自有服务"
+	CategorySelfOffline     Category = "离线自有服务"
+	CategorySelfOnlineChina Category = "在线自有服务送中"
+	CategorySelfOnlineClean Category = "在线自有服务不送中"
+	CategoryExtOnlineClean  Category = "不送中"
+	CategoryExtOnlineChina  Category = "送中"
+	CategoryExtOffline      Category = "离线"
 )
 
 // FaultType 离线根因与被墙类型枚举
 type FaultType string
 
 const (
-	FaultNone                      FaultType = "none"                       // 正常
-	FaultPortBlocked               FaultType = "port_blocked"               // 端口被墙 (机器软件正常，国内阻断)
-	FaultIPBlocked                 FaultType = "ip_blocked"                 // IP被墙 (机器软件正常，整机阻断)
-	FaultProtocolMismatch          FaultType = "protocol_mismatch"          // 协议认证失败 (端口通但UUID/Reality验证失败)
-	FaultMachineDown               FaultType = "machine_offline"            // 真正离线 (全球不通: 机子关机/软件坏了/线路断)
-	FaultResidentialTunnelOffline  FaultType = "residential_tunnel_offline"  // 家宽穿透隧道掉线/家庭设备离线 (Issue #26)
-	FaultTransitRelayDown          FaultType = "transit_relay_down"          // 家宽中转宿主机宕机/网络中断 (Issue #26)
-	FaultResidentialDirectBlocked  FaultType = "residential_direct_blocked"  // 家宽国内直连受阻(境外隧道正常，需中继) (Issue #26)
-	FaultNetworkCongestion         FaultType = "network_congestion"          // 网络拥塞/链路抖动超时 (国内外TCP握手成功但应用层握手超时)
-	FaultProbeEngineError          FaultType = "probe_engine_error"          // 本地探针引擎异常 (本地沙箱启动或端口连接失败)
+	FaultNone                     FaultType = "none"                       // 正常
+	FaultPortBlocked              FaultType = "port_blocked"               // 端口被墙 (机器软件正常，国内阻断)
+	FaultIPBlocked                FaultType = "ip_blocked"                 // IP被墙 (机器软件正常，整机阻断)
+	FaultProtocolMismatch         FaultType = "protocol_mismatch"          // 协议认证失败 (端口通但UUID/Reality验证失败)
+	FaultMachineDown              FaultType = "machine_offline"            // 真正离线 (全球不通: 机子关机/软件坏了/线路断)
+	FaultResidentialTunnelOffline FaultType = "residential_tunnel_offline" // 家宽穿透隧道掉线/家庭设备离线 (Issue #26)
+	FaultTransitRelayDown         FaultType = "transit_relay_down"         // 家宽中转宿主机宕机/网络中断 (Issue #26)
+	FaultResidentialDirectBlocked FaultType = "residential_direct_blocked" // 家宽国内直连受阻(境外隧道正常，需中继) (Issue #26)
+	FaultNetworkCongestion        FaultType = "network_congestion"         // 网络拥塞/链路抖动超时 (国内外TCP握手成功但应用层握手超时)
+	FaultProbeEngineError         FaultType = "probe_engine_error"         // 本地探针引擎异常 (本地沙箱启动或端口连接失败)
 )
 
 // DiagnosticInfo 深度故障与被墙诊断信息
 type DiagnosticInfo struct {
 	FaultType         FaultType `json:"fault_type"`
-	StatusText        string    `json:"status_text"`        // "33338端口被墙" | "IP被墙" | "【离线】机子关机/软件崩溃/线路中断"
+	StatusText        string    `json:"status_text"` // "33338端口被墙" | "IP被墙" | "【离线】机子关机/软件崩溃/线路中断"
 	TargetIP          string    `json:"target_ip"`
 	TargetPort        int       `json:"target_port"`
-	AbroadReachable   bool      `json:"abroad_reachable"`             // 海外探针是否畅通
-	AbroadSource      string    `json:"abroad_source,omitempty"`      // 探针来源 (如 "peer:JP-Tokyo-Softbank-SS2022" 或 "public:check-host.net")
-	AbroadRTTMs       int       `json:"abroad_rtt_ms,omitempty"`      // 海外探测耗时 (毫秒)
-	DomesticReachable bool      `json:"domestic_reachable"`           // 国内是否连通
-	DomesticPing      bool      `json:"domestic_ping"`                // 国内是否可 Ping 通
-	ActionType        string    `json:"action_type"`                  // AI_CHANGE_PORT | AI_RESTART_SERVICE | CHANGE_IP
-	TroubleshootTip   string    `json:"troubleshoot_tip"`             // 排查与处置指引
+	AbroadReachable   bool      `json:"abroad_reachable"`        // 海外探针是否畅通
+	AbroadSource      string    `json:"abroad_source,omitempty"` // 探针来源 (如 "peer:JP-Tokyo-Softbank-SS2022" 或 "public:check-host.net")
+	AbroadRTTMs       int       `json:"abroad_rtt_ms,omitempty"` // 海外探测耗时 (毫秒)
+	DomesticReachable bool      `json:"domestic_reachable"`      // 国内是否连通
+	DomesticPing      bool      `json:"domestic_ping"`           // 国内是否可 Ping 通
+	ActionType        string    `json:"action_type"`             // AI_CHANGE_PORT | AI_RESTART_SERVICE | CHANGE_IP
+	TroubleshootTip   string    `json:"troubleshoot_tip"`        // 排查与处置指引
 }
 
 // SplitTargetResult 单个分流目标的深度探测结果
 type SplitTargetResult struct {
-	Target      string `json:"target"`                // "chatgpt", "claude", "gemini", "youtube", "baidu"
-	Name        string `json:"name"`                  // "ChatGPT", "Claude", "Gemini", "YouTube", "百度直连"
-	Status      string `json:"status"`                // "ok" | "blocked" | "timeout" | "fail"
-	LatencyMs   int    `json:"latency_ms"`            // 延迟 (ms)
-	ExitIP      string `json:"exit_ip,omitempty"`     // 落地具体 IP
-	ExitCity    string `json:"exit_city,omitempty"`   // 落地城市 (e.g. "San Jose", "Tokyo")
+	Target      string `json:"target"`                 // "chatgpt", "claude", "gemini", "youtube", "baidu"
+	Name        string `json:"name"`                   // "ChatGPT", "Claude", "Gemini", "YouTube", "百度直连"
+	Status      string `json:"status"`                 // "ok" | "blocked" | "timeout" | "fail"
+	LatencyMs   int    `json:"latency_ms"`             // 延迟 (ms)
+	ExitIP      string `json:"exit_ip,omitempty"`      // 落地具体 IP
+	ExitCity    string `json:"exit_city,omitempty"`    // 落地城市 (e.g. "San Jose", "Tokyo")
 	ExitCountry string `json:"exit_country,omitempty"` // 落地国家代码 (e.g. "US", "JP")
-	IPType      string `json:"ip_type,omitempty"`     // 落地 IP 属性: "家宽" | "机房"
-	Detail      string `json:"detail,omitempty"`      // 详情或状态码文案
+	IPType      string `json:"ip_type,omitempty"`      // 落地 IP 属性: "家宽" | "机房"
+	Detail      string `json:"detail,omitempty"`       // 详情或状态码文案
 }
 
 // SplitInfo 拓展分流探测结果（供人类/AI展示）
@@ -74,45 +74,55 @@ type SplitInfo struct {
 
 // SpeedResult 真实测速结果 (VPS 30MB 互测或 30s 流媒体测试)
 type SpeedResult struct {
-	Method      string    `json:"method"`                 // "vps_30m" | "stream_30s"
+	Method      string    `json:"method"` // "vps_30m" | "stream_30s"
 	TestedAt    time.Time `json:"tested_at"`
-	DurationSec float64   `json:"duration_sec"`           // 耗时(秒)
-	TotalBytes  int64     `json:"total_bytes"`            // 传输字节数
-	SpeedMBps   float64   `json:"speed_mb_s"`             // 传输速率 (MB/s)
-	SpeedMbps   float64   `json:"speed_mbps"`             // 传输速率 (Mbps)
-	PeakMbps    float64   `json:"peak_mbps,omitempty"`     // 峰值速率 (Mbps)
-	AvgMbps     float64   `json:"avg_mbps,omitempty"`      // 平均速率 (Mbps)
-	TTFBMs      int       `json:"ttfb_ms,omitempty"`       // 首包/首字节延迟 (毫秒)
-	Score       float64   `json:"score"`                  // 综合加权评分 (0~100)
+	DurationSec float64   `json:"duration_sec"`        // 耗时(秒)
+	TotalBytes  int64     `json:"total_bytes"`         // 传输字节数
+	SpeedMBps   float64   `json:"speed_mb_s"`          // 传输速率 (MB/s)
+	SpeedMbps   float64   `json:"speed_mbps"`          // 传输速率 (Mbps)
+	PeakMbps    float64   `json:"peak_mbps,omitempty"` // 峰值速率 (Mbps)
+	AvgMbps     float64   `json:"avg_mbps,omitempty"`  // 平均速率 (Mbps)
+	TTFBMs      int       `json:"ttfb_ms,omitempty"`   // 首包/首字节延迟 (毫秒)
+	Score       float64   `json:"score"`               // 综合加权评分 (0~100)
 }
 
 // NodeProbeResult 单个节点的探测结果
 type NodeProbeResult struct {
-	ID          string          `json:"id"`
-	OriginalURL string          `json:"original_url"`
-	Protocol    string          `json:"protocol"`      // vmess, vless, ss, trojan, singbox, socks5
-	Name        string          `json:"name"`          // 节点备注名
-	NodeType    string          `json:"node_type,omitempty"` // "transit" | "residential" | "cf_ws"
-	IsSelf      bool            `json:"is_self"`       // 是否为自有服务
-	Online      bool            `json:"online"`        // 是否在线
-	LatencyMs   int             `json:"latency_ms"`    // 延迟 (毫秒)
-	ChinaExit   bool            `json:"china_exit"`    // 是否送中
-	ExitIP      string          `json:"exit_ip"`       // 出口 IP
-	ExitCountry string          `json:"exit_country"`  // 出口国家 (CN, US, JP...)
-	ExitCity    string          `json:"exit_city,omitempty"` // 出口具体城市 (Tokyo, San Jose, Los Angeles...)
-	ExitISP     string          `json:"exit_isp,omitempty"`  // 出口运营商 / 组织 (Cloudflare, SoftBank...)
-	ExitIPType  string          `json:"exit_ip_type,omitempty"` // 出口 IP 属性: "家宽" | "机房"
-	Category    Category        `json:"category"`      // 最终判定类别
-	StatusText  string          `json:"status_text,omitempty"` // 规范化展示文案 ("33338端口被墙" / "【离线】机子关机/软件崩溃/线路中断")
-	ErrorMsg      string          `json:"error_msg,omitempty"`
-	OfflineReason string          `json:"offline_reason,omitempty"` // "probe_engine_error" | "node_down"
-	HealedURL     string          `json:"healed_url,omitempty"`     // 自愈生成的安全候选 URL (不直接覆盖 OriginalURL)
-	Diagnostic    *DiagnosticInfo     `json:"diagnostic,omitempty"`
-	Split         *SplitInfo          `json:"split,omitempty"`
-	Speed         *SpeedResult        `json:"speed,omitempty"`
-	TopologyTrace []*TopologyHopTrace `json:"topology_trace,omitempty"`
-	Score         float64             `json:"score,omitempty"` // 综合评分 (由测速+延迟+稳定性计算)
-	TestedAt      time.Time           `json:"tested_at"`
+	ID          string `json:"id"`
+	NodeID      string `json:"node_id,omitempty"`    // 稳定节点身份键（见 StableNodeID）
+	ProbeKind   string `json:"probe_kind,omitempty"` // health | split | manual | chain
+	RunID       string `json:"run_id,omitempty"`     // 探测轮次标识（同轮共享）
+	OriginalURL string `json:"original_url"`
+	Protocol    string `json:"protocol"`            // vmess, vless, ss, trojan, singbox, socks5
+	Name        string `json:"name"`                // 节点备注名
+	NodeType    string `json:"node_type,omitempty"` // "transit" | "residential" | "cf_ws"
+	IsSelf      bool   `json:"is_self"`             // 是否为自有服务
+	Online      bool   `json:"online"`              // 是否在线
+	LatencyMs   int    `json:"latency_ms"`          // 延迟 (毫秒)
+	ChinaExit   bool   `json:"china_exit"`          // 是否送中
+	// ChinaExitUncertain 为真表示本轮送中双路判定均失败、结论不确定。
+	// 此时 ChinaExit 不可信，调度层应保持上一轮判定并隔离，不默认不送中。
+	ChinaExitUncertain bool `json:"china_exit_uncertain,omitempty"`
+	// FailedSegment 链式探测失败段定位: transit | nat | landing | exit（非链式为空）
+	FailedSegment string `json:"failed_segment,omitempty"`
+	// Segments 链式分段结果（段延迟为直连实测或继承值，来源见 LatencySource）
+	Segments      []ChainSegmentResult `json:"segments,omitempty"`
+	ExitIP        string               `json:"exit_ip"`                // 出口 IP
+	ExitCountry   string               `json:"exit_country"`           // 出口国家 (CN, US, JP...)
+	ExitCity      string               `json:"exit_city,omitempty"`    // 出口具体城市 (Tokyo, San Jose, Los Angeles...)
+	ExitISP       string               `json:"exit_isp,omitempty"`     // 出口运营商 / 组织 (Cloudflare, SoftBank...)
+	ExitIPType    string               `json:"exit_ip_type,omitempty"` // 出口 IP 属性: "家宽" | "机房"
+	Category      Category             `json:"category"`               // 最终判定类别
+	StatusText    string               `json:"status_text,omitempty"`  // 规范化展示文案 ("33338端口被墙" / "【离线】机子关机/软件崩溃/线路中断")
+	ErrorMsg      string               `json:"error_msg,omitempty"`
+	OfflineReason string               `json:"offline_reason,omitempty"` // "probe_engine_error" | "node_down"
+	HealedURL     string               `json:"healed_url,omitempty"`     // 自愈生成的安全候选 URL (不直接覆盖 OriginalURL)
+	Diagnostic    *DiagnosticInfo      `json:"diagnostic,omitempty"`
+	Split         *SplitInfo           `json:"split,omitempty"`
+	Speed         *SpeedResult         `json:"speed,omitempty"`
+	TopologyTrace []*TopologyHopTrace  `json:"topology_trace,omitempty"`
+	Score         float64              `json:"score,omitempty"` // 综合评分 (由测速+延迟+稳定性计算)
+	TestedAt      time.Time            `json:"tested_at"`
 }
 
 // BatchProbeRequest 批量探测请求
@@ -128,16 +138,16 @@ type BatchProbeRequest struct {
 
 // BatchProbeResponse 批量探测响应
 type BatchProbeResponse struct {
-	Total     int                 `json:"total"`
-	Online       int                 `json:"online"`
-	Offline      int                 `json:"offline"`
-	EngineErrors int                 `json:"engine_errors,omitempty"`
-	ChinaExit int                 `json:"china_exit"`
-	CleanExit int                 `json:"clean_exit"`
-	Results   []*NodeProbeResult  `json:"results"`
-	GroupCounts map[Category]int  `json:"group_counts"`
-	SubStoreSynced bool           `json:"substore_synced"`
-	SubStoreMessage string        `json:"substore_message,omitempty"`
+	Total           int                `json:"total"`
+	Online          int                `json:"online"`
+	Offline         int                `json:"offline"`
+	EngineErrors    int                `json:"engine_errors,omitempty"`
+	ChinaExit       int                `json:"china_exit"`
+	CleanExit       int                `json:"clean_exit"`
+	Results         []*NodeProbeResult `json:"results"`
+	GroupCounts     map[Category]int   `json:"group_counts"`
+	SubStoreSynced  bool               `json:"substore_synced"`
+	SubStoreMessage string             `json:"substore_message,omitempty"`
 }
 
 // HasRegionToken 判断节点名称中是否包含作为独立词元出现的区域代号 (避免 "NODE" 误判为 "DE", "BUSINESS" 误判为 "US"/"SG", "PROJEKT" 误判为 "KR", "INFRA" 误判为 "DE")
@@ -280,4 +290,3 @@ type IPGeoRecord struct {
 	Source      string    `json:"source"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }
-

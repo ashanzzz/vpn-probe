@@ -8,7 +8,7 @@ import {
   ArrowRight,
 } from 'lucide-react';
 
-export type WorkspaceTab = 'overview' | 'pipeline' | 'vps' | 'settings';
+export type WorkspaceTab = 'overview' | 'pipeline' | 'vps' | 'records' | 'settings';
 export type ActivityLevel = 'info' | 'success' | 'warn' | 'error';
 
 export interface ActivityAction {

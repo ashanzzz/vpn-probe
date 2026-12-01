@@ -39,6 +39,10 @@ func MatchAtoms(atoms []model.AtomNode, f model.GroupFilter) []model.AtomNode {
 	out := make([]model.AtomNode, 0)
 	seen := make(map[string]bool)
 	for _, a := range atoms {
+		// 离线率剔除/恢复观察中的节点不进任何发布分组（离线视图仍可见）
+		if a.GroupRuleState == string(model.RuleStateRemoved) || a.GroupRuleState == string(model.RuleStateRecovering) {
+			continue
+		}
 		if f.Mode == "manual" {
 			if !matchesString(f.NodeIDs, a.ID) {
 				continue

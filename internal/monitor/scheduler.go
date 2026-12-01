@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"vpn-probe/internal/classifier"
 	"vpn-probe/internal/config"
 	"vpn-probe/internal/healer"
 	"vpn-probe/internal/logger"
@@ -47,6 +48,9 @@ type Scheduler struct {
 	residentialMu         sync.Mutex // 保证动态家宽源拉取与缓存更新串行化
 	nodeStates            map[string]*NodeState
 	chainResults          map[string]*model.NodeProbeResult
+	rateSnapshots         map[string]model.OfflineRateSnapshot
+	removedNodeIDs        map[string]bool
+	removedChainIDs       map[string]bool
 	residentialNodes      []config.MonitoredNode
 	residentialSyncStatus ResidentialSyncStatus
 	cancel                context.CancelFunc
@@ -290,7 +294,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	}
 
 	logger.Infof("Monitor Scheduler started: %d nodes monitored", len(s.cfg.Monitor.Nodes))
-	logger.Infof("Intervals: Health/Latency=%s | GFW/送中=%s | Split/分流=%s", healthDur, gfwDur, splitDur)
+	logger.Infof("Intervals: Health/Latency=%s | GFW/送中=随健康巡检每轮执行 (gfw_check_interval=%s 仅保留兼容，不单独定时) | Split/分流=%s", healthDur, gfwDur, splitDur)
 
 	// 启动后立即拉取一次动态家宽源（若启用），再跑第一轮巡检
 	go func() {
@@ -397,6 +401,26 @@ func (s *Scheduler) Start(ctx context.Context) {
 						_ = mgr.DailyCheckUpdates(runCtx)
 					}
 				}
+			}
+		}
+	}()
+
+	// 定时器 5: 历史数据保留期清理（启动后 1 分钟跑一次，之后每 6 小时）
+	go func() {
+		select {
+		case <-time.After(time.Minute):
+		case <-runCtx.Done():
+			return
+		}
+		s.runRetentionCleanup(runCtx)
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				s.runRetentionCleanup(runCtx)
 			}
 		}
 	}()
@@ -875,6 +899,20 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 		return nil
 	}
 
+	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
+	probeKind := model.ProbeKindHealth
+	if checkSplit {
+		probeKind = model.ProbeKindSplit
+	}
+	for _, res := range resp.Results {
+		if res == nil {
+			continue
+		}
+		res.ProbeKind = probeKind
+		res.RunID = runID
+		res.EnsureNodeID()
+	}
+
 	// 1. 结构化分类与自愈编排 (区分线路机、家宽机)
 	var transitNodes []*model.NodeProbeResult
 	var resiNodes []*model.NodeProbeResult
@@ -947,6 +985,7 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 	chainLinks = mergeCustomChains(chainLinks)
 
 	// 4. 更新状态与持久化 (支持以 Node.Name 或 OriginalURL 精准匹配，保留已有测速结果不被普通巡检覆盖)
+	var events [][2]*model.NodeProbeResult
 	s.mu.Lock()
 	for _, res := range resp.Results {
 		var matched *NodeState
@@ -965,8 +1004,17 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 				res.Speed = matched.LastResult.Speed
 				res.Score = speedtest.CalculateScore(res.Speed, res.LatencyMs, res.Online)
 			}
+			// 送中判定不确定时保持上一轮结论，不默认不送中污染干净组
+			if res.ChinaExitUncertain && matched.LastResult != nil && !matched.LastResult.TestedAt.IsZero() {
+				res.ChinaExit = matched.LastResult.ChinaExit
+				res.Category = classifier.Classify(res.IsSelf, res.Online, res.ChinaExit)
+			}
+			prevResult := matched.LastResult
 			matched.LastResult = res
 			matched.LastChecked = time.Now()
+			if prevResult != nil {
+				events = append(events, [2]*model.NodeProbeResult{prevResult, res})
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -974,6 +1022,9 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 	if s.store != nil {
 		for _, res := range resp.Results {
 			_ = s.store.SaveResult(ctx, res)
+		}
+		for _, ev := range events {
+			s.recordNodeEvents(ctx, ev[0], ev[1])
 		}
 	}
 
@@ -993,6 +1044,11 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 		s.mu.Unlock()
 	}
 
+	// 4.6 离线率状态机（仅健康轮计入样本；分流轮不推进状态机）
+	if !checkSplit {
+		s.evaluateOfflineRates(ctx, runID, engineHealthy)
+	}
+
 	// 5. 三层独立订阅与总集合原子推送至 Sub-Store (带开关控制与引擎故障熔断保护)
 	if s.substoreClient != nil && s.cfg.SubStore.Enabled && s.cfg.Monitor.AutoSyncSubStore {
 		if !engineHealthy {
@@ -1002,7 +1058,15 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 					ratio, total, resp.EngineErrors))
 		} else {
 			// 方案B：五维智能策略组分类 (线路机、美区全家桶、日区全家桶、其他、送中隔离)
-			fiveGroups := ClassifyIntoFiveGroups(rankedTransits, uniqueResis, chainLinks)
+			removedURLs, removedNames, removedChains := s.currentRemovedSets()
+			fiveGroups := ClassifyIntoFiveGroupsWithPolicy(rankedTransits, uniqueResis, chainLinks, FiveGroupPolicy{
+				ChainResults:    s.GetChainResultMap(),
+				RemovedURLs:     removedURLs,
+				RemovedNames:    removedNames,
+				RemovedChainIDs: removedChains,
+				Now:             time.Now(),
+				ChainFreshness:  10 * time.Minute,
+			})
 			s.syncMu.Lock()
 			err := s.substoreClient.SyncFiveGroups(ctx, fiveGroups)
 			s.syncMu.Unlock()
@@ -1180,7 +1244,15 @@ func (s *Scheduler) RunSpeedTestAll(ctx context.Context, isStream bool, duration
 			fullMeshChains = chains
 		}
 		fullMeshChains = mergeCustomChains(fullMeshChains)
-		fiveGroups := ClassifyIntoFiveGroups(ranked, uniqueResis, fullMeshChains)
+		removedURLs, removedNames, removedChains := s.currentRemovedSets()
+		fiveGroups := ClassifyIntoFiveGroupsWithPolicy(ranked, uniqueResis, fullMeshChains, FiveGroupPolicy{
+			ChainResults:    s.GetChainResultMap(),
+			RemovedURLs:     removedURLs,
+			RemovedNames:    removedNames,
+			RemovedChainIDs: removedChains,
+			Now:             time.Now(),
+			ChainFreshness:  10 * time.Minute,
+		})
 		s.syncMu.Lock()
 		err := s.substoreClient.SyncFiveGroups(ctx, fiveGroups)
 		s.syncMu.Unlock()
@@ -1226,7 +1298,15 @@ func (s *Scheduler) SyncFiveGroupsNow(ctx context.Context) error {
 	fullMeshChains := s.healer.BuildFullMeshRegionalChains(ranked, uniqueResis)
 	fullMeshChains = mergeCustomChains(fullMeshChains)
 
-	fiveGroups := ClassifyIntoFiveGroups(ranked, uniqueResis, fullMeshChains)
+	removedURLs, removedNames, removedChains := s.currentRemovedSets()
+	fiveGroups := ClassifyIntoFiveGroupsWithPolicy(ranked, uniqueResis, fullMeshChains, FiveGroupPolicy{
+		ChainResults:    s.GetChainResultMap(),
+		RemovedURLs:     removedURLs,
+		RemovedNames:    removedNames,
+		RemovedChainIDs: removedChains,
+		Now:             time.Now(),
+		ChainFreshness:  10 * time.Minute,
+	})
 	return s.substoreClient.SyncFiveGroups(ctx, fiveGroups)
 }
 
@@ -1534,8 +1614,10 @@ func (s *Scheduler) probeChains(ctx context.Context, chainLinks []string, transi
 			transitPart, targetPart, _ := ParseChainParts(label)
 
 			var transitChina bool
+			var transitRes *model.NodeProbeResult
 			for _, t := range transits {
 				if t != nil && MatchTransitCandidate(t.Name, transitPart) {
+					transitRes = t
 					if t.ChinaExit {
 						transitChina = true
 					}
@@ -1550,7 +1632,57 @@ func (s *Scheduler) probeChains(ctx context.Context, chainLinks []string, transi
 				}
 			}
 
-			results[idx] = s.engine.ProbeChainFast(ctx, link, inheritResi, transitChina, timeoutSec)
+			cr := s.engine.ProbeChainFast(ctx, link, inheritResi, transitChina, timeoutSec)
+			if cr != nil {
+				cr.ProbeKind = model.ProbeKindChain
+				cr.EnsureNodeID()
+				// 分段记录：段延迟取各段直连实测值，来源标明 measured，不冒充合成值
+				if transitRes != nil {
+					ft := model.FaultType("")
+					if transitRes.Diagnostic != nil {
+						ft = transitRes.Diagnostic.FaultType
+					}
+					cr.Segments = append(cr.Segments, model.ChainSegmentResult{
+						Name: transitRes.Name, Role: "transit", Online: transitRes.Online,
+						LatencyMs: transitRes.LatencyMs, LatencySource: "measured",
+						ChinaExit: transitRes.ChinaExit, FaultType: ft, TestedAt: transitRes.TestedAt,
+					})
+				}
+				if inheritResi != nil {
+					ft := model.FaultType("")
+					if inheritResi.Diagnostic != nil {
+						ft = inheritResi.Diagnostic.FaultType
+					}
+					cr.Segments = append(cr.Segments, model.ChainSegmentResult{
+						Name: inheritResi.Name, Role: "landing", Online: inheritResi.Online,
+						LatencyMs: inheritResi.LatencyMs, LatencySource: "measured",
+						ChinaExit: inheritResi.ChinaExit, FaultType: ft, TestedAt: inheritResi.TestedAt,
+					})
+				}
+				// 失败段定位
+				if !cr.Online && cr.OfflineReason != "probe_engine_error" {
+					switch {
+					case transitRes != nil && !transitRes.Online:
+						cr.FailedSegment = "transit"
+					case inheritResi != nil && !inheritResi.Online && !(inheritResi.Diagnostic != nil && inheritResi.Diagnostic.FaultType == model.FaultResidentialDirectBlocked):
+						cr.FailedSegment = "landing"
+					default:
+						cr.FailedSegment = "exit"
+					}
+				}
+				// 链结果落盘（整链离线率与分段回溯的数据基础）
+				if s.store != nil {
+					tName, lName := "", ""
+					if transitRes != nil {
+						tName = transitRes.Name
+					}
+					if inheritResi != nil {
+						lName = inheritResi.Name
+					}
+					_ = s.store.SaveChainResult(ctx, cr, tName, lName)
+				}
+			}
+			results[idx] = cr
 		}(i, ch)
 	}
 	wg.Wait()
@@ -1566,118 +1698,9 @@ func (s *Scheduler) probeChains(ctx context.Context, chainLinks []string, transi
 }
 
 // ClassifyIntoFiveGroups 将自建线路机、家宽机与链式代理编排为五维自建策略组 (方案B)
+// 兼容旧调用：不校验链实测结果，但已修复离线家宽进可用组的问题。
 func ClassifyIntoFiveGroups(transits []*model.NodeProbeResult, resis []*model.NodeProbeResult, chains []string) model.FiveGroupPayload {
-	var payload model.FiveGroupPayload
-
-	// 1. 过滤线路机（去重并按 CF 救活原则隐藏待命节点）
-	activeTransitLinks := filterActiveTransitNodes(transits)
-	activeTransitSet := make(map[string]bool)
-	for _, l := range activeTransitLinks {
-		activeTransitSet[l] = true
-	}
-
-	// 2. 遍历所有自建节点，严格做送中隔离
-	leakURLs := make(map[string]bool)
-
-	for _, t := range transits {
-		if t != nil && t.Online && t.ChinaExit {
-			leakURLs[t.OriginalURL] = true
-			payload.ChinaLeakNodes = append(payload.ChinaLeakNodes, t.OriginalURL)
-		}
-	}
-	for _, r := range resis {
-		if r != nil && r.Online && r.ChinaExit {
-			leakURLs[r.OriginalURL] = true
-			payload.ChinaLeakNodes = append(payload.ChinaLeakNodes, r.OriginalURL)
-		}
-	}
-
-	// 3. 自建-线路机 (ashan-transit)：所有活跃、未送中的线路机直连
-	for _, l := range activeTransitLinks {
-		if !leakURLs[l] {
-			payload.TransitNodes = append(payload.TransitNodes, l)
-		}
-	}
-
-	// 4. 地域划分：美区 (US) 与 日区 (JP) 以及 其他 (Other)
-	// 4.1 线路机严格隔离于家宽组外（线路机专属于 ashan-transit 自建-线路机，严禁混入美日家宽组，彻底杜绝 Clash 出现 duplicate proxy 错误）
-
-	// 4.2 家宽直连归类 (自建-美国家宽 / 自建-日本家宽)
-	uniqueResis := deduplicateNodeResults(resis)
-	for _, r := range uniqueResis {
-		if r == nil || leakURLs[r.OriginalURL] {
-			continue
-		}
-		if !r.Online && r.Diagnostic != nil && r.Diagnostic.FaultType == model.FaultMachineDown {
-			continue
-		}
-		country := model.ResolveCountry(r.ExitCountry, r.Name)
-		switch country {
-		case "US":
-			payload.USResiNodes = append(payload.USResiNodes, r.OriginalURL)
-		case "JP":
-			payload.JPResiNodes = append(payload.JPResiNodes, r.OriginalURL)
-		default:
-			payload.OtherNodes = append(payload.OtherNodes, r.OriginalURL)
-		}
-	}
-
-	// 4.3 链式中继归类 (依落地家宽端国别分类到对应的美区/日区/其他全家桶，严格做双向送中隔离)
-	for _, ch := range chains {
-		chainName := ch
-		if hashIdx := strings.Index(ch, "#"); hashIdx != -1 {
-			chainName = ch[hashIdx+1:]
-		}
-		if uName, err := url.QueryUnescape(chainName); err == nil {
-			chainName = uName
-		}
-
-		// 优先从标签名中解析中继与落地目标，避免 URL 参数/密码中的特殊符号干扰
-		chainLabel := chainName
-		transitPart, targetPart, _ := ParseChainParts(chainLabel)
-
-		// 检查中继专线或落地家宽是否有任一端送中 (严格匹配节点名称与 emoji 变体，防短 ID / 包含串误判)
-		chainLeaked := false
-		if transitPart != "" {
-			for _, t := range transits {
-				if t == nil || !t.ChinaExit || strings.TrimSpace(t.Name) == "" {
-					continue
-				}
-				if MatchTransitCandidate(t.Name, transitPart) {
-					chainLeaked = true
-					break
-				}
-			}
-		}
-		if !chainLeaked && targetPart != "" {
-			for _, r := range resis {
-				if r == nil || !r.ChinaExit || strings.TrimSpace(r.Name) == "" {
-					continue
-				}
-				if MatchResidentialCandidate(r.Name, targetPart) {
-					chainLeaked = true
-					break
-				}
-			}
-		}
-
-		if chainLeaked {
-			payload.ChinaLeakNodes = append(payload.ChinaLeakNodes, ch)
-			continue
-		}
-
-		country := model.ResolveCountry("", chainLabel)
-		switch country {
-		case "US":
-			payload.USResiNodes = append(payload.USResiNodes, ch)
-		case "JP":
-			payload.JPResiNodes = append(payload.JPResiNodes, ch)
-		default:
-			payload.OtherNodes = append(payload.OtherNodes, ch)
-		}
-	}
-
-	return payload
+	return ClassifyIntoFiveGroupsWithPolicy(transits, resis, chains, FiveGroupPolicy{})
 }
 
 // SetHealerForTest 测试钩子

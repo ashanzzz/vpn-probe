@@ -75,12 +75,54 @@ type ResidentialSourceConfig struct {
 type MonitorConfig struct {
 	Enabled             bool                    `yaml:"enabled"`
 	HealthCheckInterval string                  `yaml:"health_check_interval"` // e.g. "2m" (常规在线与延迟)
-	GFWCheckInterval    string                  `yaml:"gfw_check_interval"`    // e.g. "15m" (送中检测)
+	GFWCheckInterval    string                  `yaml:"gfw_check_interval"`    // e.g. "15m" (送中检测，见 scheduler 说明：随健康巡检执行，此值仅作配置记录)
 	SplitCheckInterval  string                  `yaml:"split_check_interval"`  // e.g. "30m" (ChatGPT/Claude分流探测)
 	AutoSyncSubStore    bool                    `yaml:"auto_sync_substore"`
+	OfflineRate         OfflineRateConfig       `yaml:"offline_rate,omitempty" json:"offline_rate,omitempty"`
 	Nodes               []MonitoredNode         `yaml:"nodes"`
 	ResidentialNodes    []MonitoredNode         `yaml:"residential_nodes,omitempty" json:"residential_nodes,omitempty"`
 	ResidentialSource   ResidentialSourceConfig `yaml:"residential_source,omitempty" json:"residential_source,omitempty"`
+}
+
+// OfflineRateConfig 30 分钟离线率分组规则参数（monitor.offline_rate）。
+// 规则仅对自建节点（含线路机）生效；时间槽宽跟随 health_check_interval。
+type OfflineRateConfig struct {
+	Enabled                  bool    `yaml:"enabled" json:"enabled"`
+	Window                   string  `yaml:"window,omitempty" json:"window,omitempty"`                                         // 统计窗口，默认 "30m"
+	MinSlots                 int     `yaml:"min_slots,omitempty" json:"min_slots,omitempty"`                                   // 最少有效槽，默认 8
+	MinCoverage              float64 `yaml:"min_coverage,omitempty" json:"min_coverage,omitempty"`                             // 最低覆盖率，默认 0.5
+	RemoveThreshold          float64 `yaml:"remove_threshold,omitempty" json:"remove_threshold,omitempty"`                     // 剔除阈值（严格大于），默认 0.70
+	WatchThreshold           float64 `yaml:"watch_threshold,omitempty" json:"watch_threshold,omitempty"`                       // 预警阈值，默认 0.50
+	RestoreThreshold         float64 `yaml:"restore_threshold,omitempty" json:"restore_threshold,omitempty"`                   // 恢复阈值（小于等于），默认 0.50
+	RestoreConsecutiveOnline int     `yaml:"restore_consecutive_online,omitempty" json:"restore_consecutive_online,omitempty"` // 恢复需连续在线槽，默认 2
+	RestoreObserveRounds     int     `yaml:"restore_observe_rounds,omitempty" json:"restore_observe_rounds,omitempty"`         // 恢复观察轮次，默认 1
+	MinRemovedSlots          int     `yaml:"min_removed_slots,omitempty" json:"min_removed_slots,omitempty"`                   // 剔除最短停留槽数，默认 5
+	EngineFreezeRatio        float64 `yaml:"engine_freeze_ratio,omitempty" json:"engine_freeze_ratio,omitempty"`               // 单轮引擎错误冻结线，默认 0.30
+	HistoryRetention         string  `yaml:"history_retention,omitempty" json:"history_retention,omitempty"`                   // 原始探测保留，默认 "720h"(30天)
+	SpeedRetention           string  `yaml:"speed_retention,omitempty" json:"speed_retention,omitempty"`                       // 测速历史保留，默认 "2160h"(90天)
+	ChangeLogRetention       string  `yaml:"change_log_retention,omitempty" json:"change_log_retention,omitempty"`             // 变更/事件流水保留，默认 "4320h"(180天)
+	AggregateRetention       string  `yaml:"aggregate_retention,omitempty" json:"aggregate_retention,omitempty"`               // 小时聚合保留，默认 "4320h"(180天)
+}
+
+// DefaultOfflineRateConfig 返回离线率规则默认参数。
+func DefaultOfflineRateConfig() OfflineRateConfig {
+	return OfflineRateConfig{
+		Enabled:                  true,
+		Window:                   "30m",
+		MinSlots:                 8,
+		MinCoverage:              0.5,
+		RemoveThreshold:          0.70,
+		WatchThreshold:           0.50,
+		RestoreThreshold:         0.50,
+		RestoreConsecutiveOnline: 2,
+		RestoreObserveRounds:     1,
+		MinRemovedSlots:          5,
+		EngineFreezeRatio:        0.30,
+		HistoryRetention:         "720h",
+		SpeedRetention:           "2160h",
+		ChangeLogRetention:       "4320h",
+		AggregateRetention:       "4320h",
+	}
 }
 
 type LogConfig struct {
@@ -157,6 +199,7 @@ func DefaultConfig() *Config {
 			GFWCheckInterval:    "15m",
 			SplitCheckInterval:  "30m",
 			AutoSyncSubStore:    true,
+			OfflineRate:         DefaultOfflineRateConfig(),
 			Nodes:               nil,
 			ResidentialSource: ResidentialSourceConfig{
 				Enabled:         false,

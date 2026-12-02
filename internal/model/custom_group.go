@@ -36,10 +36,11 @@ type AtomNode struct {
 	IsSelf    bool      `json:"is_self"`
 	InfraType InfraType `json:"infra_type,omitempty"`
 	Tags      []string  `json:"tags,omitempty"`
-	ChinaExit bool      `json:"china_exit"`
-	LatencyMs int       `json:"latency_ms"`
-	Online    bool      `json:"online"`
-	TestedAt  time.Time `json:"tested_at"`
+	ChinaExit   bool      `json:"china_exit"`
+	LatencyMs   int       `json:"latency_ms"`
+	Online      bool      `json:"online"`
+	ProbeStatus string    `json:"probe_status,omitempty"` // measured | stale | unknown
+	TestedAt    time.Time `json:"tested_at"`
 	// 离线率发布资格（仅自建节点适用；外部节点 GroupRuleState=not_applicable）
 	OfflineRate30m *float64   `json:"offline_rate_30m,omitempty"`
 	SampleCount30m int        `json:"sample_count_30m,omitempty"`

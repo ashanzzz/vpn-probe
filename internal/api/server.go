@@ -1403,7 +1403,17 @@ func (s *APIServer) setupRoutes() {
 			}
 			chainResults := s.scheduler.GetChainResults()
 			if len(chainResults) > 0 {
-				results = append(results, chainResults...)
+				now := time.Now()
+				for _, cr := range chainResults {
+					if cr == nil {
+						continue
+					}
+					if cr.TestedAt.IsZero() || now.Sub(cr.TestedAt) > monitor.ChainResultFreshness {
+						cr.Online = false
+						cr.LatencyMs = 0
+					}
+					results = append(results, cr)
+				}
 			} else if s.orchestrator != nil {
 				for _, atom := range s.orchestrator.CollectAtoms() {
 					if atom.Kind == "chain" {

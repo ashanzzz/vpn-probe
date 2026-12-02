@@ -401,6 +401,64 @@ func TestChainAtomsHealthAndLatencyAccuracy(t *testing.T) {
 	server := NewAPIServer(cfg, nil, nil, nil, nil, sch, nil)
 	defer server.Shutdown(2 * time.Second)
 
+	// 1. 缺失链实测时严禁合成在线（即使落地为 DirectBlocked 且海外可达）
+	reqMissing := httptest.NewRequest(http.MethodGet, "/api/orchestration/atoms?country=US&kind=chain", nil)
+	reqMissing.Header.Set("Authorization", "Bearer admin-token-123")
+	respMissing, err := server.app.Test(reqMissing)
+	if err != nil || respMissing.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d (err: %v)", respMissing.StatusCode, err)
+	}
+	var bodyMissing struct {
+		Atoms []model.AtomNode `json:"atoms"`
+	}
+	_ = json.NewDecoder(respMissing.Body).Decode(&bodyMissing)
+	for _, a := range bodyMissing.Atoms {
+		if a.Name == "美西 ACCK 洛杉矶 4837 — VLESS Reality ➔ LZ-US-DirectBlocked-家宽" {
+			if a.Online || a.ProbeStatus != "unknown" || a.LatencyMs != 0 {
+				t.Fatalf("expected unprobed direct-blocked chain not to fallback to synthetic online, got %+v", a)
+			}
+		}
+	}
+
+	// 2. 链实测已过期（>10m）时同样阻断回退为合成在线
+	chainBlockedURL := "socks5://u:***@1.2.3.4:1003?dialerProxy=%E7%BE%8E%E8%A5%BF+ACCK+%E6%B4%9B%E6%9D%89%E7%9F%B6+4837+%E2%80%94+VLESS+Reality#美西 ACCK 洛杉矶 4837 — VLESS Reality ➔ LZ-US-DirectBlocked-家宽"
+	chainBlockedName := "美西 ACCK 洛杉矶 4837 — VLESS Reality ➔ LZ-US-DirectBlocked-家宽"
+	sch.InjectChainResultForTest(&model.NodeProbeResult{
+		Name:        chainBlockedName,
+		OriginalURL: chainBlockedURL,
+		Online:      true,
+		LatencyMs:   370,
+		ExitCountry: "US",
+		TestedAt:    time.Now().Add(-15 * time.Minute),
+	})
+	reqStale := httptest.NewRequest(http.MethodGet, "/api/orchestration/atoms?country=US&kind=chain", nil)
+	reqStale.Header.Set("Authorization", "Bearer admin-token-123")
+	respStale, err := server.app.Test(reqStale)
+	if err != nil || respStale.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d (err: %v)", respStale.StatusCode, err)
+	}
+	var bodyStale struct {
+		Atoms []model.AtomNode `json:"atoms"`
+	}
+	_ = json.NewDecoder(respStale.Body).Decode(&bodyStale)
+	for _, a := range bodyStale.Atoms {
+		if a.Name == chainBlockedName {
+			if a.Online || a.ProbeStatus != "stale" || a.LatencyMs != 0 {
+				t.Fatalf("expected stale chain not to fallback to synthetic online, got %+v", a)
+			}
+		}
+	}
+
+	// 3. 注入新鲜真实两跳实测后才允许标为在线与实测延迟；隧道离线家宽仍阻断
+	sch.InjectChainResultForTest(&model.NodeProbeResult{
+		Name:        chainBlockedName,
+		OriginalURL: chainBlockedURL,
+		Online:      true,
+		LatencyMs:   370,
+		ExitCountry: "US",
+		TestedAt:    time.Now(),
+	})
+
 	req := httptest.NewRequest(http.MethodGet, "/api/orchestration/atoms?country=US&kind=chain", nil)
 	req.Header.Set("Authorization", "Bearer admin-token-123")
 	resp, err := server.app.Test(req)
@@ -423,14 +481,14 @@ func TestChainAtomsHealthAndLatencyAccuracy(t *testing.T) {
 				t.Errorf("expected chain for tunnel offline residential node to be offline (Online=false), got true")
 			}
 		}
-		if a.Name == "美西 ACCK 洛杉矶 4837 — VLESS Reality ➔ LZ-US-DirectBlocked-家宽" {
+		if a.Name == chainBlockedName {
 			foundBlockedChain = true
-			if !a.Online {
-				t.Errorf("expected chain for direct-blocked residential node with abroad reachable to be Online=true, got false")
+			if !a.Online || a.ProbeStatus != "measured" {
+				t.Errorf("expected fresh measured chain for direct-blocked residential node to be Online=true & probe_status=measured, got online=%v status=%q", a.Online, a.ProbeStatus)
 			}
-			// Latency should be 120 (transit) + 250 (abroad) = 370
+			// Latency should come from fresh 2-hop chain measurement (370ms)
 			if a.LatencyMs != 370 {
-				t.Errorf("expected combined latency 370ms, got %d", a.LatencyMs)
+				t.Errorf("expected measured latency 370ms, got %d", a.LatencyMs)
 			}
 		}
 	}

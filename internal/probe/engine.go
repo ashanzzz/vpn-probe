@@ -91,6 +91,56 @@ func cloneOutboundMap(src map[string]any) map[string]any {
 	return dst
 }
 
+func isRealityVisionOutbound(ob map[string]any) bool {
+	if ob == nil {
+		return false
+	}
+	obType, _ := ob["type"].(string)
+	if !strings.EqualFold(strings.TrimSpace(obType), "vless") {
+		return false
+	}
+	flow, _ := ob["flow"].(string)
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(flow)), "xtls-rprx-vision") {
+		return false
+	}
+	tlsCfg, ok := ob["tls"].(map[string]any)
+	if !ok || tlsCfg == nil {
+		return false
+	}
+	realityCfg, ok := tlsCfg["reality"].(map[string]any)
+	if !ok || realityCfg == nil {
+		return false
+	}
+	if enabled, hasEnabled := realityCfg["enabled"].(bool); hasEnabled && !enabled {
+		return false
+	}
+	return true
+}
+
+func isVLESSWSOutbound(ob map[string]any) bool {
+	if ob == nil {
+		return false
+	}
+	obType, _ := ob["type"].(string)
+	if !strings.EqualFold(strings.TrimSpace(obType), "vless") {
+		return false
+	}
+	transCfg, ok := ob["transport"].(map[string]any)
+	if !ok || transCfg == nil {
+		return false
+	}
+	transType, _ := transCfg["type"].(string)
+	return strings.EqualFold(strings.TrimSpace(transType), "ws")
+}
+
+// validateDetourCompatibility 校验两跳 detour 协议组合安全性（禁 Reality Vision 直挂 VLESS-WS，放行 Shadowsocks-2022 等纯流加密）。
+func validateDetourCompatibility(landingOb, transitOb map[string]any) error {
+	if isRealityVisionOutbound(landingOb) && isVLESSWSOutbound(transitOb) {
+		return fmt.Errorf("incompatible detour chain: VLESS Reality Vision landing cannot detour over VLESS-WS transit; use Shadowsocks-2022 or TCP/Reality transit instead")
+	}
+	return nil
+}
+
 func (e *Engine) buildLaunchOutbounds(parsed *ParsedNode) ([]map[string]any, string, error) {
 	if parsed == nil || parsed.RawOutbound == nil {
 		return nil, "", fmt.Errorf("parsed outbound is nil")
@@ -113,6 +163,9 @@ func (e *Engine) buildLaunchOutbounds(parsed *ParsedNode) ([]map[string]any, str
 		return nil, "", fmt.Errorf("parse transit %q: %w", parsed.DialerProxy, err)
 	}
 	transitOb := cloneOutboundMap(transitParsed.RawOutbound)
+	if err := validateDetourCompatibility(landingOb, transitOb); err != nil {
+		return nil, "", err
+	}
 	transitTag := "detour-" + transitParsed.Tag
 	if transitTag == finalTag || transitTag == "direct" {
 		transitTag = "transit-detour"
@@ -193,7 +246,7 @@ func (e *Engine) ProbeOneAdvanced(ctx context.Context, link string, isSelf bool,
 	launchOutbounds, finalTag, obErr := e.buildLaunchOutbounds(parsed)
 	if obErr != nil {
 		result.Online = false
-		result.OfflineReason = "node_down"
+		result.OfflineReason = "chain_incompatible"
 		result.StatusText = fmt.Sprintf("【链式配置异常】%v", obErr)
 		result.ErrorMsg = obErr.Error()
 		result.Category = classifier.Classify(isSelf, false, false)
@@ -630,6 +683,7 @@ func (e *Engine) ProbeChainFast(ctx context.Context, chainLink string, inheritRe
 	launchOutbounds, finalTag, obErr := e.buildLaunchOutbounds(parsed)
 	if obErr != nil {
 		result.Online = false
+		result.OfflineReason = "chain_incompatible"
 		result.StatusText = fmt.Sprintf("【链式配置异常】%v", obErr)
 		result.ErrorMsg = obErr.Error()
 		result.Category = classifier.Classify(true, false, false)

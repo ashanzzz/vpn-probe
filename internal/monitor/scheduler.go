@@ -1363,7 +1363,7 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 				RemovedNames:    removedNames,
 				RemovedChainIDs: removedChains,
 				Now:             time.Now(),
-				ChainFreshness:  10 * time.Minute,
+				ChainFreshness:  ChainResultFreshness,
 			})
 			s.syncMu.Lock()
 			err := s.substoreClient.SyncFiveGroups(ctx, fiveGroups)
@@ -1547,7 +1547,7 @@ func (s *Scheduler) RunSpeedTestAll(ctx context.Context, isStream bool, duration
 			RemovedNames:    removedNames,
 			RemovedChainIDs: removedChains,
 			Now:             time.Now(),
-			ChainFreshness:  10 * time.Minute,
+			ChainFreshness:  ChainResultFreshness,
 		})
 		s.syncMu.Lock()
 		err := s.substoreClient.SyncFiveGroups(ctx, fiveGroups)
@@ -1603,7 +1603,7 @@ func (s *Scheduler) SyncFiveGroupsNow(ctx context.Context) error {
 		RemovedNames:    removedNames,
 		RemovedChainIDs: removedChains,
 		Now:             time.Now(),
-		ChainFreshness:  10 * time.Minute,
+		ChainFreshness:  ChainResultFreshness,
 	})
 	return s.substoreClient.SyncFiveGroups(ctx, fiveGroups)
 }
@@ -2065,6 +2065,26 @@ func (s *Scheduler) InjectNodeStateForTest(key string, res *model.NodeProbeResul
 		Config:     config.MonitoredNode{Name: key, URL: origURL, IsSelf: isSelf},
 		LastResult: res.Clone(),
 	}
+}
+
+// InjectChainResultForTest 测试注入两跳链式实测结果钩子（存入深拷贝，隔离外部并发写）。
+func (s *Scheduler) InjectChainResultForTest(res *model.NodeProbeResult) {
+	if res == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.chainResults == nil {
+		s.chainResults = make(map[string]*model.NodeProbeResult)
+	}
+	key := res.OriginalURL
+	if key == "" {
+		key = res.Name
+	}
+	if key == "" {
+		return
+	}
+	s.chainResults[key] = res.Clone()
 }
 
 // UpsertTransitNode 运行时热注册或更新自建线路机监控节点（并同步内存配置列表）。

@@ -1,11 +1,15 @@
 package probe
 
 import (
+	"context"
 	"fmt"
+	"net"
+	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"vpn-probe/internal/model"
@@ -73,8 +77,14 @@ func BuildNodeHopTrace(result *model.NodeProbeResult, parsed *ParsedNode, rawURL
 		})
 	}
 
-	// 3. Hop 3: 懒猫云 / 外部 NAT 中转宿主机与端口
-	natRegion := DetectNATRegion(serverHost, landingTag)
+	// 3. Hop 3: 外部 NAT 中转宿主机与端口
+	natRegion := ""
+	if result != nil && result.ExitCountry != "" && result.ExitCountry != "OTHER" {
+		natRegion = result.ExitCountry
+	}
+	if natRegion == "" {
+		natRegion = DetectNATRegion(serverHost, landingTag)
+	}
 	natTitle := fmt.Sprintf("NAT 中转机 (%s:%d)", serverHost, serverPort)
 	if serverPort == 0 {
 		natTitle = fmt.Sprintf("NAT 中转宿主 (%s)", serverHost)
@@ -133,22 +143,54 @@ func DetectRegionFromName(name, fallback string) string {
 	return fallback
 }
 
-// DetectNATRegion 识别 NAT 宿主所在区域 (支持 JP / US / HK / SG 等动态区域切换)
+var (
+	natGeoLookupMu      sync.Mutex
+	natGeoHTTPClient    = &http.Client{Timeout: 2 * time.Second}
+	natGeoLookupTimeout = 2 * time.Second
+	natGeoLookupFn      = func(host string) string {
+		ip := strings.TrimSpace(host)
+		if ip == "" || ip == "unknown-nat" {
+			return ""
+		}
+		if net.ParseIP(ip) == nil {
+			ips, err := net.DefaultResolver.LookupIP(context.Background(), "ip4", ip)
+			if err != nil || len(ips) == 0 {
+				return ""
+			}
+			ip = ips[0].String()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), natGeoLookupTimeout)
+		defer cancel()
+		geo := LookupGeo(ctx, natGeoHTTPClient, ip, "")
+		cc := strings.ToUpper(strings.TrimSpace(geo.CountryCode))
+		if cc == "GB" {
+			cc = "UK"
+		}
+		if cc == "" || cc == "OTHER" {
+			return ""
+		}
+		return cc
+	}
+)
+
+// DetectNATRegion 识别 NAT 宿主所在区域 (仅通过节点标签与 GeoIP 动态解析，绝不硬编码特定 IP 段或默认地区)
 func DetectNATRegion(host, tag string) string {
 	if reg := DetectRegionFromName(tag, ""); reg != "" {
 		return reg
 	}
-	// 懒猫云常见中转机 IP 启发式判定
-	if strings.HasPrefix(host, "167.104.") || strings.HasPrefix(host, "156.231.") {
-		return "JP"
+	trimmedHost := strings.TrimSpace(host)
+	if trimmedHost == "" || trimmedHost == "unknown-nat" {
+		return "OTHER"
 	}
-	if strings.HasPrefix(host, "45.192.") || strings.HasPrefix(host, "47.141.") {
-		return "US"
+	natGeoLookupMu.Lock()
+	fn := natGeoLookupFn
+	natGeoLookupMu.Unlock()
+	if fn != nil {
+		if reg := strings.ToUpper(strings.TrimSpace(fn(trimmedHost))); reg != "" && reg != "OTHER" {
+			return reg
+		}
 	}
-	if strings.HasPrefix(host, "216.236.") {
-		return "HK"
-	}
-	return "JP" // 默认中转区
+	return "OTHER"
 }
 
 // BuildTopologyOverview 将全量探测结果与节点清单聚合成四阶拓扑视图模型
@@ -250,7 +292,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 					ID:        "transit-" + transitName,
 					Name:      transitName,
 					Host:      transitName,
-					Country:   DetectRegionFromName(transitName, "US"),
+					Country:   DetectRegionFromName(transitName, "OTHER"),
 					Online:    res.Online,
 					LatencyMs: res.LatencyMs / 3,
 				}
@@ -265,9 +307,12 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 		if natKey == "" {
 			natKey = "unknown-nat"
 		}
-		portRegion := DetectNATRegion(natKey, landingTag)
+		portRegion := DetectRegionFromName(landingTag, "")
 		if res.ExitCountry != "" && res.ExitCountry != "OTHER" {
 			portRegion = res.ExitCountry
+		}
+		if portRegion == "" || portRegion == "OTHER" {
+			portRegion = DetectNATRegion(natKey, landingTag)
 		}
 		if natRegions[natKey] == nil {
 			natRegions[natKey] = make(map[string]bool)

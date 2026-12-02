@@ -479,8 +479,28 @@ func TestOrchestrator_ChainNameAndURLQuerySafety(t *testing.T) {
 	if matched.Country != "JP" {
 		t.Fatalf("expected country JP, got: %s", matched.Country)
 	}
-	if matched.LatencyMs != 300 {
-		t.Fatalf("expected latency 300 (120+180), got: %d", matched.LatencyMs)
+	if matched.Online || matched.ProbeStatus != "unknown" || matched.LatencyMs != 0 {
+		t.Fatalf("expected missing chain probe not to synthesize online: online=%v status=%q latency=%d", matched.Online, matched.ProbeStatus, matched.LatencyMs)
+	}
+
+	sch.InjectChainResultForTest(&model.NodeProbeResult{
+		Name:        "JP-SoftBank ➔ LZ-JP-KDDI-家宽",
+		OriginalURL: complexURL,
+		Online:      true,
+		LatencyMs:   300,
+		ExitCountry: "JP",
+		TestedAt:    time.Now(),
+	})
+	atoms = orc.CollectAtoms()
+	matched = nil
+	for i := range atoms {
+		if atoms[i].Kind == "chain" {
+			matched = &atoms[i]
+			break
+		}
+	}
+	if matched == nil || !matched.Online || matched.ProbeStatus != "measured" || matched.LatencyMs != 300 {
+		t.Fatalf("expected measured chain online=true status=measured latency=300, got: %+v", matched)
 	}
 }
 
@@ -546,12 +566,31 @@ func TestOrchestrator_ChainWithoutTransitDoesNotMatchFirstTransit(t *testing.T) 
 	if matched == nil {
 		t.Fatal("expected chain atom to be created")
 	}
-	t.Logf("Chain LatencyMs: %d, ChinaExit: %v", matched.LatencyMs, matched.ChinaExit)
+	t.Logf("Chain LatencyMs: %d, ChinaExit: %v, ProbeStatus: %s", matched.LatencyMs, matched.ChinaExit, matched.ProbeStatus)
 	if matched.ChinaExit {
 		t.Errorf("BUG DETECTED: chain with empty transit part inherited ChinaExit from unrelated transit!")
 	}
-	if matched.LatencyMs != 50 {
-		t.Errorf("BUG DETECTED: chain with empty transit part inherited transit latency (%d != 50)", matched.LatencyMs)
+	if matched.Online || matched.ProbeStatus != "unknown" || matched.LatencyMs != 0 {
+		t.Errorf("expected unprobed chain not to synthesize online: %+v", matched)
+	}
+
+	sch.InjectChainResultForTest(&model.NodeProbeResult{
+		Name:        "LZ-US-Clean-家宽",
+		OriginalURL: "vless://u@2.2.2.2:443#LZ-US-Clean-家宽",
+		Online:      true,
+		LatencyMs:   50,
+		TestedAt:    time.Now(),
+	})
+	atoms = orc.CollectAtoms()
+	matched = nil
+	for i := range atoms {
+		if atoms[i].Kind == "chain" {
+			matched = &atoms[i]
+			break
+		}
+	}
+	if matched == nil || matched.ChinaExit || !matched.Online || matched.LatencyMs != 50 {
+		t.Errorf("expected clean measured chain without transit inheritance (50ms, ChinaExit=false), got: %+v", matched)
 	}
 }
 
@@ -1187,6 +1226,15 @@ func TestOrchestrator_CompactChain_LivenessAndMetadataInheritance(t *testing.T) 
 		t.Fatalf("failed to save custom chains: %v", err)
 	}
 
+	sch.InjectChainResultForTest(&model.NodeProbeResult{
+		Name:        "IIJ-美宽-Frontier",
+		OriginalURL: "vless://u3@3.3.3.3:443?dialerProxy=JP-Tokyo-IIJ-Reality#IIJ-美宽-Frontier",
+		Online:      true,
+		LatencyMs:   210,
+		ExitCountry: "US",
+		TestedAt:    time.Now(),
+	})
+
 	orc := NewOrchestrator(sch)
 	atoms := orc.CollectAtoms()
 
@@ -1453,5 +1501,156 @@ func TestGetCategoriesSummary_TransitIsolationFromResidentialCategories(t *testi
 		if n.Kind == "transit" {
 			t.Errorf("transit node %q leaked into us_resi category!", n.Name)
 		}
+	}
+}
+
+func TestCollectAtoms_BlocksStaleAndMissingChainFallbackAlignedWithFiveGroupPolicy(t *testing.T) {
+	tmpChains := filepath.Join(t.TempDir(), "custom_chains_freshness.json")
+	defer SetCustomChainsFileForTest(tmpChains)()
+
+	now := time.Now()
+	transit := &model.NodeProbeResult{
+		ID:          "t-jp",
+		Name:        "JP-Tokyo-IIJ-Reality",
+		OriginalURL: "vless://u1@198.51.100.1:443#JP-Tokyo-IIJ-Reality",
+		ExitCountry: "JP",
+		Online:      true,
+		IsSelf:      true,
+		NodeType:    "transit",
+		LatencyMs:   80,
+		TestedAt:    now,
+	}
+	resiMissing := &model.NodeProbeResult{
+		ID:          "r-us-missing",
+		Name:        "LZ-US-MissingChain-家宽",
+		OriginalURL: "socks5://u1:***@203.0.113.10:1001#LZ-US-MissingChain-家宽",
+		ExitCountry: "US",
+		Online:      true,
+		IsSelf:      true,
+		NodeType:    "residential",
+		LatencyMs:   150,
+		TestedAt:    now,
+	}
+	resiStale := &model.NodeProbeResult{
+		ID:          "r-us-stale",
+		Name:        "LZ-US-StaleChain-家宽",
+		OriginalURL: "socks5://u2:***@203.0.113.10:1002#LZ-US-StaleChain-家宽",
+		ExitCountry: "US",
+		Online:      false,
+		IsSelf:      true,
+		NodeType:    "residential",
+		Diagnostic: &model.DiagnosticInfo{
+			FaultType:       model.FaultResidentialDirectBlocked,
+			AbroadReachable: true,
+			AbroadRTTMs:     210,
+		},
+		TestedAt: now,
+	}
+	resiFresh := &model.NodeProbeResult{
+		ID:          "r-us-fresh",
+		Name:        "LZ-US-FreshChain-家宽",
+		OriginalURL: "socks5://u3:***@203.0.113.10:1003#LZ-US-FreshChain-家宽",
+		ExitCountry: "US",
+		Online:      true,
+		IsSelf:      true,
+		NodeType:    "residential",
+		LatencyMs:   140,
+		TestedAt:    now,
+	}
+
+	sch := &Scheduler{
+		healer:     healer.NewHealer(nil, nil),
+		nodeStates: make(map[string]*NodeState),
+	}
+	sch.InjectNodeStateForTest(transit.Name, transit)
+	sch.InjectNodeStateForTest(resiMissing.Name, resiMissing)
+	sch.InjectNodeStateForTest(resiStale.Name, resiStale)
+	sch.InjectNodeStateForTest(resiFresh.Name, resiFresh)
+
+	staleURL := "socks5://u2:***@203.0.113.10:1002?dialerProxy=JP-Tokyo-IIJ-Reality#JP-Tokyo-IIJ-Reality%20%E2%9E%94%20LZ-US-StaleChain-%E5%AE%B6%E5%AE%BD"
+	freshURL := "socks5://u3:***@203.0.113.10:1003?dialerProxy=JP-Tokyo-IIJ-Reality#JP-Tokyo-IIJ-Reality%20%E2%9E%94%20LZ-US-FreshChain-%E5%AE%B6%E5%AE%BD"
+
+	staleTestedAt := now.Add(-15 * time.Minute)
+	sch.InjectChainResultForTest(&model.NodeProbeResult{
+		Name:        "JP-Tokyo-IIJ-Reality ➔ LZ-US-StaleChain-家宽",
+		OriginalURL: staleURL,
+		Online:      true,
+		LatencyMs:   290,
+		ExitCountry: "US",
+		TestedAt:    staleTestedAt,
+	})
+	freshTestedAt := now.Add(-2 * time.Minute)
+	sch.InjectChainResultForTest(&model.NodeProbeResult{
+		Name:        "JP-Tokyo-IIJ-Reality ➔ LZ-US-FreshChain-家宽",
+		OriginalURL: freshURL,
+		Online:      true,
+		LatencyMs:   234,
+		ExitCountry: "US",
+		TestedAt:    freshTestedAt,
+	})
+
+	orc := NewOrchestrator(sch)
+	atoms := orc.CollectAtoms()
+	chainByName := map[string]model.AtomNode{}
+	var chainLinks []string
+	for _, a := range atoms {
+		if a.Kind == "chain" {
+			chainByName[a.Name] = a
+			chainLinks = append(chainLinks, a.URL)
+		}
+	}
+
+	// 1. 缺失实测不得回退合成在线
+	missingAtom, ok := chainByName["JP-Tokyo-IIJ-Reality ➔ LZ-US-MissingChain-家宽"]
+	if !ok {
+		t.Fatalf("missing chain atom not found")
+	}
+	if missingAtom.Online || missingAtom.ProbeStatus != "unknown" || missingAtom.LatencyMs != 0 || !missingAtom.TestedAt.IsZero() {
+		t.Fatalf("missing chain must be offline/unknown without synthetic fallback, got %+v", missingAtom)
+	}
+
+	// 2. 超期实测不得回退合成在线，保留原过期时间并标 stale
+	staleAtom, ok := chainByName["JP-Tokyo-IIJ-Reality ➔ LZ-US-StaleChain-家宽"]
+	if !ok {
+		t.Fatalf("stale chain atom not found")
+	}
+	if staleAtom.Online || staleAtom.ProbeStatus != "stale" || staleAtom.LatencyMs != 0 || !staleAtom.TestedAt.Equal(staleTestedAt) {
+		t.Fatalf("stale chain must be offline/stale without synthetic fallback, got %+v", staleAtom)
+	}
+
+	// 3. 新鲜实测正常在线并取实测延迟
+	freshAtom, ok := chainByName["JP-Tokyo-IIJ-Reality ➔ LZ-US-FreshChain-家宽"]
+	if !ok {
+		t.Fatalf("fresh chain atom not found")
+	}
+	if !freshAtom.Online || freshAtom.ProbeStatus != "measured" || freshAtom.LatencyMs != 234 {
+		t.Fatalf("fresh chain must be online/measured with latency 234, got %+v", freshAtom)
+	}
+
+	// 4. 与 ClassifyIntoFiveGroupsWithPolicy 完全对齐：仅新鲜且在线的链可发布
+	payload := ClassifyIntoFiveGroupsWithPolicy(
+		[]*model.NodeProbeResult{transit},
+		[]*model.NodeProbeResult{resiMissing, resiStale, resiFresh},
+		chainLinks,
+		FiveGroupPolicy{
+			ChainResults:   sch.GetChainResultMap(),
+			Now:            now,
+			ChainFreshness: ChainResultFreshness,
+		},
+	)
+	publishedChains := 0
+	for _, u := range payload.USResiNodes {
+		if !strings.Contains(u, "dialerProxy=") {
+			continue
+		}
+		if strings.Contains(u, "MissingChain") || strings.Contains(u, "StaleChain") {
+			t.Fatalf("missing/stale chain leaked into USResiNodes: %s", u)
+		}
+		if strings.Contains(u, "FreshChain") {
+			publishedChains++
+		}
+	}
+	if publishedChains != 1 {
+		t.Fatalf("expected exactly 1 fresh published chain in USResiNodes, got %d (%v)", publishedChains, payload.USResiNodes)
 	}
 }

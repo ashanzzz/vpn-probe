@@ -395,6 +395,9 @@ func (s *Scheduler) recordNodeEvents(ctx context.Context, old, newRes *model.Nod
 	}
 }
 
+// ChainResultFreshness 链实测结果新鲜度上限（同时用于五组发布与 Atom 状态对齐，禁超期/缺失回退合成在线）。
+const ChainResultFreshness = 10 * time.Minute
+
 // FiveGroupPolicy 五组编排的发布资格策略（链实测 + 离线率剔除）。
 type FiveGroupPolicy struct {
 	ChainResults    map[string]*model.NodeProbeResult // nil 表示不校验链实测（兼容旧调用）
@@ -538,8 +541,11 @@ func ClassifyIntoFiveGroupsWithPolicy(transits []*model.NodeProbeResult, resis [
 			payload.ChinaLeakNodes = append(payload.ChinaLeakNodes, ch)
 			continue
 		}
-		// 落地家宽隧道离线/机器宕机/中转宕机时链不可用，不发布（原子池仍可见，发布在此拦截；
+		// 落地家宽隧道离线/机器宕机/中转宕机或前置中转已离线时链不可用，不发布（原子池仍可见，发布在此拦截；
 		// 直连受阻 DirectBlocked 的家宽链式中继保留发布）
+		if transitPart != "" && transitRes != nil && !transitRes.Online {
+			continue
+		}
 		if landingRes != nil && !landingRes.Online && landingRes.Diagnostic != nil &&
 			(landingRes.Diagnostic.FaultType == model.FaultResidentialTunnelOffline ||
 				landingRes.Diagnostic.FaultType == model.FaultMachineDown ||
@@ -562,7 +568,7 @@ func ClassifyIntoFiveGroupsWithPolicy(transits []*model.NodeProbeResult, resis [
 			if probed == nil {
 				continue
 			}
-			if pol.ChainFreshness > 0 && !pol.Now.IsZero() && pol.Now.Sub(probed.TestedAt) > pol.ChainFreshness {
+			if pol.ChainFreshness > 0 && !pol.Now.IsZero() && (probed.TestedAt.IsZero() || pol.Now.Sub(probed.TestedAt) > pol.ChainFreshness) {
 				continue
 			}
 			if !probed.Online {

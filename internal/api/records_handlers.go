@@ -509,23 +509,49 @@ func (s *APIServer) handleResidentialRecords(c *fiber.Ctx) error {
 	now := time.Now()
 	states := s.scheduler.GetStatus()
 
-	// 名称 -> 稳定 ID（取 LastResult 优先）
-	byName := map[string]string{}
-	for name, st := range states {
+	// 名称/状态键 -> 稳定 ID（避免同 IP 多 NAT 重名碰撞）
+	byKey := map[string]string{}
+	byURL := map[string]string{}
+	stateByURL := map[string]*monitor.NodeState{}
+	for key, st := range states {
+		id := st.Config.Name
 		if st.LastResult != nil {
-			byName[name] = model.StableNodeID(st.LastResult)
-		} else {
-			byName[name] = name
+			id = model.StableNodeID(st.LastResult)
+		}
+		if id == "" {
+			id = key
+		}
+		byKey[key] = id
+		if st.Config.URL != "" {
+			byURL[st.Config.URL] = id
+			stateByURL[st.Config.URL] = st
 		}
 	}
 
 	nodes := make([]fiber.Map, 0)
 	for _, n := range s.scheduler.GetResidentialNodes() {
-		id := byName[n.Name]
+		st := stateByURL[n.URL]
+		if st == nil {
+			st = states[n.Name]
+		}
+		id := byURL[n.URL]
+		if id == "" && st != nil && st.LastResult != nil {
+			id = model.StableNodeID(st.LastResult)
+		}
+		if id == "" {
+			id = model.StableNodeID(&model.NodeProbeResult{
+				Name:        n.Name,
+				OriginalURL: n.URL,
+				VPSID:       n.VPSID,
+				PrivatePort: n.PrivatePort,
+			})
+		}
+		if id == "" {
+			id = byKey[n.Name]
+		}
 		if id == "" {
 			id = n.Name
 		}
-		st := states[n.Name]
 		item := fiber.Map{"node_id": id, "name": n.Name}
 		if st != nil && st.LastResult != nil {
 			r := st.LastResult

@@ -89,8 +89,8 @@ type MonitorConfig struct {
 type OfflineRateConfig struct {
 	Enabled                  bool    `yaml:"enabled" json:"enabled"`
 	Window                   string  `yaml:"window,omitempty" json:"window,omitempty"`                                         // 统计窗口，默认 "30m"
-	MinSlots                 int     `yaml:"min_slots,omitempty" json:"min_slots,omitempty"`                                   // 最少有效槽，默认 8
-	MinCoverage              float64 `yaml:"min_coverage,omitempty" json:"min_coverage,omitempty"`                             // 最低覆盖率，默认 0.5
+	MinSlots                 int     `yaml:"min_slots,omitempty" json:"min_slots,omitempty"`                                   // 最少有效槽，默认 6
+	MinCoverage              float64 `yaml:"min_coverage,omitempty" json:"min_coverage,omitempty"`                             // 最低覆盖率，默认 0.4
 	RemoveThreshold          float64 `yaml:"remove_threshold,omitempty" json:"remove_threshold,omitempty"`                     // 剔除阈值（严格大于），默认 0.70
 	WatchThreshold           float64 `yaml:"watch_threshold,omitempty" json:"watch_threshold,omitempty"`                       // 预警阈值，默认 0.50
 	RestoreThreshold         float64 `yaml:"restore_threshold,omitempty" json:"restore_threshold,omitempty"`                   // 恢复阈值（小于等于），默认 0.50
@@ -109,8 +109,8 @@ func DefaultOfflineRateConfig() OfflineRateConfig {
 	return OfflineRateConfig{
 		Enabled:                  true,
 		Window:                   "30m",
-		MinSlots:                 8,
-		MinCoverage:              0.5,
+		MinSlots:                 6,
+		MinCoverage:              0.4,
 		RemoveThreshold:          0.70,
 		WatchThreshold:           0.50,
 		RestoreThreshold:         0.50,

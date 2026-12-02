@@ -512,11 +512,25 @@ func (h *AutoHealer) AddNodeToSubStore(ctx context.Context, newURL string) error
 	return nil
 }
 
-// RemoveNodeFromSubStore 从 SubStore 订阅中下架属于指定 IP 的所有节点
-func (h *AutoHealer) RemoveNodeFromSubStore(ctx context.Context, targetIP string) (int, error) {
-	if h.substoreClient == nil || targetIP == "" {
+// RemoveNodeFromSubStore 从 SubStore 订阅中下架指定节点。
+// target 支持精确 URL、host:port 或纯 IP（仅当整个订阅中该 IP 仅命中 1 个节点时允许按纯 IP 下架，
+// 同 IP 多 NAT 实例禁止整 IP 连坐删除）。
+func (h *AutoHealer) RemoveNodeFromSubStore(ctx context.Context, target string) (int, error) {
+	target = strings.TrimSpace(target)
+	if h.substoreClient == nil || target == "" {
 		return 0, nil
 	}
+	targetHost, targetPort, _ := parseHostPortFromURL(target)
+	if targetHost == "" {
+		if h2, p2, err := net.SplitHostPort(target); err == nil {
+			targetHost = strings.TrimSpace(h2)
+			targetPort, _ = strconv.Atoi(p2)
+		} else {
+			targetHost = target
+		}
+	}
+	targetIsURL := strings.Contains(target, "://")
+
 	targetSubs := h.targetSelfSubs()
 	var totalRemoved int
 	for _, subName := range targetSubs {
@@ -526,6 +540,23 @@ func (h *AutoHealer) RemoveNodeFromSubStore(ctx context.Context, targetIP string
 		}
 
 		lines := strings.Split(content, "\n")
+		// 统计同 IP 节点数，防止多 NAT 宿主机按纯 IP 传入时整机连坐
+		hostCount := 0
+		if !targetIsURL && targetPort <= 0 && targetHost != "" {
+			for _, line := range lines {
+				lineTrim := strings.TrimSpace(line)
+				if lineTrim == "" {
+					continue
+				}
+				if hHost, _, _ := parseHostPortFromURL(lineTrim); hHost != "" && strings.EqualFold(hHost, targetHost) {
+					hostCount++
+				}
+			}
+			if hostCount > 1 {
+				return totalRemoved, fmt.Errorf("ambiguous IP %s matched %d NAT instances in %s; specify full URL or host:port", targetHost, hostCount, subName)
+			}
+		}
+
 		var remainingLinks []string
 		var removedCount int
 
@@ -535,11 +566,25 @@ func (h *AutoHealer) RemoveNodeFromSubStore(ctx context.Context, targetIP string
 				continue
 			}
 			isTarget := false
-			if u, err := url.Parse(lineTrim); err == nil && u.Host != "" {
-				if u.Hostname() == targetIP {
+			if targetIsURL {
+				if lineTrim == target {
+					isTarget = true
+				} else if targetPort > 0 {
+					hHost, hPort, _ := parseHostPortFromURL(lineTrim)
+					if strings.EqualFold(hHost, targetHost) && hPort == targetPort {
+						isTarget = true
+					}
+				}
+			} else if targetPort > 0 {
+				hHost, hPort, _ := parseHostPortFromURL(lineTrim)
+				if strings.EqualFold(hHost, targetHost) && hPort == targetPort {
 					isTarget = true
 				}
-			} else if strings.Contains(lineTrim, "@"+targetIP+":") || strings.Contains(lineTrim, "//"+targetIP+":") || strings.Contains(lineTrim, "@"+targetIP+"?") {
+			} else if u, err := url.Parse(lineTrim); err == nil && u.Host != "" {
+				if strings.EqualFold(u.Hostname(), targetHost) {
+					isTarget = true
+				}
+			} else if strings.Contains(lineTrim, "@"+targetHost+":") || strings.Contains(lineTrim, "//"+targetHost+":") || strings.Contains(lineTrim, "@"+targetHost+"?") {
 				isTarget = true
 			}
 			if isTarget {

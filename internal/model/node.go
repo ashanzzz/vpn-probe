@@ -89,9 +89,11 @@ type SpeedResult struct {
 // NodeProbeResult 单个节点的探测结果
 type NodeProbeResult struct {
 	ID          string `json:"id"`
-	NodeID      string `json:"node_id,omitempty"`    // 稳定节点身份键（见 StableNodeID）
-	ProbeKind   string `json:"probe_kind,omitempty"` // health | split | manual | chain
-	RunID       string `json:"run_id,omitempty"`     // 探测轮次标识（同轮共享）
+	NodeID      string `json:"node_id,omitempty"`      // 稳定节点身份键（见 StableNodeID）
+	VPSID       string `json:"vps_id,omitempty"`       // 托管 VPS 实例 ID（区分同 IP 多 NAT 实例）
+	PrivatePort int    `json:"private_port,omitempty"` // 宿主侧 NAT 私网端口（不随公网重发布漂移）
+	ProbeKind   string `json:"probe_kind,omitempty"`   // health | split | manual | chain
+	RunID       string `json:"run_id,omitempty"`       // 探测轮次标识（同轮共享）
 	OriginalURL string `json:"original_url"`
 	Protocol    string `json:"protocol"`            // vmess, vless, ss, trojan, singbox, socks5
 	Name        string `json:"name"`                // 节点备注名

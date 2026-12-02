@@ -1644,7 +1644,7 @@ func (s *APIServer) handleGetHistory(c *fiber.Ctx) error {
 	return c.JSON(records)
 }
 
-// removedNodeKeySet 汇总离线率剔除节点的匹配键（node_id/名称/URL）。
+// removedNodeKeySet 汇总离线率剔除节点的精确匹配键（优先稳定 node_id；仅对纯名称节点保留 name 兼容）。
 // 调度器内存剔除集合优先，持久化状态表（published=0）兜底，覆盖重启后状态机尚未重算的窗口。
 func (s *APIServer) removedNodeKeySet(ctx context.Context) map[string]bool {
 	out := map[string]bool{}
@@ -1659,8 +1659,12 @@ func (s *APIServer) removedNodeKeySet(ctx context.Context) map[string]bool {
 			}
 			if s.scheduler.IsNodeRemoved(id, st.Config.Name, st.Config.URL) {
 				out[id] = true
-				out[st.Config.Name] = true
-				out[st.Config.URL] = true
+				if st.Config.URL != "" {
+					out[st.Config.URL] = true
+					if ep := model.NodeEndpointKey(st.Config.URL); ep != "" {
+						out[ep] = true
+					}
+				}
 			}
 		}
 	}
@@ -1669,7 +1673,9 @@ func (s *APIServer) removedNodeKeySet(ctx context.Context) map[string]bool {
 			for _, row := range rows {
 				if !row.Published {
 					out[row.NodeID] = true
-					out[row.Name] = true
+					if row.NodeID == row.Name && row.Name != "" {
+						out[row.Name] = true
+					}
 				}
 			}
 		}
@@ -1694,7 +1700,8 @@ func (s *APIServer) handleGetGroupSubscription(c *fiber.Ctx) error {
 		if seen[r.OriginalURL] {
 			continue
 		}
-		if removed[model.StableNodeID(r)] || removed[r.Name] || removed[r.OriginalURL] {
+		ep := model.NodeEndpointKey(r.OriginalURL)
+		if removed[model.StableNodeID(r)] || removed[r.OriginalURL] || (ep != "" && removed[ep]) {
 			continue
 		}
 

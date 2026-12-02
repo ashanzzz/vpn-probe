@@ -552,6 +552,61 @@ func TestAutoHealer_RemoveNodeFromSubStore_PreciseHostMatch(t *testing.T) {
 	if !strings.Contains(final, "9.9.9.9:443#Relay-1.2.3.4") {
 		t.Errorf("Relay with tag was mistakenly removed! Content: %s", final)
 	}
+
+	t.Run("ambiguous IP refuses blanket deletion across multi-NAT", func(t *testing.T) {
+		natServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == "GET" && r.URL.Path == "/api/subs" {
+				content := "vless://u@216.236.60.76:25562#HK-HKG3-NAT\nvless://u@216.236.60.76:58640#HK-HKG3-NAT-919"
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(fmt.Sprintf(`{"status":"success","data":[{"name":"ashan-transit","content":%q}]}`, content)))
+				return
+			}
+			t.Fatalf("unexpected write %s %s when IP is ambiguous", r.Method, r.URL.Path)
+		}))
+		defer natServer.Close()
+
+		sc := substore.NewClient(&config.SubStoreConfig{Enabled: true, URL: natServer.URL})
+		h := &AutoHealer{substoreClient: sc}
+		if _, err := h.RemoveNodeFromSubStore(context.Background(), "216.236.60.76"); err == nil {
+			t.Fatalf("expected error for ambiguous IP with multiple NAT instances")
+		}
+	})
+
+	t.Run("exact host:port removes only target NAT instance", func(t *testing.T) {
+		var saved string
+		natServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == "GET" && r.URL.Path == "/api/subs" {
+				content := "vless://u@216.236.60.76:25562#HK-HKG3-NAT\nvless://u@216.236.60.76:58640#HK-HKG3-NAT-919"
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(fmt.Sprintf(`{"status":"success","data":[{"name":"ashan-transit","content":%q}]}`, content)))
+				return
+			}
+			if r.Method == "PATCH" && r.URL.Path == "/api/sub/ashan-transit" {
+				var body struct {
+					Content string `json:"content"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				saved = body.Content
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`{"status":"success"}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer natServer.Close()
+
+		sc := substore.NewClient(&config.SubStoreConfig{Enabled: true, URL: natServer.URL})
+		h := &AutoHealer{substoreClient: sc}
+		removed, err := h.RemoveNodeFromSubStore(context.Background(), "216.236.60.76:25562")
+		if err != nil || removed != 1 {
+			t.Fatalf("expected removed=1 err=nil, got %d %v", removed, err)
+		}
+		if strings.Contains(saved, "25562") || !strings.Contains(saved, "216.236.60.76:58640#HK-HKG3-NAT-919") {
+			t.Fatalf("expected only :25562 removed and :58640 preserved, got: %s", saved)
+		}
+	})
 }
 
 func TestAutoHealer_AddNodeToSubStore_PreventGhostSubCreation(t *testing.T) {

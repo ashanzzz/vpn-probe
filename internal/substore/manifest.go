@@ -473,7 +473,11 @@ func (c *Client) UpdateScript(ctx context.Context, scriptName string, newContent
 	if sshPass == "" {
 		return fmt.Errorf("SUBSTORE_SSH_PASS environment variable is not configured; refusing remote script upload")
 	}
-	remotePath := fmt.Sprintf("/opt/1panel/www/sites/free.1992004.xyz/index/%s", scriptName)
+	remoteDir := strings.TrimRight(os.Getenv("SUBSTORE_REMOTE_SCRIPT_DIR"), "/")
+	if remoteDir == "" {
+		return fmt.Errorf("SUBSTORE_REMOTE_SCRIPT_DIR environment variable is not configured; refusing remote script upload")
+	}
+	remotePath := fmt.Sprintf("%s/%s", remoteDir, scriptName)
 	backupPath := fmt.Sprintf("%s.bak", remotePath)
 
 	var hostKeyCallback ssh.HostKeyCallback

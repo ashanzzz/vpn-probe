@@ -898,25 +898,54 @@ func (m *Manager) GetBlockedAnalysis(probeResults []*model.NodeProbeResult) []*B
 
 // HealPort 主动或自动触发针对指定节点的换端口自愈操作
 func (m *Manager) HealPort(ctx context.Context, nodeName string, targetPort int, probeResults []*model.NodeProbeResult) (*PortHealResponse, error) {
-	var targetRes *model.NodeProbeResult
+	if m == nil || m.healer == nil {
+		err := fmt.Errorf("vps auto-healer is not initialized")
+		return &PortHealResponse{NodeName: nodeName, Message: err.Error()}, err
+	}
+	target := strings.TrimSpace(nodeName)
+	var exactCandidates []*model.NodeProbeResult
 	for _, r := range probeResults {
-		if r != nil && (r.Name == nodeName || (r.VPSID != "" && r.VPSID == nodeName)) {
-			targetRes = r
+		if r == nil {
+			continue
+		}
+		if (r.NodeID != "" && r.NodeID == target) ||
+			(r.ID != "" && r.ID == target) ||
+			(r.OriginalURL != "" && r.OriginalURL == target) {
+			exactCandidates = []*model.NodeProbeResult{r}
 			break
 		}
+		if r.Name == target || (r.VPSID != "" && r.VPSID == target) {
+			exactCandidates = append(exactCandidates, r)
+		}
 	}
-	if targetRes == nil {
+	var targetRes *model.NodeProbeResult
+	if len(exactCandidates) == 1 {
+		targetRes = exactCandidates[0]
+	} else if len(exactCandidates) > 1 {
+		err := fmt.Errorf("ambiguous node '%s': matched %d candidates; pass node_id or vps_id", nodeName, len(exactCandidates))
+		return &PortHealResponse{NodeName: nodeName, Message: err.Error()}, err
+	} else if target != "" {
+		var partialMatches []*model.NodeProbeResult
 		for _, r := range probeResults {
-			if r != nil && nodeName != "" && strings.Contains(r.OriginalURL, nodeName) {
-				targetRes = r
-				break
+			if r != nil && strings.Contains(r.OriginalURL, target) {
+				partialMatches = append(partialMatches, r)
 			}
+		}
+		if len(partialMatches) == 1 {
+			targetRes = partialMatches[0]
+		} else if len(partialMatches) > 1 {
+			err := fmt.Errorf("ambiguous node '%s': matched %d candidates by url; pass node_id or vps_id", nodeName, len(partialMatches))
+			return &PortHealResponse{NodeName: nodeName, Message: err.Error()}, err
 		}
 	}
 
 	if targetRes == nil {
 		err := fmt.Errorf("node '%s' not found in self-hosted probe results", nodeName)
 		return &PortHealResponse{NodeName: nodeName, Message: err.Error()}, err
+	}
+	if !targetRes.IsSelf {
+		err := fmt.Errorf("port heal forbidden on non-self node '%s'", targetRes.Name)
+		return &PortHealResponse{NodeName: targetRes.Name, Message: err.Error()}, err
 	}
 
 	matchedInst, err := m.matchInstanceForHeal(ctx, targetRes)

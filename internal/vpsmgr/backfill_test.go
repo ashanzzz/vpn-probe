@@ -150,6 +150,7 @@ func TestManager_HealPort_MultiNATDisambiguation(t *testing.T) {
 		{
 			Name:        "HK-HKG3-NAT-919",
 			OriginalURL: "vless://uuid-10919@216.236.60.76:58640?security=reality&fp=ios#HK-HKG3-NAT-919",
+			IsSelf:      true,
 		},
 	})
 	if err != nil || resp == nil || !resp.Success || resp.NewPort != 59999 {
@@ -165,6 +166,7 @@ func TestManager_HealPort_MultiNATDisambiguation(t *testing.T) {
 		{
 			Name:        "UNKNOWN-NAT",
 			OriginalURL: "vless://uuid-x@216.236.60.76:44444?security=reality&fp=ios#UNKNOWN-NAT",
+			IsSelf:      true,
 		},
 	})
 	if err == nil || !strings.Contains(err.Error(), "ambiguous multi-NAT") {
@@ -190,6 +192,7 @@ func TestManager_ReconcileAndBackfill_SyncsUpdatedCredentials(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0644); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("VPS_STORE_PATH", filepath.Join(dir, "vps_instances.json"))
 	cfg, err := config.LoadConfig(cfgPath)
 	if err != nil {
 		t.Fatal(err)

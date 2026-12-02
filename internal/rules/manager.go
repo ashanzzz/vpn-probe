@@ -48,6 +48,17 @@ type Manager struct {
 }
 
 func DefaultConfig() CustomRuleConfig {
+	var directDomains []string
+	if env := strings.TrimSpace(os.Getenv("VPN_PROBE_DIRECT_DOMAINS")); env != "" {
+		for _, part := range strings.Split(env, ",") {
+			if d := strings.TrimSpace(part); d != "" {
+				directDomains = append(directDomains, d)
+			}
+		}
+	}
+	if directDomains == nil {
+		directDomains = []string{}
+	}
 	return CustomRuleConfig{
 		LANPolicyGateway: "10.0.0.1",
 		LANDNSDomains: []string{
@@ -56,10 +67,7 @@ func DefaultConfig() CustomRuleConfig {
 			"unraid.local",
 			"+.home.arpa",
 		},
-		DirectDomains: []string{
-			"ashanzzz.com",
-			"1992004.xyz",
-		},
+		DirectDomains: directDomains,
 		CustomRules: []string{
 			"GEOSITE,category-ai-!cn,AI服务",
 			"DOMAIN-SUFFIX,linkedin.com,选择代理",

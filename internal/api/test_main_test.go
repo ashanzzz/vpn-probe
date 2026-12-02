@@ -18,11 +18,15 @@ func TestMain(m *testing.M) {
 		_ = os.Setenv("VPN_PROBE_PUBLISH_JOBS", filepath.Join(tmpDir, "publish_jobs.json"))
 		_ = os.Setenv("VPN_PROBE_SNAPSHOT_DIR", filepath.Join(tmpDir, "snapshots"))
 		_ = os.Setenv("VPN_PROBE_SPEEDTEST_CONFIG", filepath.Join(tmpDir, "speedtest_config.json"))
+		_ = os.Setenv("VPN_PROBE_SUBSTORE_CONFIG", filepath.Join(tmpDir, "substore_config.json"))
+		_ = os.Setenv("VPN_PROBE_RESIDENTIAL_CACHE", filepath.Join(tmpDir, "residential_nodes.json"))
+		_ = os.Setenv("VPN_PROBE_CONFIG_BACKUP_DIR", filepath.Join(tmpDir, "config-backups"))
 		cleanups = append(cleanups,
 			monitor.SetCustomGroupsFileForTest(filepath.Join(tmpDir, "custom_groups.json")),
 			monitor.SetCustomChainsFileForTest(filepath.Join(tmpDir, "custom_chains.json")),
 			monitor.SetNodeMetadataFileForTest(filepath.Join(tmpDir, "node_metadata.json")),
 			substore.SetModeFileForTest(filepath.Join(tmpDir, "substore_mode.json")),
+			substore.SetExternalSourcesFileForTest(filepath.Join(tmpDir, "external_sources.json")),
 		)
 		_, _ = logger.Init("warn", filepath.Join(tmpDir, "vpn-probe.log"))
 	}

@@ -75,19 +75,20 @@ func TestTabStore_InitAndResolve(t *testing.T) {
 		t.Fatalf("SaveTab failed: %v", err)
 	}
 
-	// 4. 解析超级组，验证多级嵌套
+	// 4. 解析超级组，验证多级嵌套（包含注入的动态外部源）
+	st.SetExternalSourcesProvider(func() []string { return []string{"TestAirport"} })
 	superKeywords, superSubs, err := st.RecursivelyResolveTab(ctx, "my_super_group", nil)
 	if err != nil {
 		t.Fatalf("resolve my_super_group failed: %v", err)
 	}
 	hasExternalSub := false
 	for _, s := range superSubs {
-		if s == "蜂窝云" {
+		if s == "TestAirport" {
 			hasExternalSub = true
 		}
 	}
 	if !hasExternalSub {
-		t.Errorf("expected my_super_group to include 蜂窝云, got %v", superSubs)
+		t.Errorf("expected my_super_group to include dynamic external source 'TestAirport', got %v", superSubs)
 	}
 	hasSuperKW := false
 	for _, kw := range superKeywords {

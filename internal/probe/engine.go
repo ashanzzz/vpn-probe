@@ -611,6 +611,9 @@ func (e *Engine) ProbeBatch(ctx context.Context, req *model.BatchProbeRequest) *
 
 // SpeedTestOne 对单个节点链接启动沙箱并执行测速
 func (e *Engine) SpeedTestOne(ctx context.Context, link string, isStream bool, durationSec int) (*model.SpeedResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	parsed, err := ParseLink(link)
 	if err != nil {
 		return nil, fmt.Errorf("parse link: %w", err)

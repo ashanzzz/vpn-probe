@@ -104,7 +104,7 @@ func getLandingCountry(nodeName string) string {
 
 func findMihomoConfigDir() string {
 	candidates := []string{
-		"/opt/data/profiles/task/home/.config/mihomo",
+		os.Getenv("MIHOMO_HOME_DIR"),
 		filepath.Join(os.Getenv("HOME"), ".config", "mihomo"),
 		"/root/.config/mihomo",
 		"/etc/mihomo",
@@ -130,13 +130,16 @@ func findMihomoBin(custom string) string {
 		}
 	}
 	candidates := []string{
-		"/opt/data/tmp/mihomo",
+		os.Getenv("MIHOMO_BIN"),
 		"mihomo",
 		"/usr/local/bin/mihomo",
 		"/usr/bin/mihomo",
 		"./mihomo",
 	}
 	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
 		if p, err := exec.LookPath(c); err == nil {
 			return p
 		}
@@ -148,9 +151,13 @@ func findMihomoBin(custom string) string {
 }
 
 func main() {
-	targetURL := flag.String("url", "", "Subscription or Snapshot URL to verify")
+	defaultToken := os.Getenv("VPN_PROBE_SUBSTORE_TOKEN")
+	if defaultToken == "" {
+		defaultToken = os.Getenv("VPN_PROBE_AUTH_TOKEN")
+	}
+	targetURL := flag.String("url", os.Getenv("VERIFY_CLASH_URL"), "Subscription or Snapshot URL to verify")
 	targetFile := flag.String("file", "", "Local YAML file to verify")
-	token := flag.String("token", "Woo@@@204317", "Sub-Store / API Token")
+	token := flag.String("token", defaultToken, "Sub-Store / API Token (or env VPN_PROBE_SUBSTORE_TOKEN)")
 	customMihomo := flag.String("mihomo", "", "Path to mihomo binary (auto-detects if empty)")
 	skipKernel := flag.Bool("skip-kernel", false, "Skip Mihomo kernel compilation check")
 	profileFlag := flag.String("profile", "", "Profile to verify (ashan or q; auto-detected if empty)")
@@ -174,9 +181,10 @@ func main() {
 		}
 		yamlContent = data
 	} else {
-		u := *targetURL
+		u := strings.TrimSpace(*targetURL)
 		if u == "" {
-			u = "https://free.1992004.xyz/share/file/ashan"
+			fmt.Printf("%s请通过 -url、-file 或环境变量 VERIFY_CLASH_URL 指定待校验配置来源%s\n", Red, Reset)
+			os.Exit(1)
 		}
 		sourceName = "远程端点: " + u
 		fmt.Printf("🌐 正在从端点拉取渲染后的真实配置: %s%s%s ...\n", Purple, u, Reset)
@@ -184,7 +192,7 @@ func main() {
 		client := &http.Client{
 			Timeout: 90 * time.Second,
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 			},
 		}
 		req, _ := http.NewRequest("GET", u, nil)
@@ -601,7 +609,7 @@ func main() {
 	transitGroup := groupMap[transitGroupName]
 	dirtyInTransit := 0
 	for _, p := range transitGroup.Proxies {
-		if strings.Contains(p, "家宽") || strings.Contains(p, "➔") || p == "38.175.222.44" {
+		if strings.Contains(p, "家宽") || strings.Contains(p, "➔") {
 			dirtyInTransit++
 			report.Fail(fmt.Sprintf("【%s】中混入非骨干或送中节点: %s", transitGroupName, p))
 		}
@@ -746,7 +754,7 @@ func main() {
 	for _, gName := range cleanGroupNames {
 		grp := groupMap[gName]
 		for _, p := range grp.Proxies {
-			if strings.Contains(p, "送中") || strings.Contains(p, "China-Leak") || p == "38.175.222.44" {
+			if strings.Contains(p, "送中") || strings.Contains(p, "China-Leak") {
 				leakCount++
 				report.Fail(fmt.Sprintf("送中节点泄漏至干净组【%s】: %s", gName, p))
 			}
@@ -768,7 +776,7 @@ func main() {
 	} else {
 		mihomoBin := findMihomoBin(*customMihomo)
 		if mihomoBin == "" {
-			report.Warn("未在 PATH 或 /opt/data/tmp/mihomo 发现 mihomo 内核，跳过真机内核编译 (静态分析已通过)")
+			report.Warn("未在 PATH 或 MIHOMO_BIN 发现 mihomo 内核，跳过真机内核编译 (静态分析已通过)")
 		} else {
 			tmpFile, err := os.CreateTemp("", "clash_verify_*.yaml")
 			if err != nil {

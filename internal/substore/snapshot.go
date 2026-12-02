@@ -404,7 +404,7 @@ func (sm *SnapshotManager) fetchRenderedYAML(ctx context.Context, fileName strin
 		if fallbackURL != "" {
 			hasDirect := false
 			for _, u := range urlsToTry {
-				if strings.Contains(u, "156.231.113.91") || strings.EqualFold(u, fallbackURL) {
+				if strings.EqualFold(u, fallbackURL) {
 					hasDirect = true
 					break
 				}

@@ -458,8 +458,8 @@ func (o *Orchestrator) GetCategoriesSummary() map[string]any {
 	} else if o.scheduler != nil && o.scheduler.cfg != nil {
 		extSources = o.scheduler.cfg.SubStore.ExternalSources
 	}
-	if len(extSources) == 0 {
-		extSources = []string{"蜂窝云"}
+	if extSources == nil {
+		extSources = []string{}
 	}
 
 	externalStat := map[string]any{

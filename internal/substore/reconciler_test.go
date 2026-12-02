@@ -21,14 +21,14 @@ func TestAuditTopology(t *testing.T) {
 			w.Write([]byte(`{"status":"success","data":[
 				{"name":"ashan's vps","displayName":"Ashan VPS","source":"local","content":"vless://1\nvless://2"},
 				{"name":"Q","displayName":"Q VPS","source":"local","content":"vless://3"},
-				{"name":"蜂窝云","displayName":"蜂窝云","source":"remote","url":"https://example.com"}
+				{"name":"TestAirport","displayName":"TestAirport","source":"remote","url":"https://example.com"}
 			]}`))
 		case "/api/collections":
 			w.WriteHeader(http.StatusOK)
-			// 模拟错配：ashan-纯净 混入 蜂窝云，Q-汇总 漏掉 Q
+			// 模拟错配：ashan-纯净 混入 TestAirport，Q-汇总 漏掉 Q
 			w.Write([]byte(`{"status":"success","data":[
-				{"name":"ashan-纯净","displayName":"Ashan 纯自建VPS","subscriptions":["ashan's vps","蜂窝云"]},
-				{"name":"Q-汇总","displayName":"Q 组合订阅","subscriptions":["蜂窝云"]}
+				{"name":"ashan-纯净","displayName":"Ashan 纯自建VPS","subscriptions":["ashan's vps","TestAirport"]},
+				{"name":"Q-汇总","displayName":"Q 组合订阅","subscriptions":["TestAirport"]}
 			]}`))
 		case "/api/files":
 			w.WriteHeader(http.StatusOK)
@@ -43,8 +43,9 @@ func TestAuditTopology(t *testing.T) {
 	defer mockServer.Close()
 
 	cfg := &config.SubStoreConfig{
-		Enabled: true,
-		URL:     mockServer.URL,
+		Enabled:         true,
+		URL:             mockServer.URL,
+		ExternalSources: []string{"TestAirport"},
 	}
 	client := NewClient(cfg)
 
@@ -116,13 +117,13 @@ func TestReconcileTopology_FileBindings(t *testing.T) {
 				{"name":"ashan-jp-resi","displayName":"JP Resi","source":"local","content":"socks5://3"},
 				{"name":"ashan-other","displayName":"Other","source":"local","content":"socks5://4"},
 				{"name":"ashan-china-leak","displayName":"Leak","source":"local","content":"vless://5"},
-				{"name":"蜂窝云","displayName":"蜂窝云","source":"remote","url":"https://example.com"}
+				{"name":"TestAirport","displayName":"TestAirport","source":"remote","url":"https://example.com"}
 			]}`))
 		case r.URL.Path == "/api/collections":
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(`{"status":"success","data":[
-				{"name":"ashan-master","displayName":"Ashan 全量全家桶","subscriptions":["ashan-transit","ashan-us-resi","ashan-jp-resi","ashan-other","ashan-china-leak","蜂窝云"]},
-				{"name":"Q-汇总","displayName":"Q 组合订阅","subscriptions":["ashan-transit","ashan-us-resi","ashan-jp-resi","ashan-other","ashan-china-leak","蜂窝云"]}
+				{"name":"ashan-master","displayName":"Ashan 全量全家桶","subscriptions":["ashan-transit","ashan-us-resi","ashan-jp-resi","ashan-other","ashan-china-leak","TestAirport"]},
+				{"name":"Q-汇总","displayName":"Q 组合订阅","subscriptions":["ashan-transit","ashan-us-resi","ashan-jp-resi","ashan-other","ashan-china-leak","TestAirport"]}
 			]}`))
 		case r.URL.Path == "/api/files":
 			w.WriteHeader(http.StatusOK)
@@ -154,8 +155,9 @@ func TestReconcileTopology_FileBindings(t *testing.T) {
 	defer mockServer.Close()
 
 	cfg := &config.SubStoreConfig{
-		Enabled: true,
-		URL:     mockServer.URL,
+		Enabled:         true,
+		URL:             mockServer.URL,
+		ExternalSources: []string{"TestAirport"},
 	}
 	client := NewClient(cfg)
 
@@ -205,13 +207,13 @@ func TestAuditTopology_FiveGroupQSummary(t *testing.T) {
 				{"name":"ashan-jp-resi","displayName":"JP Resi","source":"local","content":"socks5://3"},
 				{"name":"ashan-other","displayName":"Other","source":"local","content":"socks5://4"},
 				{"name":"ashan-china-leak","displayName":"Leak","source":"local","content":"vless://5"},
-				{"name":"蜂窝云","displayName":"蜂窝云","source":"remote","url":"https://example.com"}
+				{"name":"TestAirport","displayName":"TestAirport","source":"remote","url":"https://example.com"}
 			]}`))
 		case "/api/collections":
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(`{"status":"success","data":[
-				{"name":"ashan-master","displayName":"Ashan 全量全家桶","subscriptions":["ashan-transit","ashan-us-resi","ashan-jp-resi","ashan-other","ashan-china-leak","蜂窝云"]},
-				{"name":"Q-汇总","displayName":"Q 骨干轻量组","subscriptions":["ashan-transit","蜂窝云"]}
+				{"name":"ashan-master","displayName":"Ashan 全量全家桶","subscriptions":["ashan-transit","ashan-us-resi","ashan-jp-resi","ashan-other","ashan-china-leak","TestAirport"]},
+				{"name":"Q-汇总","displayName":"Q 骨干轻量组","subscriptions":["ashan-transit","TestAirport"]}
 			]}`))
 		case "/api/files":
 			w.WriteHeader(http.StatusOK)
@@ -228,8 +230,9 @@ func TestAuditTopology_FiveGroupQSummary(t *testing.T) {
 	defer mockServer.Close()
 
 	cfg := &config.SubStoreConfig{
-		Enabled: true,
-		URL:     mockServer.URL,
+		Enabled:         true,
+		URL:             mockServer.URL,
+		ExternalSources: []string{"TestAirport"},
 	}
 	client := NewClient(cfg)
 
@@ -364,7 +367,7 @@ func TestReconcileTopology_DynamicExternalAirports(t *testing.T) {
 	pureCol := updatedCollections["ashan-纯净"]
 	if subs, ok := pureCol["subscriptions"].([]string); ok {
 		for _, s := range subs {
-			if s == "my-custom-airport" || s == "蜂窝云" {
+			if s == "my-custom-airport" || s == "TestAirport" {
 				t.Errorf("ashan-纯净 should not contain airport %s", s)
 			}
 		}
@@ -431,15 +434,15 @@ func TestAuditTopology_BusinessCollectionAndFileValidation(t *testing.T) {
 				{"name":"ashan-jp-resi","displayName":"JP Resi","source":"local","content":"socks5://3"},
 				{"name":"ashan-other","displayName":"Other","source":"local","content":"socks5://4"},
 				{"name":"ashan-china-leak","displayName":"Leak","source":"local","content":"vless://5"},
-				{"name":"蜂窝云","displayName":"蜂窝云","source":"remote","url":"https://example.com"}
+				{"name":"TestAirport","displayName":"TestAirport","source":"remote","url":"https://example.com"}
 			]}`))
 		case "/api/collections":
 			w.WriteHeader(http.StatusOK)
-			// 模拟错配：col-business 混入了外部商业机场 "蜂窝云"
+			// 模拟错配：col-business 混入了外部商业机场 "TestAirport"
 			w.Write([]byte(`{"status":"success","data":[
-				{"name":"col-ashan","displayName":"Ashan 全量全家桶","subscriptions":["ashan-transit","ashan-us-resi","ashan-jp-resi","ashan-other","ashan-china-leak","蜂窝云"]},
-				{"name":"col-q","displayName":"Q 骨干轻量组","subscriptions":["ashan-transit","蜂窝云"]},
-				{"name":"col-business","displayName":"Business 纯自建商务合集","subscriptions":["ashan-transit","ashan-us-resi","ashan-jp-resi","ashan-other","蜂窝云"]}
+				{"name":"col-ashan","displayName":"Ashan 全量全家桶","subscriptions":["ashan-transit","ashan-us-resi","ashan-jp-resi","ashan-other","ashan-china-leak","TestAirport"]},
+				{"name":"col-q","displayName":"Q 骨干轻量组","subscriptions":["ashan-transit","TestAirport"]},
+				{"name":"col-business","displayName":"Business 纯自建商务合集","subscriptions":["ashan-transit","ashan-us-resi","ashan-jp-resi","ashan-other","TestAirport"]}
 			]}`))
 		case "/api/files":
 			w.WriteHeader(http.StatusOK)
@@ -455,8 +458,9 @@ func TestAuditTopology_BusinessCollectionAndFileValidation(t *testing.T) {
 	defer mockServer.Close()
 
 	cfg := &config.SubStoreConfig{
-		Enabled: true,
-		URL:     mockServer.URL,
+		Enabled:         true,
+		URL:             mockServer.URL,
+		ExternalSources: []string{"TestAirport"},
 	}
 	client := NewClient(cfg)
 
@@ -503,7 +507,7 @@ func TestReconcileTopology_AutoCreateMissingCoreCollectionsAndFiles(t *testing.T
 				{"name":"ashan-jp-resi","displayName":"JP Resi","source":"local","content":"socks5://3"},
 				{"name":"ashan-other","displayName":"Other","source":"local","content":"socks5://4"},
 				{"name":"ashan-china-leak","displayName":"Leak","source":"local","content":"vless://5"},
-				{"name":"蜂窝云","displayName":"蜂窝云","source":"remote","url":"https://example.com"}
+				{"name":"TestAirport","displayName":"TestAirport","source":"remote","url":"https://example.com"}
 			]}`))
 		case r.URL.Path == "/api/collections":
 			w.WriteHeader(http.StatusOK)
@@ -555,8 +559,9 @@ func TestReconcileTopology_AutoCreateMissingCoreCollectionsAndFiles(t *testing.T
 	defer mockServer.Close()
 
 	cfg := &config.SubStoreConfig{
-		Enabled: true,
-		URL:     mockServer.URL,
+		Enabled:         true,
+		URL:             mockServer.URL,
+		ExternalSources: []string{"TestAirport"},
 	}
 	client := NewClient(cfg)
 
@@ -598,8 +603,8 @@ func TestReconcileTopology_AutoPurgeLegacyAndConflictingSubscriptions(t *testing
 
 	// Mock collections & files
 	collections := []CollectionItem{
-		{Name: "col-q", DisplayName: "Q", Subscriptions: []string{"ashan-transit", "蜂窝云"}},
-		{Name: "col-ashan", DisplayName: "Ashan", Subscriptions: []string{"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other", "ashan-china-leak", "蜂窝云"}},
+		{Name: "col-q", DisplayName: "Q", Subscriptions: []string{"ashan-transit", "TestAirport"}},
+		{Name: "col-ashan", DisplayName: "Ashan", Subscriptions: []string{"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other", "ashan-china-leak", "TestAirport"}},
 		{Name: "col-business", DisplayName: "Business", Subscriptions: []string{"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other", "ashan-china-leak"}},
 	}
 	files := []FileItem{
@@ -619,7 +624,7 @@ func TestReconcileTopology_AutoPurgeLegacyAndConflictingSubscriptions(t *testing
 				{Name: "ashan-jp-resi"},
 				{Name: "ashan-other"},
 				{Name: "ashan-china-leak"},
-				{Name: "蜂窝云"},
+				{Name: "TestAirport"},
 			}
 			if !deletedSubs["ashan-residential"] {
 				subs = append(subs, SubscriptionItem{Name: "ashan-residential"})
@@ -651,8 +656,9 @@ func TestReconcileTopology_AutoPurgeLegacyAndConflictingSubscriptions(t *testing
 	defer mockServer.Close()
 
 	cfg := &config.SubStoreConfig{
-		Enabled: true,
-		URL:     mockServer.URL,
+		Enabled:         true,
+		URL:             mockServer.URL,
+		ExternalSources: []string{"TestAirport"},
 	}
 	client := NewClient(cfg)
 

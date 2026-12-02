@@ -20,7 +20,7 @@ func TestClassifyIntoFiveGroups(t *testing.T) {
 		},
 		{
 			Name:        "美西 LAX — VLESS WS（CF/OpenResty 443 救活）",
-			OriginalURL: "vless://u2@lax-free.1992004.xyz:443#US-LAX-CF-WS",
+			OriginalURL: "vless://u2@lax-free.1992004.xyz:443?host_group=38.175.222.44#US-LAX-CF-WS",
 			ExitCountry: "US",
 			Online:      true,
 			NodeType:    "transit",

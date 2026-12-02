@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -38,6 +39,11 @@ func TestVerifyEndpoint_ResidentialAware(t *testing.T) {
 	defer mockSubStore.Close()
 
 	cfg := &config.Config{
+		Monitor: config.MonitorConfig{
+			ResidentialSource: config.ResidentialSourceConfig{
+				CachePath: filepath.Join(t.TempDir(), "residential_nodes.json"),
+			},
+		},
 		Server: config.ServerConfig{
 			AuthToken: "admin-token-123",
 		},
@@ -177,6 +183,11 @@ func TestVerifyEndpoint_ResidentialFallbackNameMatch(t *testing.T) {
 	defer mockSubStore.Close()
 
 	cfg := &config.Config{
+		Monitor: config.MonitorConfig{
+			ResidentialSource: config.ResidentialSourceConfig{
+				CachePath: filepath.Join(t.TempDir(), "residential_nodes.json"),
+			},
+		},
 		Server: config.ServerConfig{
 			AuthToken: "admin-token-123",
 		},

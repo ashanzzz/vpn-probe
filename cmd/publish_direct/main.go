@@ -223,13 +223,13 @@ func main() {
 
 	// 5. Purge transit nodes from all residential subscriptions in Sub-Store
 	fmt.Println("5. Purging transit nodes from residential subscriptions in Sub-Store...")
-	transitNames := []string{
-		"US-ACCK-4837",
-		"JP-AKILE-IIJ",
-		"JP-ACCK-SB",
-		"US-LAX-ACCK-4837-Reality",
-		"JP-Tokyo-IIJ-Reality",
-		"JP--ACCK-SB",
+	transitNameSet := make(map[string]bool)
+	var transitNames []string
+	for _, n := range cfg.Monitor.Nodes {
+		if n.Name != "" && !model.IsResidentialNode(n.Name, n.URL, "") && !transitNameSet[n.Name] {
+			transitNameSet[n.Name] = true
+			transitNames = append(transitNames, n.Name)
+		}
 	}
 
 	cleanSub := func(subName string) {
@@ -272,11 +272,12 @@ func main() {
 		}
 	}
 
-	cleanSub("ashan-us-resi")
-	cleanSub("ashan-jp-resi")
-	cleanSub("ashan-tw-resi")
-	cleanSub("ashan-other")
-	cleanSub("ashan-residential")
+	for _, subName := range substore.DefaultSelfSubscriptions {
+		if subName == "ashan-transit" || subName == "ashan-china-leak" {
+			continue
+		}
+		cleanSub(subName)
+	}
 
 	fmt.Println("All direct publish and purge operations completed successfully!")
 }

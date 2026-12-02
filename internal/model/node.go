@@ -271,11 +271,6 @@ func IsResidentialNode(name, rawURL, proto string) bool {
 		return true
 	}
 
-	// 3. 懒猫云中转宿主机典型特征 (反向穿透落地机)
-	if strings.Contains(rawURL, "167.104.167.151") {
-		return true
-	}
-
 	return false
 }
 

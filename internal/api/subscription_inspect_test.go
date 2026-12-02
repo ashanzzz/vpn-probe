@@ -31,7 +31,7 @@ proxies:
     type: vless
     server: 2.3.4.5
     port: 443
-  - name: "蜂窝云-美区01"
+  - name: "ext-provider-a-us01"
     type: vless
     server: 3.4.5.6
     port: 443
@@ -63,7 +63,7 @@ proxy-groups:
     proxies: ["LZ-US-Pavlov-家宽"]
   - name: "外部-节点"
     type: select
-    proxies: ["蜂窝云-美区01"]
+    proxies: ["ext-provider-a-us01"]
 
 rules:
   - GEOSITE,youtube,自建-美国家宽
@@ -256,12 +256,12 @@ rule-providers:
 			}
 			// Verify fallback raw type resolution for airport proxies
 			for _, p := range g.Proxies {
-				if p.Name == "蜂窝云-美区01" {
+				if p.Name == "ext-provider-a-us01" {
 					if p.Type != "vless" {
-						t.Errorf("expected 蜂窝云-美区01 to preserve raw type 'vless', got %q", p.Type)
+						t.Errorf("expected ext-provider-a-us01 to preserve raw type 'vless', got %q", p.Type)
 					}
 					if p.Kind != "airport" {
-						t.Errorf("expected 蜂窝云-美区01 to be airport kind, got %q", p.Kind)
+						t.Errorf("expected ext-provider-a-us01 to be airport kind, got %q", p.Kind)
 					}
 				}
 			}

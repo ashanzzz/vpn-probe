@@ -29,7 +29,7 @@ type SubscriptionProfile struct {
 	Name            string   `json:"name"`                      // 订阅标识: "ashan", "Ashan", "Q", "q"
 	DisplayName     string   `json:"display_name"`              // 界面展示名: "Ashan 全量全家桶", "Q 高速骨干轻量组"
 	SelectedTabs    []string `json:"selected_tabs"`             // 多选包含的选项卡 ID 列表
-	IncludeExternal bool     `json:"include_external"`          // 是否包含外部商业机场连接 (蜂窝云)
+	IncludeExternal bool     `json:"include_external"`          // 是否包含外部商业机场连接
 	TargetFormat    string   `json:"target_format,omitempty"`   // 目标格式 (默认 mihomoConfig)
 	UpdatedAt       string   `json:"updated_at"`
 }

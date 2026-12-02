@@ -341,7 +341,7 @@ func (m *MCPServer) handleGetAISummary(ctx context.Context, request mcp.CallTool
 			case model.FaultResidentialTunnelOffline:
 				aiInstruction = fmt.Sprintf("【家宽隧道离线】中转机(%s)正常但家庭端隧道断开或连接被拒。严禁更换端口，请核查家庭光猫/穿透客户端或稍候自动恢复。", targetIP)
 			case model.FaultTransitRelayDown:
-				aiInstruction = fmt.Sprintf("【中转宿主机故障】中转跳板机(%s)网络中断或宕机。请排查懒猫云宿主机网络与容器运行状态。", targetIP)
+				aiInstruction = fmt.Sprintf("【中转宿主机故障】中转跳板机(%s)网络中断或宕机。请排查中转宿主机网络与容器运行状态。", targetIP)
 			case model.FaultResidentialDirectBlocked:
 				aiInstruction = "【家宽直连受阻】国内直连受阻但海外隧道正常。系统已自动合成全网状链式中继(ashan-chain)，无需换端口或人工干预。"
 			default:

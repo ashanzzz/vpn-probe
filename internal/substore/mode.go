@@ -26,10 +26,19 @@ const (
 	ModeExternalOnly    SubStoreMode = "external"      // 模式 C: 仅外部机场节点
 )
 
+// DefaultSelfSubscriptions 五维方案 B 默认自建订阅组列表
+var DefaultSelfSubscriptions = []string{
+	"ashan-transit",
+	"ashan-us-resi",
+	"ashan-jp-resi",
+	"ashan-other",
+	"ashan-china-leak",
+}
+
 var ModeSubscriptions = map[SubStoreMode][]string{
-	ModeExternalAndSelf: {"蜂窝云", "ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other"},
-	ModeSelfOnly:        {"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other"},
-	ModeExternalOnly:    {"蜂窝云"},
+	ModeExternalAndSelf: append([]string(nil), DefaultSelfSubscriptions...),
+	ModeSelfOnly:        append([]string(nil), DefaultSelfSubscriptions...),
+	ModeExternalOnly:    {},
 }
 
 type ExternalSourceItem struct {
@@ -90,7 +99,7 @@ func (c *Client) GetExternalSources() []string {
 	if cfg != nil && len(cfg.ExternalSources) > 0 {
 		return cfg.ExternalSources
 	}
-	return []string{"蜂窝云"}
+	return nil
 }
 
 // GetExternalSourceItems 获取外部订阅详情列表 (Issue #19)
@@ -130,7 +139,7 @@ func (c *Client) SetExternalSources(sources []string) error {
 	extMutex.Lock()
 	defer extMutex.Unlock()
 
-	_ = os.MkdirAll("data", 0755)
+	_ = os.MkdirAll(filepath.Dir(extSourcesFile), 0755)
 
 	// 保留现有 Items 中的 URL 元数据
 	var existingItems []ExternalSourceItem
@@ -191,7 +200,7 @@ func (c *Client) UpsertExternalSource(ctx context.Context, item ExternalSourceIt
 	extMutex.Lock()
 	defer extMutex.Unlock()
 
-	_ = os.MkdirAll("data", 0755)
+	_ = os.MkdirAll(filepath.Dir(extSourcesFile), 0755)
 	var cfg ExternalSourcesConfig
 	if data, err := os.ReadFile(extSourcesFile); err == nil {
 		_ = json.Unmarshal(data, &cfg)
@@ -256,7 +265,7 @@ func (c *Client) DeleteExternalSource(ctx context.Context, name string, purgeRem
 	extMutex.Lock()
 	defer extMutex.Unlock()
 
-	_ = os.MkdirAll("data", 0755)
+	_ = os.MkdirAll(filepath.Dir(extSourcesFile), 0755)
 	var cfg ExternalSourcesConfig
 	if data, err := os.ReadFile(extSourcesFile); err == nil {
 		_ = json.Unmarshal(data, &cfg)
@@ -288,7 +297,7 @@ func (c *Client) DeleteExternalSource(ctx context.Context, name string, purgeRem
 // GetModeSubscriptions 动态根据外部机场列表计算当前模式下的订阅成员
 func (c *Client) GetModeSubscriptions(mode SubStoreMode) []string {
 	extSources := c.GetExternalSources()
-	selfSubs := []string{"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other"}
+	selfSubs := append([]string(nil), DefaultSelfSubscriptions...)
 
 	switch mode {
 	case ModeSelfOnly:
@@ -418,7 +427,7 @@ func (c *Client) SetMode(ctx context.Context, mode SubStoreMode) (*ModeState, er
 	}
 
 	// 3. 持久化到本地数据文件
-	_ = os.MkdirAll("data", 0755)
+	_ = os.MkdirAll(filepath.Dir(modeFile), 0755)
 	state := &ModeState{
 		CurrentMode: mode,
 		UpdatedAt:   time.Now().Format(time.RFC3339),
@@ -441,11 +450,23 @@ type CleanupResult struct {
 	RemovedNodes     []string `json:"removed_nodes,omitempty"`
 }
 
+func isSocksProxyLine(trimmed string) bool {
+	lower := strings.ToLower(trimmed)
+	return strings.HasPrefix(lower, "socks://") ||
+		strings.HasPrefix(lower, "socks5://") ||
+		strings.HasPrefix(lower, "socks5h://") ||
+		strings.HasPrefix(lower, "socks4://")
+}
+
 // CleanupDeadSocks 从指定订阅中清理失效的 socks5 节点（带前置快照落盘备份）
 func (c *Client) CleanupDeadSocks(ctx context.Context, subName string) (*CleanupResult, error) {
 	cfg := c.GetConfig()
 	if cfg == nil || !cfg.Enabled || cfg.URL == "" {
 		return nil, fmt.Errorf("substore is not configured or disabled")
+	}
+	checker := c.getSocksLivenessChecker()
+	if checker == nil {
+		return nil, fmt.Errorf("socks liveness checker is not configured")
 	}
 
 	rawContent, err := c.GetSubscriptionContent(ctx, subName)
@@ -462,15 +483,21 @@ func (c *Client) CleanupDeadSocks(ctx context.Context, subName string) (*Cleanup
 		if trimmed == "" {
 			continue
 		}
-		if strings.HasPrefix(strings.ToLower(trimmed), "socks") {
-			removed = append(removed, trimmed)
-		} else {
-			cleanedLines = append(cleanedLines, line)
+		if isSocksProxyLine(trimmed) {
+			alive, checkErr := checker(ctx, trimmed)
+			if checkErr == nil && !alive {
+				removed = append(removed, trimmed)
+				continue
+			}
 		}
+		cleanedLines = append(cleanedLines, line)
 	}
 
 	// 创建备份快照 (防路径穿越处理)
-	snapDir := filepath.Join("data", "snapshots")
+	snapDir := strings.TrimSpace(os.Getenv("VPN_PROBE_SNAPSHOT_DIR"))
+	if snapDir == "" {
+		snapDir = filepath.Join("data", "snapshots")
+	}
 	_ = os.MkdirAll(snapDir, 0755)
 	safeSubName := strings.ReplaceAll(filepath.Clean(subName), "/", "_")
 	safeSubName = strings.ReplaceAll(safeSubName, "..", "_")
@@ -556,7 +583,7 @@ func (c *Client) AuditFileGroups(ctx context.Context, fileName string) (*GroupAu
 	}
 	if !isLocalOrTestEndpoint(cfg.URL) {
 		fallbackURL := ResolveFallbackURL(cfg)
-		if fallbackURL != "" && !strings.Contains(cfg.URL, "156.231.113.91") && !strings.EqualFold(strings.TrimRight(cfg.URL, "/"), fallbackURL) {
+		if fallbackURL != "" && !strings.EqualFold(strings.TrimRight(cfg.URL, "/"), fallbackURL) {
 			urlsToTry = append(urlsToTry, fallbackURL)
 		}
 	}
@@ -698,10 +725,31 @@ func AuditFileYAML(bodyBytes []byte, fileName string) (*GroupAuditResult, error)
 	return res, nil
 }
 
+func parseShareDomainsEnv() []string {
+	env := strings.TrimSpace(os.Getenv("VPN_PROBE_SHARE_DOMAINS"))
+	if env == "" {
+		return nil
+	}
+	var domains []string
+	for _, part := range strings.Split(env, ",") {
+		if d := strings.TrimSpace(part); d != "" {
+			domains = append(domains, d)
+		}
+	}
+	return domains
+}
+
 var (
-	shareDomains   = []string{"free.1992004.xyz", "sub.ashanzzz.com"}
+	shareDomains   = parseShareDomainsEnv()
 	shareDomainsMu sync.RWMutex
 )
+
+// SetShareDomains 动态设置分享链接连通性校验域名列表
+func SetShareDomains(domains []string) {
+	shareDomainsMu.Lock()
+	shareDomains = append([]string(nil), domains...)
+	shareDomainsMu.Unlock()
+}
 
 // SetShareDomainsForTest 测试钩子：替换检测域名
 func SetShareDomainsForTest(domains []string) func() {
@@ -767,8 +815,8 @@ func CheckShareDomains(ctx context.Context, fileName string, token string) []Sha
 				// 1. 本地 TCP / TLS 握手探活 (端口 443，4s 超时)
 				dialer := &tls.Dialer{
 					Config: &tls.Config{
-						InsecureSkipVerify: true,
-						ServerName:         serverName,
+						ServerName: serverName,
+						MinVersion: tls.VersionTLS12,
 					},
 				}
 				dialCtx, dialCancel := context.WithTimeout(ctx, 4*time.Second)
@@ -799,9 +847,7 @@ func CheckShareDomains(ctx context.Context, fileName string, token string) []Sha
 			}
 			req.Header.Set("User-Agent", "ClashX/1.90.0")
 
-			tr := &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-			}
+			tr := &http.Transport{}
 			defer tr.CloseIdleConnections()
 			client := &http.Client{
 				Transport: tr,

@@ -107,6 +107,17 @@ func runServer(args []string) {
 
 	engine := probe.NewEngine(cfg)
 	subClient := substore.NewClient(&cfg.SubStore)
+	st.SetExternalSourcesProvider(subClient.GetExternalSources)
+	subClient.SetSocksLivenessChecker(func(ctx context.Context, link string) (bool, error) {
+		res := engine.ProbeOne(ctx, link, true, false, 8)
+		if res == nil {
+			return false, fmt.Errorf("probe returned nil")
+		}
+		if res.Diagnostic != nil && res.Diagnostic.FaultType == model.FaultProbeEngineError {
+			return false, fmt.Errorf("probe engine error: %s", res.Diagnostic.StatusText)
+		}
+		return res.Online, nil
+	})
 	if cfg.SubStore.Enabled {
 		logger.Infof("SubStore sync enabled: %s", cfg.SubStore.URL)
 	} else {
@@ -196,6 +207,17 @@ func runMCPStdio(args []string) {
 
 	engine := probe.NewEngine(cfg)
 	subClient := substore.NewClient(&cfg.SubStore)
+	st.SetExternalSourcesProvider(subClient.GetExternalSources)
+	subClient.SetSocksLivenessChecker(func(ctx context.Context, link string) (bool, error) {
+		res := engine.ProbeOne(ctx, link, true, false, 8)
+		if res == nil {
+			return false, fmt.Errorf("probe returned nil")
+		}
+		if res.Diagnostic != nil && res.Diagnostic.FaultType == model.FaultProbeEngineError {
+			return false, fmt.Errorf("probe engine error: %s", res.Diagnostic.StatusText)
+		}
+		return res.Online, nil
+	})
 	mcpSrv := mcp.NewMCPServer(cfg, engine, st, subClient)
 
 	if err := server.ServeStdio(mcpSrv.GetServer()); err != nil {

@@ -128,13 +128,13 @@ func TestClient_SetAuth(t *testing.T) {
 		{
 			name: "Username with empty password falls back to URL path token",
 			cfg: &config.SubStoreConfig{
-				URL:      "https://free.1992004.xyz/Woo@@@204317",
-				Username: "ashan",
+				URL:      "https://sub.example.org/test-path-token",
+				Username: "demo-user",
 				Password: "",
 				Token:    "",
 			},
-			expectAuth: "Basic YXNoYW46V29vQEBAMjA0MzE3",
-			expectKey:  "Woo@@@204317",
+			expectAuth: "Basic ZGVtby11c2VyOnRlc3QtcGF0aC10b2tlbg==",
+			expectKey:  "test-path-token",
 		},
 	}
 
@@ -180,9 +180,9 @@ func TestIsLocalOrTestEndpoint(t *testing.T) {
 	}
 
 	remoteCases := []string{
-		"https://free.1992004.xyz",
-		"https://sub.ashanzzz.com/share",
-		"http://156.231.113.91:3001",
+		"https://sub.example.org",
+		"https://cdn.proxy-hub.test/share",
+		"http://203.0.113.10:3001",
 	}
 	for _, u := range remoteCases {
 		if isLocalOrTestEndpoint(u) {

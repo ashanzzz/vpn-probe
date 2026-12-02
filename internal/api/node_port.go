@@ -13,6 +13,7 @@ import (
 	"github.com/gofiber/fiber/v2"
 	"vpn-probe/internal/config"
 	"vpn-probe/internal/logger"
+	"vpn-probe/internal/monitor"
 )
 
 // 单一写入入口：config.yaml 的节点端口只允许通过这个接口改。
@@ -130,7 +131,22 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 
 	// 在线即端口可用，拒绝改写
 	if s.scheduler != nil {
-		if st, ok := s.scheduler.GetStatus()[node.Name]; ok && st != nil && st.LastResult != nil && st.LastResult.Online {
+		var matchedState *monitor.NodeState
+		for _, st := range s.scheduler.GetStatus() {
+			if st == nil || st.LastResult == nil {
+				continue
+			}
+			if !st.Config.IsSelf && !st.LastResult.IsSelf {
+				continue
+			}
+			if (node.VPSID != "" && st.Config.VPSID == node.VPSID && (node.PrivatePort == 0 || st.Config.PrivatePort == 0 || st.Config.PrivatePort == node.PrivatePort)) ||
+				(node.URL != "" && st.Config.URL == node.URL) ||
+				(node.Name != "" && st.Config.Name == node.Name && st.Config.VPSID == node.VPSID) {
+				matchedState = st
+				break
+			}
+		}
+		if matchedState != nil && matchedState.LastResult != nil && matchedState.LastResult.Online {
 			logger.Audit("update_node_port", c.IP(), "/api/v1/nodes/port", "refused",
 				fmt.Sprintf("%s online, refuse %d->%d", node.Name, oldPort, req.NewPublicPort))
 			return c.Status(fiber.StatusConflict).JSON(fiber.Map{

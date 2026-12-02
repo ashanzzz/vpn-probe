@@ -82,8 +82,8 @@ func (s *Store) seedDefaultTabsAndProfiles() error {
 			Name:        "外部机场",
 			Type:        model.TabTypeAtomic,
 			Icon:        "☁️",
-			Description: "外部商业机场订阅池 (蜂窝云等外部订阅)",
-			Keywords:    []string{"蜂窝云", "外部", "机场"},
+			Description: "外部商业机场订阅池 (动态外部订阅)",
+			Keywords:    []string{"外部", "机场"},
 			IsSystem:    true,
 			OrderIdx:    3,
 			CreatedAt:   now,
@@ -523,7 +523,7 @@ func (s *Store) RecursivelyResolveTab(ctx context.Context, tabID string, visited
 	case "residential", "group_residential":
 		subNames = append(subNames, "ashan-us-resi", "ashan-jp-resi", "ashan-other")
 	case "external":
-		subNames = append(subNames, "蜂窝云")
+		subNames = append(subNames, s.getExternalSubNames()...)
 	case "us":
 		subNames = append(subNames, "ashan-us-resi")
 	case "jp":

@@ -45,8 +45,8 @@ func TestMaskSecret(t *testing.T) {
 	if got := MaskSecret("abc"); got != "******" {
 		t.Errorf("expected '******', got %q", got)
 	}
-	if got := MaskSecret("Woo@@@204317"); got != "W******7" {
-		t.Errorf("expected 'W******7', got %q", got)
+	if got := MaskSecret("SampleSecret12"); got != "S******2" {
+		t.Errorf("expected 'S******2', got %q", got)
 	}
 }
 

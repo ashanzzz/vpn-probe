@@ -146,25 +146,25 @@ func TestCFRescueStandbyAndFailover(t *testing.T) {
 		// 美西 LAX 节点: 2个直连在线，1个CF救活在线，1个端点重复节点
 		{
 			Name:        "US-LAX-Reality",
-			OriginalURL: "vless://uuid@38.175.222.44:36564?security=reality#US-LAX-Reality",
+			OriginalURL: "vless://uuid@198.51.100.10:36564?security=reality#US-LAX-Reality",
 			Online:      true,
 			NodeType:    "transit",
 		},
 		{
 			Name:        "美西 ACCK 洛杉矶 4837 — VLESS Reality (Duplicate)",
-			OriginalURL: "vless://uuid@38.175.222.44:36564?security=reality#US-LAX-Reality",
+			OriginalURL: "vless://uuid@198.51.100.10:36564?security=reality#US-LAX-Reality",
 			Online:      true,
 			NodeType:    "transit",
 		},
 		{
 			Name:        "US-LAX-SS2022",
-			OriginalURL: "ss://pass@38.175.222.44:24443#US-LAX-SS2022",
+			OriginalURL: "ss://pass@198.51.100.10:24443#US-LAX-SS2022",
 			Online:      true,
 			NodeType:    "transit",
 		},
 		{
-			Name:        "美西 LAX — VLESS WS（CF/OpenResty 443 救活）",
-			OriginalURL: "vless://uuid@lax-free.1992004.xyz:443?type=ws&path=/cf-vless#US-LAX-CF-WS",
+			Name:        "US-LAX-CF-WS",
+			OriginalURL: "vless://uuid@cf.example.com:443?type=ws&path=/cf-vless#US-LAX-CF-WS",
 			Online:      true,
 			NodeType:    "transit",
 		},
@@ -172,26 +172,26 @@ func TestCFRescueStandbyAndFailover(t *testing.T) {
 		// 东京 IIJ 节点: 直连全部离线，仅 CF 救活节点在线
 		{
 			Name:        "JP-Tokyo-IIJ-Reality",
-			OriginalURL: "vless://uuid@156.231.113.91:33339?security=reality#JP-Tokyo-IIJ-Reality",
+			OriginalURL: "vless://uuid@198.51.100.20:33339?security=reality#JP-Tokyo-IIJ-Reality",
 			Online:      false,
 			NodeType:    "transit",
 		},
 		{
 			Name:        "JP-Tokyo-IIJ-SS2022",
-			OriginalURL: "ss://pass@156.231.113.91:24443#JP-Tokyo-IIJ-SS2022",
+			OriginalURL: "ss://pass@198.51.100.20:24443#JP-Tokyo-IIJ-SS2022",
 			Online:      false,
 			NodeType:    "transit",
 		},
 		{
-			Name:        "东京 IIJ — VLESS WS（CF/OpenResty 443 救活）",
-			OriginalURL: "vless://uuid@tokyo-free.1992004.xyz:443?type=ws&path=/cf-vless#JP-Tokyo-IIJ-CF-WS",
+			Name:        "JP-Tokyo-IIJ-CF-WS",
+			OriginalURL: "vless://uuid@cf-iij.example.com:443?type=ws&path=/cf-vless#JP-Tokyo-IIJ-CF-WS",
 			Online:      true,
 			NodeType:    "transit",
 		},
 		// 东京软银 节点: 直连离线且未配置 CF 救活节点
 		{
 			Name:        "JP-Tokyo-Softbank-Reality",
-			OriginalURL: "vless://uuid@45.192.242.72:24444#JP-Tokyo-Softbank",
+			OriginalURL: "vless://uuid@198.51.100.30:24444#JP-Tokyo-Softbank",
 			Online:      false,
 			NodeType:    "transit",
 		},
@@ -199,10 +199,10 @@ func TestCFRescueStandbyAndFailover(t *testing.T) {
 
 	activeLinks := filterActiveTransitNodes(nodes)
 
-	// 校验 1: 重复的 38.175.222.44:36564 必须只出现 1 次
+	// 校验 1: 重复的 198.51.100.10:36564 必须只出现 1 次
 	countReality := 0
 	for _, l := range activeLinks {
-		if l == "vless://uuid@38.175.222.44:36564?security=reality#US-LAX-Reality" {
+		if l == "vless://uuid@198.51.100.10:36564?security=reality#US-LAX-Reality" {
 			countReality++
 		}
 	}
@@ -210,23 +210,23 @@ func TestCFRescueStandbyAndFailover(t *testing.T) {
 		t.Fatalf("expected duplicate Reality node to appear exactly once, got %d", countReality)
 	}
 
-	// 校验 2: 美西 LAX 直连在线，lax-free (CF救活) 必须被排除/抑制
+	// 校验 2: 美西 LAX 直连在线，cf.example.com (CF救活) 必须被排除/抑制
 	for _, l := range activeLinks {
-		if strings.Contains(l, "lax-free.1992004.xyz") {
-			t.Fatalf("expected lax-free CF rescue node to be SUPPRESSED when direct nodes are healthy, but found it in active links!")
+		if strings.Contains(l, "cf.example.com") {
+			t.Fatalf("expected lax CF rescue node to be SUPPRESSED when direct nodes are healthy, but found it in active links!")
 		}
 	}
 
-	// 校验 3: 东京 IIJ 直连全灭，tokyo-free (CF救活) 必须被提升入网
+	// 校验 3: 东京 IIJ 直连全灭，cf-iij.example.com (CF救活) 必须被提升入网
 	hasTokyoRescue := false
 	for _, l := range activeLinks {
-		if strings.Contains(l, "tokyo-free.1992004.xyz") {
+		if strings.Contains(l, "cf-iij.example.com") {
 			hasTokyoRescue = true
 			break
 		}
 	}
 	if !hasTokyoRescue {
-		t.Fatalf("expected tokyo-free CF rescue node to be PROMOTED when direct nodes are down, but it was missing!")
+		t.Fatalf("expected tokyo CF rescue node to be PROMOTED when direct nodes are down, but it was missing!")
 	}
 
 	// 校验 4: activeLinks 总数应为 3 (LAX Reality, LAX SS, Tokyo CF-Rescue，未配置救活且离线的软银被正确排除)
@@ -239,19 +239,19 @@ func TestScheduler_FilterActiveTransitNodes_NoRescueAndAllDown(t *testing.T) {
 	nodes := []*model.NodeProbeResult{
 		{
 			Name:        "JP-Tokyo-Softbank-Reality",
-			OriginalURL: "vless://uuid@45.192.242.72:24444#JP-Tokyo-Softbank",
+			OriginalURL: "vless://uuid@198.51.100.30:24444#JP-Tokyo-Softbank",
 			Online:      false,
 			NodeType:    "transit",
 		},
 		{
 			Name:        "JP-Tokyo-IIJ-Reality",
-			OriginalURL: "vless://uuid@156.231.113.91:33339#JP-Tokyo-IIJ",
+			OriginalURL: "vless://uuid@198.51.100.20:33339#JP-Tokyo-IIJ",
 			Online:      false,
 			NodeType:    "transit",
 		},
 		{
 			Name:        "JP-Tokyo-IIJ-CF-WS",
-			OriginalURL: "vless://uuid@tokyo-free.1992004.xyz:443?type=ws&path=/cf-vless#JP-Tokyo-IIJ-CF-WS",
+			OriginalURL: "vless://uuid@cf-iij.example.com:443?type=ws&path=/cf-vless#JP-Tokyo-IIJ-CF-WS",
 			Online:      false, // 救活节点也离线
 			NodeType:    "transit",
 		},
@@ -327,7 +327,7 @@ func TestRefreshNodesFromSubStore_FiveGroups(t *testing.T) {
 				{"name":"ashan-jp-resi","displayName":"日区全家桶","content":"vless://u4@167.104.167.151:42000#LZ-JP-SoftBank-家宽"},
 				{"name":"ashan-other","displayName":"其他全家桶","content":""},
 				{"name":"ashan-china-leak","displayName":"送中隔离","content":""},
-				{"name":"蜂窝云","displayName":"外部机场","content":"vless://airport@8.8.8.8:443#Airport-Node"}
+				{"name":"ext-provider-a","displayName":"外部机场","content":"vless://airport@8.8.8.8:443#Airport-Node"}
 			]}`))
 			return
 		}

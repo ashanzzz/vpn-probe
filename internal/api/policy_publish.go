@@ -290,9 +290,17 @@ func (s *APIServer) handlePolicyGroupPreview(c *fiber.Ctx) error {
 		}
 		matched = clean
 	} else if isBusiness {
+		extSourceSet := make(map[string]bool)
+		if s.substoreClient != nil {
+			for _, src := range s.substoreClient.GetExternalSources() {
+				if trimmed := strings.TrimSpace(src); trimmed != "" {
+					extSourceSet[trimmed] = true
+				}
+			}
+		}
 		clean := make([]model.AtomNode, 0, len(matched))
 		for _, a := range matched {
-			if a.Kind != "airport" && !strings.Contains(a.Name, "蜂窝云") {
+			if a.Kind != "airport" && !extSourceSet[a.Name] {
 				clean = append(clean, a)
 			}
 		}

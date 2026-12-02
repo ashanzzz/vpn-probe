@@ -29,10 +29,7 @@ func (c *Client) SyncProfileToSubStore(ctx context.Context, p *model.Subscriptio
 
 	// 2. 外部商业机场包含控制 (动态读取配置的外部源，对齐 Issue #18 & #19)
 	extSources := c.GetExternalSources()
-	if len(extSources) == 0 {
-		extSources = []string{"蜂窝云"}
-	}
-	extSet := make(map[string]bool)
+	extSet := make(map[string]bool, len(extSources))
 	for _, s := range extSources {
 		extSet[s] = true
 	}
@@ -43,7 +40,7 @@ func (c *Client) SyncProfileToSubStore(ctx context.Context, p *model.Subscriptio
 		// 显式剔除所有外部机场
 		var filtered []string
 		for _, s := range allSubs {
-			if !extSet[s] && s != "蜂窝云" {
+			if !extSet[s] {
 				filtered = append(filtered, s)
 			}
 		}

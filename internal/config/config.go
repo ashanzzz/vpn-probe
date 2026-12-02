@@ -60,7 +60,7 @@ type MonitoredNode struct {
 	URL    string `yaml:"url" json:"url"`
 	IsSelf bool   `yaml:"is_self" json:"is_self"`
 	// VPSID / PublicPort 用于区分同一台宿主上的多个 NAT 实例
-	// （例如 216.236.60.76 上的 #10674 与 #10919，公网端口不同）。
+	// （例如同宿主上的多个不同公网端口实例）。
 	VPSID      string `yaml:"vps_id,omitempty" json:"vps_id,omitempty"`
 	PublicPort int    `yaml:"public_port,omitempty" json:"public_port,omitempty"`
 	// PrivatePort 是宿主侧 NAT 的私网端口。公网端口会变、vps_id 可能缺失，但
@@ -149,11 +149,12 @@ type SubStoreConfig struct {
 	Username    string `yaml:"username"`     // SubStore HTTP Basic Auth Username
 	Password    string `yaml:"password"`     // SubStore HTTP Basic Auth Password
 	Token       string `yaml:"token"`        // SubStore API Token
-	FallbackURL string `yaml:"fallback_url"` // 可选直连兜底端点 (默认 http://156.231.113.91:3001)
+	FallbackURL string `yaml:"fallback_url"` // 可选直连兜底端点 (如 http://127.0.0.1:3001)
 
 	// 动态全周期解耦架构字段 (Issue #18)
-	ExternalSources []string `yaml:"external_sources"`                                       // 动态外部机场订阅列表 (如 ["蜂窝云"])
+	ExternalSources []string `yaml:"external_sources"`                                       // 动态外部机场订阅列表 (如 ["airport-a"])
 	Domains         []string `yaml:"domains"`                                                // 域名列表
+	ShareDomains    []string `yaml:"share_domains,omitempty" json:"share_domains,omitempty"` // 分享链接连通性校验域名列表 (可由 VPN_PROBE_SHARE_DOMAINS 注入)
 	ShareToken      string   `yaml:"share_token"`                                            // 分享 Token (由 config.yaml / VPN_PROBE_SHARE_TOKEN 注入)
 	SelfSubName     string   `yaml:"self_sub_name,omitempty" json:"self_sub_name,omitempty"` // 主自建订阅名称 (默认 "ashan's vps")
 
@@ -288,6 +289,15 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if env := os.Getenv("VPN_PROBE_SHARE_TOKEN"); env != "" {
 		cfg.SubStore.ShareToken = env
+	}
+	if env := os.Getenv("VPN_PROBE_SHARE_DOMAINS"); env != "" {
+		var domains []string
+		for _, part := range strings.Split(env, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				domains = append(domains, trimmed)
+			}
+		}
+		cfg.SubStore.ShareDomains = domains
 	}
 	if env := os.Getenv("VPS_HUB_URL"); env != "" {
 		cfg.VPSHub.URL = env

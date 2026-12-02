@@ -325,7 +325,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 		if !exists {
 			natRelay = &model.TopologyNATRelayNode{
 				ID:       "nat-" + natKey,
-				Name:     fmt.Sprintf("懒猫云 NAT 中转 (%s)", portRegion),
+				Name:     fmt.Sprintf("NAT 中转 (%s)", portRegion),
 				Region:   portRegion,
 				PublicIP: natKey,
 				Online:   res.Online,
@@ -486,7 +486,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 	for natKey, natRelay := range natMap {
 		if regs := natRegions[natKey]; len(regs) > 1 {
 			natRelay.Region = "MULTI"
-			natRelay.Name = fmt.Sprintf("懒猫云多区 NAT 中转 (%d区)", len(regs))
+			natRelay.Name = fmt.Sprintf("多区 NAT 中转 (%d区)", len(regs))
 		}
 	}
 

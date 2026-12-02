@@ -434,20 +434,25 @@ func (s *Scheduler) findStateByProbeResultLocked(res *model.NodeProbeResult) (st
 }
 
 func (s *Scheduler) findStateByQueryLocked(target string) (string, *NodeState) {
+	key, st, _ := s.findStateByQueryDetailedLocked(target)
+	return key, st
+}
+
+func (s *Scheduler) findStateByQueryDetailedLocked(target string) (string, *NodeState, bool) {
 	target = strings.TrimSpace(target)
 	if target == "" {
-		return "", nil
+		return "", nil, false
 	}
 	for key, st := range s.nodeStates {
 		if st == nil {
 			continue
 		}
 		if st.LastResult != nil && st.LastResult.NodeID == target {
-			return key, st
+			return key, st, false
 		}
 	}
 	if st, ok := s.nodeStates[target]; ok && st != nil {
-		return target, st
+		return target, st, false
 	}
 	epTarget := model.NodeEndpointKey(target)
 	for key, st := range s.nodeStates {
@@ -455,11 +460,27 @@ func (s *Scheduler) findStateByQueryLocked(target string) (string, *NodeState) {
 			continue
 		}
 		if st.Config.URL == target || (epTarget != "" && model.NodeEndpointKey(st.Config.URL) == epTarget) {
-			return key, st
+			return key, st, false
+		}
+	}
+	var nameMatchKey string
+	var nameMatch *NodeState
+	nameCount := 0
+	for key, st := range s.nodeStates {
+		if st == nil {
+			continue
 		}
 		if st.Config.Name == target || (st.LastResult != nil && (st.LastResult.Name == target || st.LastResult.ID == target)) {
-			return key, st
+			nameMatchKey = key
+			nameMatch = st
+			nameCount++
 		}
+	}
+	if nameCount == 1 {
+		return nameMatchKey, nameMatch, false
+	}
+	if nameCount > 1 {
+		return "", nil, true
 	}
 	var vpsMatchKey string
 	var vpsMatch *NodeState
@@ -472,14 +493,20 @@ func (s *Scheduler) findStateByQueryLocked(target string) (string, *NodeState) {
 		}
 	}
 	if vpsCount == 1 {
-		return vpsMatchKey, vpsMatch
+		return vpsMatchKey, vpsMatch, false
 	}
-	return "", nil
+	if vpsCount > 1 {
+		return "", nil, true
+	}
+	return "", nil, false
 }
 
 func (s *Scheduler) residentialCachePath() string {
 	if s != nil && s.cfg != nil && strings.TrimSpace(s.cfg.Monitor.ResidentialSource.CachePath) != "" {
 		return strings.TrimSpace(s.cfg.Monitor.ResidentialSource.CachePath)
+	}
+	if p := strings.TrimSpace(os.Getenv("VPN_PROBE_RESIDENTIAL_CACHE")); p != "" {
+		return p
 	}
 	return defaultResidentialCachePath
 }
@@ -1391,15 +1418,39 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 
 // RunSpeedTestOne 仅对指定的单个节点执行测速，避免全局重测浪费带宽与配额
 func (s *Scheduler) RunSpeedTestOne(ctx context.Context, nodeName string, isStream bool, durationSec int) (*model.NodeProbeResult, error) {
-	s.speedMu.Lock()
-	defer s.speedMu.Unlock()
-
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if s.engine == nil {
 		return nil, fmt.Errorf("probe engine is nil")
 	}
 
 	s.mu.RLock()
-	targetKey, state := s.findStateByQueryLocked(nodeName)
+	preKey, preState, preAmbiguous := s.findStateByQueryDetailedLocked(nodeName)
+	preURL := ""
+	if preState != nil {
+		preURL = preState.Config.URL
+		if preState.LastResult != nil && preState.LastResult.OriginalURL != "" {
+			preURL = preState.LastResult.OriginalURL
+		}
+	}
+	s.mu.RUnlock()
+	if preAmbiguous {
+		return nil, fmt.Errorf("ambiguous node query '%s': multiple nodes matched; specify node_id, vps_id, or endpoint", nodeName)
+	}
+	if preKey == "" || preURL == "" {
+		return nil, fmt.Errorf("node '%s' not found", nodeName)
+	}
+
+	s.speedMu.Lock()
+	defer s.speedMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	s.mu.RLock()
+	targetKey, state, ambiguous := s.findStateByQueryDetailedLocked(nodeName)
 	var targetURL string
 	if state != nil {
 		targetURL = state.Config.URL
@@ -1409,6 +1460,9 @@ func (s *Scheduler) RunSpeedTestOne(ctx context.Context, nodeName string, isStre
 	}
 	s.mu.RUnlock()
 
+	if ambiguous {
+		return nil, fmt.Errorf("ambiguous node query '%s': multiple nodes matched", nodeName)
+	}
 	if targetKey == "" || targetURL == "" {
 		return nil, fmt.Errorf("node '%s' not found", nodeName)
 	}
@@ -1419,21 +1473,75 @@ func (s *Scheduler) RunSpeedTestOne(ctx context.Context, nodeName string, isStre
 	}
 	s.incQuota(true, false)
 
+	now := time.Now()
 	var updated *model.NodeProbeResult
 	s.mu.Lock()
-	if state, ok := s.nodeStates[targetKey]; ok {
-		base := &model.NodeProbeResult{
-			ID:          targetKey,
-			Name:        targetKey,
-			OriginalURL: targetURL,
-			IsSelf:      true,
+	if state, ok := s.nodeStates[targetKey]; ok && state != nil {
+		displayName := resolveNodeDisplayName(state.Config)
+		if displayName == "" {
+			displayName = targetKey
 		}
+		nodeID := s.canonicalNodeIDFor(state.Config, targetKey)
+		nodeType := "transit"
+		if model.IsResidentialNode(displayName, targetURL, "") {
+			nodeType = "residential"
+		}
+		var base *model.NodeProbeResult
+		wasOnline := false
 		if state.LastResult != nil {
 			base = state.LastResult.Clone()
+			wasOnline = base.Online
+			if base.ID == "" {
+				base.ID = nodeID
+			}
+			if base.NodeID == "" {
+				base.NodeID = nodeID
+			}
+			if base.Name == "" {
+				base.Name = displayName
+			}
+			if base.VPSID == "" {
+				base.VPSID = state.Config.VPSID
+			}
+			if base.PrivatePort == 0 {
+				base.PrivatePort = state.Config.PrivatePort
+			}
+			if base.NodeType == "" {
+				base.NodeType = nodeType
+			}
+			if base.OriginalURL == "" {
+				base.OriginalURL = targetURL
+			}
+			if base.ExitCountry == "" {
+				base.ExitCountry = model.ResolveCountry("", base.Name)
+			}
+		} else {
+			base = &model.NodeProbeResult{
+				ID:          nodeID,
+				NodeID:      nodeID,
+				VPSID:       state.Config.VPSID,
+				PrivatePort: state.Config.PrivatePort,
+				Name:        displayName,
+				OriginalURL: targetURL,
+				NodeType:    nodeType,
+				IsSelf:      state.Config.IsSelf,
+				ExitCountry: model.ResolveCountry("", displayName),
+			}
 		}
+		base.Online = true
+		base.TestedAt = now
+		if base.StatusText == "" || base.StatusText == "待巡检" || !wasOnline {
+			base.StatusText = "测速在线"
+		}
+		base.Category = classifier.Classify(base.IsSelf, base.Online, base.ChinaExit)
 		base.Speed = res.Clone()
-		base.Score = res.Score
+		if base.LatencyMs > 0 {
+			base.Score = speedtest.CalculateScore(base.Speed, base.LatencyMs, true)
+		} else {
+			base.Score = res.Score
+		}
 		state.LastResult = base
+		state.LastChecked = now
 		updated = base.Clone()
 	}
 	s.mu.Unlock()
@@ -1667,10 +1775,28 @@ func filterActiveTransitNodes(transits []*model.NodeProbeResult) []string {
 		RescueNodes []*model.NodeProbeResult
 	}
 	groups := make(map[string]*HostGroup)
+	hostToGroup := make(map[string]string)
 	var groupOrder []string
 
 	for _, t := range uniqueTransits {
 		gid := getHostGroupKey(t)
+		host, _, _ := parseEndpoint(t.OriginalURL)
+		if host == "" && t.Diagnostic != nil {
+			host = t.Diagnostic.TargetIP
+		}
+		// 若同直连宿主机未指定冲突 VPSID 且已有分组，按直连 host 归并同机多协议节点；
+		// 若节点通过 query/label 显式归属同一 host_group，同时反补 hostToGroup 供救活节点复用
+		if isCFRescueNode(t) {
+			if existingGID, ok := hostToGroup[gid]; ok && existingGID != "" {
+				gid = existingGID
+			}
+		} else if strings.TrimSpace(t.VPSID) == "" && host != "" {
+			if existingGID, ok := hostToGroup[host]; ok {
+				gid = existingGID
+			} else {
+				hostToGroup[host] = gid
+			}
+		}
 		if _, ok := groups[gid]; !ok {
 			groups[gid] = &HostGroup{HostID: gid}
 			groupOrder = append(groupOrder, gid)
@@ -1778,48 +1904,159 @@ func isCFRescueNode(res *model.NodeProbeResult) bool {
 		return false
 	}
 	name := strings.ToLower(res.Name)
-	url := strings.ToLower(res.OriginalURL)
-	return strings.Contains(name, "cf救活") ||
+	rawURL := strings.ToLower(res.OriginalURL)
+	if strings.Contains(name, "cf救活") ||
 		strings.Contains(name, "救活") ||
 		strings.Contains(name, "cf-ws") ||
 		strings.Contains(name, "cf/openresty") ||
-		strings.Contains(url, "-free.1992004.xyz") ||
-		strings.Contains(url, "cf-vless") ||
-		strings.Contains(url, "%2fcf-")
+		strings.Contains(name, "cf-rescue") ||
+		strings.Contains(rawURL, "cf-vless") ||
+		strings.Contains(rawURL, "%2fcf-") {
+		return true
+	}
+	if u, err := url.Parse(res.OriginalURL); err == nil {
+		q := u.Query()
+		netType := strings.ToLower(q.Get("type"))
+		wsPath := strings.ToLower(q.Get("path"))
+		if netType == "ws" && (strings.Contains(wsPath, "/cf") || strings.Contains(strings.ToLower(u.Fragment), "cf-ws")) {
+			return true
+		}
+	}
+	return false
 }
 
-// getHostGroupKey 根据节点配置、Tag 或出口域名/IP归属 VPS 主机分组
+// normalizeHostStem 从节点显示名中剥离协议、传输方式、救活与描述后缀，提取通用逻辑主机标识。
+// second bool 返回是否识别到结构化后缀/集群标签，用于决定是优先按逻辑名合并（如 LAX-Reality + LAX-CF-WS）
+// 还是回退到节点真实 host 地址。
+func normalizeHostStem(name string) (string, bool) {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return "", false
+	}
+	structured := false
+	for _, sep := range []string{"—", "-- ", "（", "("} {
+		if idx := strings.Index(s, sep); idx > 0 {
+			s = strings.TrimSpace(s[:idx])
+			structured = true
+		}
+	}
+	s = strings.Trim(s, " -_")
+	suffixes := []string{
+		"-cf-ws", "-cf-rescue", "-cf", "-rescue", "-standby",
+		"-reality-vision", "-reality", "-vision",
+		"-ss2022", "-ss", "-vless", "-trojan", "-hysteria2", "-hy2", "-tuic",
+		"-ws", "-grpc", "-tls", "-direct", "-duplicate", "-dup", "-nat",
+	}
+	for {
+		lower := strings.ToLower(s)
+		trimmed := false
+		for _, suf := range suffixes {
+			if strings.HasSuffix(lower, suf) && len(s) > len(suf) {
+				s = strings.TrimSpace(s[:len(s)-len(suf)])
+				s = strings.TrimRight(s, " -_")
+				structured = true
+				trimmed = true
+				break
+			}
+		}
+		if !trimmed {
+			break
+		}
+	}
+	// 3. 识别以国家/渠道开头且带显式集群代号的节点名（如 HK-HKG3-NAT / HK-HKG-3-NAT / 香港-HKG3-NAT）
+	//    若前缀包含已知厂商标识也仅作通用模式切分；同时兼容独立 cluster code（如 HKG3 -> HKG-3）
+	for _, prefix := range []string{"hk-", "jp-", "us-", "sg-", "tw-", "kr-", "de-", "uk-", "香港-", "日本-", "美国-", "新加坡-", "台湾-"} {
+		lower := strings.ToLower(s)
+		if strings.HasPrefix(lower, prefix) && len(s) > len(prefix) {
+			candidate := strings.TrimSpace(s[len(prefix):])
+			if cluster, ok := normalizeClusterCode(candidate); ok {
+				return cluster, true
+			}
+		}
+	}
+	if cluster, ok := normalizeClusterCode(s); ok {
+		return cluster, true
+	}
+	return s, structured
+}
+
+// normalizeClusterCode 将标准机房/节点集群编号（如 HKG3 / HKG-3）统一格式化为 ABC-N。
+func normalizeClusterCode(raw string) (string, bool) {
+	raw = strings.TrimSpace(strings.ToUpper(raw))
+	if raw == "" {
+		return "", false
+	}
+	compact := strings.ReplaceAll(raw, "-", "")
+	if len(compact) < 3 || len(compact) > 6 {
+		return "", false
+	}
+	splitIdx := -1
+	for i, r := range compact {
+		if r >= '0' && r <= '9' {
+			splitIdx = i
+			break
+		}
+		if r < 'A' || r > 'Z' {
+			return "", false
+		}
+	}
+	if splitIdx < 2 || splitIdx >= len(compact) {
+		return "", false
+	}
+	letters := compact[:splitIdx]
+	digits := compact[splitIdx:]
+	if len(digits) > 2 {
+		return "", false
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	return letters + "-" + digits, true
+}
+
+// getHostGroupKey 根据节点标签、VPSID、URL 查询 group 参数与连接端点动态归属主机分组（零硬编码 IP/域名）。
 func getHostGroupKey(res *model.NodeProbeResult) string {
 	if res == nil {
 		return "unknown"
 	}
-	name := res.Name
 	host, _, _ := parseEndpoint(res.OriginalURL)
 	if host == "" && res.Diagnostic != nil {
 		host = res.Diagnostic.TargetIP
 	}
-
-	// 1. 美西 LAX / ACCK-4837 主机 (38.175.222.44 / lax-free.1992004.xyz)
-	if strings.Contains(host, "lax-free") || strings.Contains(name, "US-ACCK-4837") || strings.Contains(name, "US-LAX") || strings.Contains(name, "洛杉矶") || strings.Contains(name, "美西") || host == "38.175.222.44" {
-		return "US-ACCK-4837"
+	if u, err := url.Parse(res.OriginalURL); err == nil {
+		q := u.Query()
+		if g := strings.TrimSpace(q.Get("host_group")); g != "" {
+			return g
+		}
+		if g := strings.TrimSpace(q.Get("group")); g != "" {
+			return g
+		}
 	}
-	// 2. 东京 IIJ / AKILE-IIJ 主机 (156.231.113.91 / tokyo-free.1992004.xyz)
-	if strings.Contains(host, "tokyo-free") || strings.Contains(name, "JP-AKILE-IIJ") || strings.Contains(name, "JP-Tokyo-IIJ") || strings.Contains(name, "东京 IIJ") || strings.Contains(name, "东京IIJ") || host == "156.231.113.91" {
-		return "JP-AKILE-IIJ"
+	if strings.TrimSpace(res.VPSID) != "" {
+		return "vps:" + strings.TrimSpace(res.VPSID)
 	}
-	// 2.5 香港 HKG-3 主机 (216.236.60.76) —— 懒猫云固定出口线路机
-	if host == "216.236.60.76" || strings.Contains(host, "216.236.") || strings.Contains(strings.ToUpper(name), "HKG-3") || strings.Contains(strings.ToUpper(name), "HKG3") {
-		return "HKG-3"
+	if model.IsResidentialNode(res.Name, res.OriginalURL, res.Protocol) {
+		if host != "" {
+			return host
+		}
+		if res.Name != "" {
+			return res.Name
+		}
+		return "unknown"
 	}
-	// 3. 东京软银 / ACCK-SB 主机 (45.192.242.72)
-	if strings.Contains(name, "JP-ACCK-SB") || strings.Contains(name, "JP-Tokyo-Softbank") || strings.Contains(name, "JP--ACCK-SB") || strings.Contains(name, "ACCK-SB") || strings.Contains(name, "东京软银") || host == "45.192.242.72" {
-		return "JP-ACCK-SB"
+	stem, structured := normalizeHostStem(res.Name)
+	if (structured || isCFRescueNode(res)) && stem != "" {
+		return stem
 	}
-
 	if host != "" {
 		return host
 	}
-	return name
+	if stem != "" {
+		return stem
+	}
+	return res.Name
 }
 
 // GetStatus 返回当前所有监控节点的实时健康度与分组 (返回深拷贝，彻底隔离并发读写冲突)

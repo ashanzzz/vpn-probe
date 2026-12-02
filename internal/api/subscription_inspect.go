@@ -268,10 +268,19 @@ func (s *APIServer) handleSubscriptionInspect(c *fiber.Ctx) error {
 			}
 		} else {
 			// External groups
+			isExtSourceGroup := false
+			if s.substoreClient != nil {
+				for _, src := range s.substoreClient.GetExternalSources() {
+					if src != "" && (strings.EqualFold(gName, src) || strings.Contains(gName, src)) {
+						isExtSourceGroup = true
+						break
+					}
+				}
+			}
 			if strings.Contains(gName, "选择代理") || strings.Contains(gName, "手动选择") {
 				category = "entry_selector"
 				tags = append(tags, "全局入口")
-			} else if strings.Contains(gName, "节点") || strings.Contains(gName, "外部") || strings.Contains(gName, "蜂窝云") {
+			} else if isExtSourceGroup || strings.Contains(gName, "节点") || strings.Contains(gName, "外部") || strings.Contains(gName, "机场") {
 				category = "external_airport"
 				tags = append(tags, "外部机场")
 			} else {

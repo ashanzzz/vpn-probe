@@ -18,14 +18,22 @@ import (
 	"vpn-probe/internal/model"
 )
 
+// SocksLivenessChecker 验证 socks/socks5 节点是否真实存活。
+// 返回 alive=true 表示节点存活应保留；仅当 err == nil && !alive 时才判定为死节点予以清理。
+type SocksLivenessChecker func(ctx context.Context, link string) (alive bool, err error)
+
 // Client SubStore REST API 客户端
 type Client struct {
-	mu         sync.RWMutex
-	cfg        *config.SubStoreConfig
-	httpClient *http.Client
+	mu           sync.RWMutex
+	cfg          *config.SubStoreConfig
+	httpClient   *http.Client
+	socksChecker SocksLivenessChecker
 }
 
 func NewClient(cfg *config.SubStoreConfig) *Client {
+	if cfg != nil && len(cfg.ShareDomains) > 0 {
+		SetShareDomains(cfg.ShareDomains)
+	}
 	return &Client{
 		cfg: cfg,
 		httpClient: &http.Client{
@@ -39,6 +47,19 @@ func (c *Client) SetHTTPClient(client *http.Client) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.httpClient = client
+}
+
+// SetSocksLivenessChecker 注入用于 CleanupDeadSocks 的节点存活校验回调。
+func (c *Client) SetSocksLivenessChecker(fn SocksLivenessChecker) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.socksChecker = fn
+}
+
+func (c *Client) getSocksLivenessChecker() SocksLivenessChecker {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.socksChecker
 }
 
 // getHTTPClient 获取当前生效的 HTTP 客户端 (并发读安全)
@@ -90,8 +111,11 @@ func ResolveFallbackURL(cfg *config.SubStoreConfig) string {
 // UpdateConfig 动态热更新 SubStore 连接参数 (并发写安全，支持无需重启进程切换地址或账密)
 func (c *Client) UpdateConfig(newCfg *config.SubStoreConfig) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.cfg = newCfg
+	c.mu.Unlock()
+	if newCfg != nil && len(newCfg.ShareDomains) > 0 {
+		SetShareDomains(newCfg.ShareDomains)
+	}
 }
 
 // GetConfig 获取当前生效的 SubStore 配置 (并发读安全)
@@ -99,6 +123,17 @@ func (c *Client) GetConfig() *config.SubStoreConfig {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.cfg
+}
+
+// ResolveSelfSubName 返回配置的主自建订阅名称（优先 SelfSubName，默认回退 DefaultSelfSubscriptions[0]）。
+func (c *Client) ResolveSelfSubName() string {
+	if cfg := c.GetConfig(); cfg != nil && strings.TrimSpace(cfg.SelfSubName) != "" {
+		return strings.TrimSpace(cfg.SelfSubName)
+	}
+	if len(DefaultSelfSubscriptions) > 0 && DefaultSelfSubscriptions[0] != "" {
+		return DefaultSelfSubscriptions[0]
+	}
+	return "ashan-transit"
 }
 
 // GroupUpdateMap 按类别分组的节点链接集合
@@ -486,11 +521,8 @@ func (c *Client) SyncFiveGroups(ctx context.Context, payload model.FiveGroupPayl
 		}
 	}
 
-	masterSubs := []string{"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other", "ashan-china-leak"}
+	masterSubs := append([]string(nil), DefaultSelfSubscriptions...)
 	extSources := c.GetExternalSources()
-	if len(extSources) == 0 {
-		extSources = []string{"蜂窝云"}
-	}
 	masterSubs = deduplicate(append(masterSubs, extSources...))
 
 	// 1. 同步更新 ashan-master 总合集
@@ -590,12 +622,9 @@ func (c *Client) SyncThreeTier(ctx context.Context, payload ThreeTierPayload) er
 		logger.Sync("[SUBSTORE] ✅ 'ashan-chain' updated with %d chain nodes", len(payload.ChainNodes))
 	}
 
-	// 4. 确保总集合 ashan-master 存在并包含自建分组与外部机场
-	masterSubs := []string{"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other", "ashan-china-leak"}
+	// 4. 确保总集合 ashan-master 存在并包含自建分组与已配置的外部机场
+	masterSubs := append([]string(nil), DefaultSelfSubscriptions...)
 	extSources := c.GetExternalSources()
-	if len(extSources) == 0 {
-		extSources = []string{"蜂窝云"}
-	}
 	masterSubs = deduplicate(append(masterSubs, extSources...))
 	masterPayload := map[string]any{
 		"name":                  "ashan-master",

@@ -238,6 +238,73 @@ func TestBackupManager_RestoreBackup(t *testing.T) {
 	}
 }
 
+func TestBackupManager_RestoreBackup_3xUISQLiteStopsAndCleansWAL(t *testing.T) {
+	// 1. Docker 3x-ui: 必须先 docker stop 再 rm -f -wal/-shm 再 cp 再 docker start
+	fsDocker := newMockSSHFS()
+	fsDocker.files["/etc/x-ui/backups/x-ui_20261123_101500.db"] = "sqlite-snap"
+	detDocker := NewDetector(nil)
+	detDocker.SetSSHRunner(fsDocker.run)
+	bmDocker := NewBackupManager(detDocker)
+
+	err := bmDocker.RestoreBackup(&VPSInstance{IP: "45.192.242.72"}, &SoftwareInfo{
+		SoftwareType:  "3x-ui",
+		DeployMode:    "docker",
+		ContainerName: "3x-ui",
+		ConfigPath:    "/etc/x-ui/x-ui.db",
+	}, "20261123_101500")
+	if err != nil {
+		t.Fatalf("docker 3x-ui RestoreBackup failed: %v", err)
+	}
+	var restoreCmdDocker string
+	for _, c := range fsDocker.commands {
+		if strings.Contains(c, "x-ui_20261123_101500.db") {
+			restoreCmdDocker = c
+		}
+	}
+	for _, want := range []string{
+		"docker stop 3x-ui",
+		"rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm",
+		"cp -f /etc/x-ui/backups/x-ui_20261123_101500.db /etc/x-ui/x-ui.db",
+		"docker start 3x-ui",
+	} {
+		if !strings.Contains(restoreCmdDocker, want) {
+			t.Fatalf("docker sqlite restore missing %q in cmd %q", want, restoreCmdDocker)
+		}
+	}
+
+	// 2. Native 3x-ui: 必须先停 x-ui 服务再清理 WAL/SHM 并重启
+	fsNative := newMockSSHFS()
+	fsNative.files["/etc/x-ui/backups/x-ui_20261123_101500.db"] = "sqlite-snap"
+	detNative := NewDetector(nil)
+	detNative.SetSSHRunner(fsNative.run)
+	bmNative := NewBackupManager(detNative)
+
+	err = bmNative.RestoreBackup(&VPSInstance{IP: "45.192.242.73"}, &SoftwareInfo{
+		SoftwareType: "3x-ui",
+		DeployMode:   "native",
+		InitSystem:   "systemd",
+		ConfigPath:   "/etc/x-ui/x-ui.db",
+	}, "20261123_101500")
+	if err != nil {
+		t.Fatalf("native 3x-ui RestoreBackup failed: %v", err)
+	}
+	var restoreCmdNative string
+	for _, c := range fsNative.commands {
+		if strings.Contains(c, "x-ui_20261123_101500.db") {
+			restoreCmdNative = c
+		}
+	}
+	for _, want := range []string{
+		"systemctl stop x-ui",
+		"rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm",
+		"systemctl start x-ui",
+	} {
+		if !strings.Contains(restoreCmdNative, want) {
+			t.Fatalf("native sqlite restore missing %q in cmd %q", want, restoreCmdNative)
+		}
+	}
+}
+
 func TestManager_LifecycleAndSafeUpgrade(t *testing.T) {
 	fs := newMockSSHFS()
 	detector := NewDetector(nil)

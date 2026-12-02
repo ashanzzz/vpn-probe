@@ -74,6 +74,25 @@ type ManagedAppInfo struct {
 	Status         string `json:"status"` // "running" | "installed_stopped" | "stopped"
 }
 
+// ExtractedProxy 从远端主机 sing-box / xray / 3x-ui 配置抽取出的结构化入站节点信息
+type ExtractedProxy struct {
+	Port       int    `json:"port"`
+	PublicPort int    `json:"public_port,omitempty"`
+	Protocol   string `json:"protocol"`
+	Security   string `json:"security,omitempty"`
+	Network    string `json:"network,omitempty"`
+	SNI        string `json:"sni,omitempty"`
+	UUID       string `json:"uuid,omitempty"`
+	PublicKey  string `json:"public_key,omitempty"`
+	ShortID    string `json:"short_id,omitempty"`
+	Path       string `json:"path,omitempty"`
+	Flow       string `json:"flow,omitempty"`
+	Remark     string `json:"remark,omitempty"`
+	Method     string `json:"method,omitempty"`
+	Password   string `json:"password,omitempty"`
+	Link       string `json:"link,omitempty"`
+}
+
 // SoftwareInfo VPS 上运行的代理软件详情与生命周期信息
 type SoftwareInfo struct {
 	InstanceID     string            `json:"instance_id"`
@@ -105,7 +124,8 @@ type SoftwareInfo struct {
 	Backups        []*BackupSnapshot `json:"backups,omitempty"`
 	LastSmokeTest  *SmokeTestResult  `json:"last_smoke_test,omitempty"`
 	ManagedApps    []*ManagedAppInfo `json:"managed_apps,omitempty"`
-	// VLESSUrl 由 config.yaml monitor.nodes 按 IP 匹配回填，仅对线路机生效
+	Proxies        []*ExtractedProxy `json:"proxies,omitempty"`
+	// VLESSUrl 由配置抽取或 config.yaml monitor.nodes 回填，仅对线路机生效
 	VLESSUrl string `json:"vless_url,omitempty"`
 	// NodeName 由 config.yaml monitor.nodes 匹配得到的节点名（用于前端标识）
 	NodeName string `json:"node_name,omitempty"`

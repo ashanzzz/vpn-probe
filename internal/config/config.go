@@ -1,12 +1,15 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -39,6 +42,7 @@ type VPSInstanceConfig struct {
 	SSHPort     int    `yaml:"ssh_port" json:"ssh_port"`
 	SSHUser     string `yaml:"ssh_user" json:"ssh_user"`
 	SSHPassword string `yaml:"ssh_password" json:"ssh_password"`
+	SSHKey      string `yaml:"ssh_key,omitempty" json:"ssh_key,omitempty"`
 	ProviderID  string `yaml:"provider_id,omitempty" json:"provider_id,omitempty"`
 	Status      string `yaml:"status,omitempty" json:"status,omitempty"`
 	Region      string `yaml:"region,omitempty" json:"region,omitempty"`
@@ -410,11 +414,121 @@ func (c *Config) CheckDuplicateEndpoints() []DuplicateEndpoint {
 	return out
 }
 
+// ConfigBackupDir 返回持久化配置备份目录（默认 data/config-backups，避免单文件挂载目录写穿容器层）。
+func ConfigBackupDir() string {
+	if d := strings.TrimSpace(os.Getenv("VPN_PROBE_CONFIG_BACKUP_DIR")); d != "" {
+		return d
+	}
+	return filepath.Join("data", "config-backups")
+}
+
+func sanitizeBackupTag(s string) string {
+	out := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			return r
+		}
+		return '-'
+	}, s)
+	out = strings.Trim(out, "-")
+	if out == "" {
+		out = "config"
+	}
+	if len(out) > 40 {
+		out = out[:40]
+	}
+	return out
+}
+
+// BackupConfigBeforeWrite 将原配置文件字节备份至 ConfigBackupDir（仅在目标文件已存在时备份旧内容）。
+func BackupConfigBeforeWrite(path, tag string) (backupPath string, oldData []byte, existed bool, err error) {
+	oldData, err = os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil, false, nil
+		}
+		return "", nil, false, fmt.Errorf("read existing config before backup: %w", err)
+	}
+	backupDir := ConfigBackupDir()
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
+		return "", nil, true, fmt.Errorf("create config backup dir %s: %w", backupDir, err)
+	}
+	base := filepath.Base(path)
+	if base == "" || base == "." || base == "/" {
+		base = "config.yaml"
+	}
+	safeTag := sanitizeBackupTag(tag)
+	ts := time.Now().Format("20060102_150405")
+	backupPath = filepath.Join(backupDir, fmt.Sprintf("%s.bak.%s-%s", base, ts, safeTag))
+	if _, statErr := os.Stat(backupPath); statErr == nil {
+		backupPath = filepath.Join(backupDir, fmt.Sprintf("%s.bak.%s.%d-%s", base, ts, time.Now().UnixNano()%1e9, safeTag))
+	}
+	if err := os.WriteFile(backupPath, oldData, 0600); err != nil {
+		return "", nil, true, fmt.Errorf("write config backup %s: %w", backupPath, err)
+	}
+	return backupPath, oldData, true, nil
+}
+
+// WriteConfigInPlace 就地覆写已存在配置文件（O_WRONLY|O_TRUNC + Sync）。
+// 生产环境里 config.yaml 是单文件 bind mount，rename 会触发 EBUSY，必须走就地覆写并事先备份。
+func WriteConfigInPlace(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// WriteConfigSafely 先将原文件旧字节备份到持久化备份目录，再安全写入新字节（失败就地回滚）。
+func WriteConfigSafely(path string, newData []byte, perm os.FileMode, tag string) (string, error) {
+	backupPath, oldData, existed, err := BackupConfigBeforeWrite(path, tag)
+	if err != nil {
+		return "", err
+	}
+	if existed {
+		if err := WriteConfigInPlace(path, newData, perm); err != nil {
+			_ = WriteConfigInPlace(path, oldData, perm)
+			return backupPath, fmt.Errorf("write config in place: %w (rolled back)", err)
+		}
+		return backupPath, nil
+	}
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return "", fmt.Errorf("create config dir: %w", err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return "", fmt.Errorf("create config file: %w", err)
+	}
+	if _, err := f.Write(newData); err != nil {
+		_ = f.Close()
+		return "", fmt.Errorf("write config file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return "", fmt.Errorf("sync config file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("close config file: %w", err)
+	}
+	return "", nil
+}
+
 // SaveConfig 将配置写回持久化文件 (供动态修改 SubStore、节点与监控参数使用)
 // 包含安全防护：
 // 1. 检查目标文件是否被 Git 跟踪，如果是则拒绝写入，防止凭据意外进入版本控制
-// 2. 写入前保留 .bak 备份
-// 3. 原子写入：临时文件 + 刷新落盘 + Rename，模式设为 0600
+// 2. 写入前将原配置旧字节备份至 VPN_PROBE_CONFIG_BACKUP_DIR（默认 data/config-backups）
+// 3. 对已有文件走 O_TRUNC 就地覆写 + fsync（兼容 Docker 单文件 bind mount），写失败自动回滚
 func SaveConfig(path string, cfg *Config) error {
 	if path == "" {
 		path = "config.yaml"
@@ -437,34 +551,6 @@ func SaveConfig(path string, cfg *Config) error {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 
-	// 备份现有配置
-	if _, err := os.Stat(path); err == nil {
-		bakPath := path + ".bak"
-		_ = os.WriteFile(bakPath, data, 0600)
-	}
-
-	// 原子写入临时文件
-	tmpPath := path + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-	if err != nil {
-		return fmt.Errorf("create tmp config: %w", err)
-	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("write tmp config: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("sync tmp config: %w", err)
-	}
-	f.Close()
-
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("atomic rename config: %w", err)
-	}
-
-	return nil
+	_, err = WriteConfigSafely(path, data, 0600, "save-config")
+	return err
 }

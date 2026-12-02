@@ -1,6 +1,7 @@
 package vpsmgr
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"vpn-probe/internal/config"
 	"vpn-probe/internal/logger"
 	"vpn-probe/internal/model"
 	"vpn-probe/internal/substore"
@@ -345,6 +347,8 @@ func (h *AutoHealer) ExecutePortHeal(ctx context.Context, inst *VPSInstance, nod
 	// C. 放行新端口、清理旧端口并尽量持久化防火墙规则后平滑重启服务
 	fwAndRestartCmd := fmt.Sprintf("iptables -D INPUT -p tcp --dport %d -j ACCEPT 2>/dev/null || true; iptables -D INPUT -p udp --dport %d -j ACCEPT 2>/dev/null || true; iptables -I INPUT -p tcp --dport %d -j ACCEPT 2>/dev/null || true; iptables -I INPUT -p udp --dport %d -j ACCEPT 2>/dev/null || true; (command -v ufw >/dev/null 2>&1 && ufw allow %d >/dev/null 2>&1 && ufw delete allow %d >/dev/null 2>&1) || true; (command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1) || true; %s", oldPort, oldPort, newPort, newPort, newPort, oldPort, restartCmd)
 	if out, err := h.detector.RunSSH(inst, fwAndRestartCmd); err != nil {
+		// 重启失败时同步回滚配置文件，避免磁盘端口与运行实例不一致
+		_, _ = h.detector.RunSSH(inst, fmt.Sprintf("cp %s.bak %s", activeFile, activeFile))
 		resp.Message = fmt.Sprintf("failed to restart service: %v (output: %s)", err, out)
 		return resp, err
 	}
@@ -361,6 +365,13 @@ func (h *AutoHealer) ExecutePortHeal(ctx context.Context, inst *VPSInstance, nod
 	resp.Message = fmt.Sprintf("Successfully healed port %d -> %d on %s", oldPort, newPort, inst.IP)
 	logger.Infof("[AUTO-HEAL] %s", resp.Message)
 	return resp, nil
+}
+
+// SyncNodeURLUpdate 将已变更的节点链接同步至 SubStore、本地 config.yaml 与内存调度器。
+func (h *AutoHealer) SyncNodeURLUpdate(ctx context.Context, oldPort, newPort int, oldURL, newURL string) (subSynced, cfgSynced bool) {
+	dummy := &PortHealResponse{}
+	h.syncHealedNodeURL(ctx, oldPort, newPort, oldURL, newURL, dummy)
+	return dummy.SubStoreSync, dummy.ConfigSync
 }
 
 func (h *AutoHealer) syncHealedNodeURL(ctx context.Context, oldPort, newPort int, oldURL, newURL string, resp *PortHealResponse) {
@@ -623,9 +634,8 @@ func (h *AutoHealer) updateLocalConfigYAML(oldURL, newURL string) error {
 	content := string(data)
 	if strings.Contains(content, oldURL) {
 		newContent := strings.Replace(content, oldURL, newURL, 1)
-		bakPath := fmt.Sprintf("%s.bak", h.configPath)
-		_ = os.WriteFile(bakPath, data, 0600)
-		return atomicWriteFile(h.configPath, []byte(newContent), 0644)
+		_, err = config.WriteConfigSafely(h.configPath, []byte(newContent), 0644, "heal-port")
+		return err
 	}
 
 	return nil
@@ -663,8 +673,7 @@ func atomicWriteFile(filename string, data []byte, perm os.FileMode) error {
 
 	if err := os.Rename(tmpName, filename); err != nil {
 		// bind mount 的单文件（容器里 /app/config.yaml 就是这种）无法被 rename 覆盖，
-		// 会返回 EBUSY/EXDEV。此时退化为就地覆盖写：先截断再写入并 fsync，
-		// 保证配置至少能落盘；真正做到原子性的前提是目标所在目录可 rename。
+		// 会返回 EBUSY/EXDEV。此时退化为就地覆盖写：先截断再写入并 fsync。
 		if errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.EXDEV) {
 			if werr := writeInPlace(filename, data, perm); werr != nil {
 				return fmt.Errorf("rename blocked (%v) and in-place write failed: %w", err, werr)
@@ -679,100 +688,205 @@ func atomicWriteFile(filename string, data []byte, perm os.FileMode) error {
 
 // writeInPlace 就地覆盖写（用于 bind mount 的单文件，无法 rename 替换）。
 func writeInPlace(filename string, data []byte, perm os.FileMode) error {
-	f, err := os.OpenFile(filename, os.O_WRONLY|os.O_TRUNC, perm)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err := f.Write(data); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	return nil
+	return config.WriteConfigInPlace(filename, data, perm)
 }
 
 // UpsertLocalConfigNode 将新部署或更新的线路机节点安全写入 config.yaml 的 monitor.nodes。
-func (h *AutoHealer) UpsertLocalConfigNode(name, nodeURL, vpsID string, publicPort int) error {
+// 使用 yaml.Node AST 保留文件注释与原有结构，并通过 config.WriteConfigSafely 备份到持久化目录后就地覆写。
+func (h *AutoHealer) UpsertLocalConfigNode(name, nodeURL, vpsID string, publicPort int, privatePorts ...int) error {
 	if h.configPath == "" || strings.TrimSpace(nodeURL) == "" {
 		return nil
 	}
+	privatePort := 0
+	if len(privatePorts) > 0 {
+		privatePort = privatePorts[0]
+	}
+
 	data, err := os.ReadFile(h.configPath)
 	if err != nil {
 		return fmt.Errorf("read config file: %w", err)
 	}
 
-	var doc map[string]any
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return fmt.Errorf("unmarshal yaml: %w", err)
+	var doc yaml.Node
+	if len(strings.TrimSpace(string(data))) > 0 {
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			return fmt.Errorf("unmarshal yaml: %w", err)
+		}
 	}
-	if doc == nil {
-		doc = make(map[string]any)
+	if doc.Kind == 0 || len(doc.Content) == 0 {
+		doc = yaml.Node{
+			Kind: yaml.DocumentNode,
+			Content: []*yaml.Node{{
+				Kind: yaml.MappingNode,
+				Tag:  "!!map",
+			}},
+		}
 	}
-	monMap, ok := doc["monitor"].(map[string]any)
-	if !ok || monMap == nil {
-		monMap = make(map[string]any)
-		doc["monitor"] = monMap
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return fmt.Errorf("config root must be a YAML mapping")
 	}
 
-	var existing []any
-	if rawNodes, ok := monMap["nodes"].([]any); ok {
-		existing = rawNodes
-	}
+	monNode := ensureYAMLMapKey(root, "monitor")
+	nodesSeq := ensureYAMLSeqKey(monNode, "nodes")
 
-	// 身份 = 主机 + 端口。同一台宿主机可以挂多台 NAT 实例（端口不同），
-	// 只按 IP 匹配会把 #10674 覆盖成 #10919，必须带上端口。
-	var replaced bool
+	// 身份优先级：1) vps_id 匹配（且私网端口不冲突）；2) (host, port) 端点精确匹配；3) 同名且无身份冲突。
+	var matchedItem *yaml.Node
 	newHost, newPort, _ := parseHostPortFromURL(nodeURL)
-	for idx, item := range existing {
-		m, ok := item.(map[string]any)
-		if !ok {
+	for _, item := range nodesSeq.Content {
+		if item.Kind != yaml.MappingNode {
 			continue
 		}
-		itemName, _ := m["name"].(string)
-		itemURL, _ := m["url"].(string)
+		itemName := yamlMapString(item, "name")
+		itemURL := yamlMapString(item, "url")
+		itemVPSID := yamlMapString(item, "vps_id")
+		itemPubPort := yamlMapInt(item, "public_port")
+		itemPrivPort := yamlMapInt(item, "private_port")
 		itemHost, itemPort, _ := parseHostPortFromURL(itemURL)
-		nameMatch := name != "" && itemName == name
-		endpointMatch := newHost != "" && itemHost == newHost && newPort > 0 && itemPort == newPort
-		if nameMatch || endpointMatch {
-			m["name"] = name
-			m["url"] = nodeURL
-			m["is_self"] = true
-			if vpsID != "" {
-				m["vps_id"] = vpsID
+
+		if vpsID != "" && itemVPSID != "" {
+			if itemVPSID == vpsID && (privatePort <= 0 || itemPrivPort <= 0 || itemPrivPort == privatePort) {
+				matchedItem = item
+				break
 			}
-			if publicPort > 0 {
-				m["public_port"] = publicPort
+			continue // 双方都有明确的 vps_id 且不同，绝不靠 IP/name 误合并
+		}
+		if newHost != "" && itemHost == newHost {
+			if (newPort > 0 && itemPort == newPort) || (publicPort > 0 && itemPubPort == publicPort) || (privatePort > 0 && itemPrivPort == privatePort) {
+				matchedItem = item
+				break
 			}
-			existing[idx] = m
-			replaced = true
-			break
+		}
+		if name != "" && itemName == name {
+			// 仅当宿主机不冲突且没有另一台实例的明确端口差异时允许按名兜底
+			if newHost == "" || itemHost == "" || itemHost == newHost {
+				matchedItem = item
+				break
+			}
 		}
 	}
-	if !replaced {
-		node := map[string]any{
-			"name":    name,
-			"url":     nodeURL,
-			"is_self": true,
-		}
+
+	applyFields := func(m *yaml.Node) {
+		setYAMLScalar(m, "name", "!!str", name)
+		setYAMLScalar(m, "url", "!!str", nodeURL)
+		setYAMLScalar(m, "is_self", "!!bool", "true")
 		if vpsID != "" {
-			node["vps_id"] = vpsID
+			setYAMLScalar(m, "vps_id", "!!str", vpsID)
 		}
 		if publicPort > 0 {
-			node["public_port"] = publicPort
+			setYAMLScalar(m, "public_port", "!!int", strconv.Itoa(publicPort))
 		}
-		existing = append(existing, node)
+		if privatePort > 0 {
+			setYAMLScalar(m, "private_port", "!!int", strconv.Itoa(privatePort))
+		}
 	}
-	monMap["nodes"] = existing
 
-	out, err := yaml.Marshal(doc)
-	if err != nil {
+	if matchedItem != nil {
+		applyFields(matchedItem)
+	} else {
+		item := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		applyFields(item)
+		nodesSeq.Content = append(nodesSeq.Content, item)
+	}
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
 		return fmt.Errorf("marshal yaml: %w", err)
 	}
-	bakPath := fmt.Sprintf("%s.bak", h.configPath)
-	_ = os.WriteFile(bakPath, data, 0600)
-	return atomicWriteFile(h.configPath, out, 0644)
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("close yaml encoder: %w", err)
+	}
+
+	_, err = config.WriteConfigSafely(h.configPath, buf.Bytes(), 0644, "upsert-node")
+	return err
+}
+
+func yamlMapLookup(m *yaml.Node, key string) *yaml.Node {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+func yamlMapString(m *yaml.Node, key string) string {
+	v := yamlMapLookup(m, key)
+	if v == nil || v.Kind != yaml.ScalarNode {
+		return ""
+	}
+	return strings.TrimSpace(v.Value)
+}
+
+func yamlMapInt(m *yaml.Node, key string) int {
+	s := yamlMapString(m, key)
+	if s == "" {
+		return 0
+	}
+	n, _ := strconv.Atoi(s)
+	return n
+}
+
+func setYAMLScalar(m *yaml.Node, key, tag, val string) {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			m.Content[i+1].Kind = yaml.ScalarNode
+			m.Content[i+1].Tag = tag
+			m.Content[i+1].Value = val
+			m.Content[i+1].Style = 0
+			if tag == "!!str" && strings.ContainsAny(val, ":#@?&= ") && key == "url" {
+				m.Content[i+1].Style = yaml.DoubleQuotedStyle
+			}
+			return
+		}
+	}
+	valNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: val}
+	if tag == "!!str" && key == "url" {
+		valNode.Style = yaml.DoubleQuotedStyle
+	}
+	m.Content = append(m.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		valNode,
+	)
+}
+
+func ensureYAMLMapKey(m *yaml.Node, key string) *yaml.Node {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			if m.Content[i+1].Kind != yaml.MappingNode {
+				m.Content[i+1] = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			}
+			return m.Content[i+1]
+		}
+	}
+	child := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	m.Content = append(m.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		child,
+	)
+	return child
+}
+
+func ensureYAMLSeqKey(m *yaml.Node, key string) *yaml.Node {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			if m.Content[i+1].Kind != yaml.SequenceNode {
+				m.Content[i+1] = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+			}
+			return m.Content[i+1]
+		}
+	}
+	seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+	m.Content = append(m.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		seq,
+	)
+	return seq
 }
 
 func parseHostPortFromURL(raw string) (string, int, bool) {

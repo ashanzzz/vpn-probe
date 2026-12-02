@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"vpn-probe/internal/config"
 	"vpn-probe/internal/logger"
 )
 
@@ -88,41 +89,6 @@ func nodePortFromURL(raw string) int {
 	return p
 }
 
-// writeConfigInPlace 就地覆写 config.yaml。
-//
-// 不能用「临时文件 + rename」：生产环境里 config.yaml 是单文件 bind mount
-// （/mnt/cache/appdata/.../config.yaml -> /app/config.yaml），对被挂载文件 rename
-// 会直接 EBUSY。所以走 O_TRUNC 就地写；调用方必须事先留好备份，失败时就地回滚。
-func writeConfigInPlace(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	return f.Close()
-}
-
-func sanitizeTag(s string) string {
-	out := strings.Map(func(r rune) rune {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
-			return r
-		}
-		return '-'
-	}, s)
-	if len(out) > 40 {
-		out = out[:40]
-	}
-	return out
-}
-
 // handleUpdateNodePort POST /api/v1/nodes/port
 func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 	if role, _ := c.Locals("role").(Role); role != RoleAdmin {
@@ -183,24 +149,10 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{"error": err.Error()})
 	}
 
-	// 备份必须落在持久化目录：config.yaml 在容器里是单文件挂载，旁边写备份会落在
-	// 容器可写层，容器一重建就没了。默认 data/config-backups（即宿主 data 目录）。
-	backupDir := os.Getenv("VPN_PROBE_CONFIG_BACKUP_DIR")
-	if backupDir == "" {
-		backupDir = filepath.Join("data", "config-backups")
-	}
-	if err := os.MkdirAll(backupDir, 0700); err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "backup dir: " + err.Error()})
-	}
-	backup := filepath.Join(backupDir, fmt.Sprintf("config.yaml.bak.%s-api-port-%s",
-		time.Now().Format("20060102_150405"), sanitizeTag(node.Name)))
-	if err := os.WriteFile(backup, raw, 0600); err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "backup: " + err.Error()})
-	}
-	if err := writeConfigInPlace(s.configPath, []byte(updated)); err != nil {
-		// 写坏就地回滚，不留半截文件
-		_ = writeConfigInPlace(s.configPath, raw)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "write config: " + err.Error(), "rolled_back": true})
+	backup, err := config.WriteConfigSafely(s.configPath, []byte(updated), 0644, "api-port-"+node.Name)
+	if err != nil {
+		rolledBack := strings.Contains(err.Error(), "rolled back")
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "write config: " + err.Error(), "rolled_back": rolledBack})
 	}
 
 	// 热更新内存 + 调度器，让下一轮巡检直接使用新端口
@@ -231,7 +183,7 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 		}
 	}
 	if s.engine != nil && !verified {
-		if err := writeConfigInPlace(s.configPath, raw); err != nil {
+		if err := config.WriteConfigInPlace(s.configPath, raw, 0644); err != nil {
 			logger.Errorf("[NODE-PORT] 回滚写回失败: %v", err)
 		}
 		s.cfg.Monitor.Nodes[idx].URL = node.URL

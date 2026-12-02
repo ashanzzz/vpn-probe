@@ -3,6 +3,8 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -83,11 +85,9 @@ monitor:
 }
 
 func TestSaveConfigAtomicAndBackup(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "config-test-*")
-	if err != nil {
-		t.Fatalf("create tmp dir: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
+	tmpDir := t.TempDir()
+	backupDir := filepath.Join(tmpDir, "backups")
+	t.Setenv("VPN_PROBE_CONFIG_BACKUP_DIR", backupDir)
 
 	cfgPath := filepath.Join(tmpDir, "test-config.yaml")
 	cfg := DefaultConfig()
@@ -96,6 +96,10 @@ func TestSaveConfigAtomicAndBackup(t *testing.T) {
 	// 首次保存
 	if err := SaveConfig(cfgPath, cfg); err != nil {
 		t.Fatalf("first save failed: %v", err)
+	}
+	statBefore, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("stat before failed: %v", err)
 	}
 
 	// 验证文件存在且内容正确
@@ -107,15 +111,39 @@ func TestSaveConfigAtomicAndBackup(t *testing.T) {
 		t.Errorf("expected port 9999, got %d", loaded.Server.Port)
 	}
 
-	// 二次修改保存 (应生成 .bak)
+	// 二次修改保存 (应在 VPN_PROBE_CONFIG_BACKUP_DIR 生成包含旧内容 Port=9999 的备份，不得在旁边落 .bak，且保持 inode)
 	cfg.Server.Port = 8888
 	if err := SaveConfig(cfgPath, cfg); err != nil {
 		t.Fatalf("second save failed: %v", err)
 	}
 
-	bakPath := cfgPath + ".bak"
-	if _, err := os.Stat(bakPath); err != nil {
-		t.Errorf("expected backup file %s to exist", bakPath)
+	if _, err := os.Stat(cfgPath + ".bak"); !os.IsNotExist(err) {
+		t.Errorf("must NOT leave sidecar .bak beside config file: %s.bak", cfgPath)
+	}
+	entries, err := os.ReadDir(backupDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 backup file in %s, got %d (err=%v)", backupDir, len(entries), err)
+	}
+	bakBytes, err := os.ReadFile(filepath.Join(backupDir, entries[0].Name()))
+	if err != nil {
+		t.Fatalf("read backup file: %v", err)
+	}
+	if !strings.Contains(string(bakBytes), "port: 9999") || strings.Contains(string(bakBytes), "port: 8888") {
+		t.Errorf("backup must hold OLD config (port 9999), not new config! got:\n%s", string(bakBytes))
+	}
+
+	statAfter, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("stat after failed: %v", err)
+	}
+	if st1, ok1 := statBefore.Sys().(*syscall.Stat_t); ok1 {
+		if st2, ok2 := statAfter.Sys().(*syscall.Stat_t); ok2 && st1.Ino != st2.Ino {
+			t.Errorf("expected in-place write to preserve inode (bind-mount compatibility), before=%d after=%d", st1.Ino, st2.Ino)
+		}
+	}
+	reloaded, err := LoadConfig(cfgPath)
+	if err != nil || reloaded.Server.Port != 8888 {
+		t.Fatalf("expected updated port 8888, got %+v (err=%v)", reloaded, err)
 	}
 }
 

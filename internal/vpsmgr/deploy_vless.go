@@ -296,8 +296,12 @@ func (m *Manager) pickLazyCatListenPort(ctx context.Context, inst *VPSInstance) 
 			if !listening[pm.PrivatePort] {
 				return pm.PrivatePort, nil
 			}
-			// 若已有进程在监听，检查是否为 sing-box 自身
-			if sbOut, sbErr := m.detector.RunSSH(inst, "which sing-box >/dev/null 2>&1 && echo HAS_SB"); sbErr == nil && strings.Contains(sbOut, "HAS_SB") {
+			// 仅当该端口确实被 sing-box 进程监听或配置占用时才复用，绝不盲目凭 `which sing-box` 覆盖他人进程端口
+			portCheckCmd := fmt.Sprintf(
+				`(ss -tlnp 2>/dev/null | grep -E "[:.]%d([[:space:]]|$)" | grep -qi sing-box && echo PORT_IS_SB) || (grep -qE '"listen_port"[[:space:]]*:[[:space:]]*%d\b' /etc/sing-box/config.json 2>/dev/null && echo PORT_IS_SB) || echo PORT_OTHER`,
+				pm.PrivatePort, pm.PrivatePort,
+			)
+			if sbOut, sbErr := m.detector.RunSSH(inst, portCheckCmd); sbErr == nil && strings.Contains(sbOut, "PORT_IS_SB") {
 				return pm.PrivatePort, nil
 			}
 		}
@@ -313,7 +317,7 @@ func (m *Manager) pickLazyCatListenPort(ctx context.Context, inst *VPSInstance) 
 		}
 	}
 
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 40; i++ {
 		cand := GenerateRandomPort()
 		if cand > 40000 {
 			cand = 20000 + (cand % 20000)
@@ -322,7 +326,7 @@ func (m *Manager) pickLazyCatListenPort(ctx context.Context, inst *VPSInstance) 
 			return cand, nil
 		}
 	}
-	return 30021, nil
+	return 0, fmt.Errorf("懒猫云实例 %s 未能选出空闲监听端口，请显式指定 listen_port", inst.ID)
 }
 
 func (m *Manager) deployVLESSViaSSH(ctx context.Context, inst *VPSInstance, requestedPort int, sni, nodeName string, resp *DeployVLESSResponse) error {
@@ -590,7 +594,7 @@ func (m *Manager) onboardDeployedTransitNode(ctx context.Context, nodeName strin
 		return
 	}
 	if m.healer != nil && m.configPath != "" {
-		if err := m.healer.UpsertLocalConfigNode(nodeName, resp.VLESSURL, resp.VPSID, resp.PublicPort); err == nil {
+		if err := m.healer.UpsertLocalConfigNode(nodeName, resp.VLESSURL, resp.VPSID, resp.PublicPort, resp.ListenPort); err == nil {
 			resp.ConfigSynced = true
 		} else {
 			logger.Warnf("[VLESS-DEPLOY] config.yaml 写入失败: %v", err)
@@ -602,9 +606,12 @@ func (m *Manager) onboardDeployedTransitNode(ctx context.Context, nodeName strin
 	m.hubMu.RUnlock()
 	if onAdded != nil {
 		onAdded(config.MonitoredNode{
-			Name:   nodeName,
-			URL:    resp.VLESSURL,
-			IsSelf: true,
+			Name:        nodeName,
+			URL:         resp.VLESSURL,
+			IsSelf:      true,
+			VPSID:       resp.VPSID,
+			PublicPort:  resp.PublicPort,
+			PrivatePort: resp.ListenPort,
 		})
 		resp.MonitorSynced = true
 	}

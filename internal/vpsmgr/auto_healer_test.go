@@ -366,6 +366,8 @@ func TestExecutePortHeal_Xray_PortReplacementAndRollback(t *testing.T) {
 
 func TestAutoHealer_UpdateLocalConfigYAML_AtomicAndBackup(t *testing.T) {
 	tmpDir := t.TempDir()
+	backupDir := filepath.Join(tmpDir, "config-backups")
+	t.Setenv("VPN_PROBE_CONFIG_BACKUP_DIR", backupDir)
 	confPath := filepath.Join(tmpDir, "config.yaml")
 
 	initialYAML := `server:
@@ -396,13 +398,20 @@ monitor:
 		t.Errorf("config.yaml not updated properly: %s", string(data))
 	}
 
-	// 验证 .bak 备份已生成且包含 oldURL
-	bakData, err := os.ReadFile(confPath + ".bak")
-	if err != nil {
-		t.Fatalf("backup file not created: %v", err)
+	// 禁止在配置文件旁留下 .bak；备份必须落在 VPN_PROBE_CONFIG_BACKUP_DIR 且包含 oldURL
+	if _, err := os.Stat(confPath + ".bak"); !os.IsNotExist(err) {
+		t.Errorf("must not create sidecar .bak beside config.yaml")
 	}
-	if !strings.Contains(string(bakData), oldURL) {
-		t.Errorf("backup file does not contain oldURL: %s", string(bakData))
+	entries, err := os.ReadDir(backupDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 backup file in %s, got %d (err=%v)", backupDir, len(entries), err)
+	}
+	bakData, err := os.ReadFile(filepath.Join(backupDir, entries[0].Name()))
+	if err != nil {
+		t.Fatalf("read backup file: %v", err)
+	}
+	if !strings.Contains(string(bakData), oldURL) || strings.Contains(string(bakData), newURL) {
+		t.Errorf("backup file must hold oldURL, got: %s", string(bakData))
 	}
 }
 

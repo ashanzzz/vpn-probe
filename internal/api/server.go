@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -72,6 +73,16 @@ type APIServer struct {
 	policyMu           sync.Mutex
 	policyPendingFP    string
 	policyPendingSince time.Time
+	policyStopOnce     sync.Once
+	policyStop         chan struct{}
+	policyDone         chan struct{}
+
+	// 后台异步任务生命周期追踪，确保优雅关闭时不残留未取消 goroutine
+	bgMu     sync.Mutex
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgClosed bool
+	bgWG     sync.WaitGroup
 
 	// SubStore manifest 缓存：/api/substore/manifest 单次拉取约 17s、190KB+，
 	// 直接打远端会让「订阅与策略编排」整页阻塞，因此做 stale-while-revalidate。
@@ -106,11 +117,9 @@ func (s *APIServer) SetVPSManager(m *vpsmgr.Manager) {
 	if s.scheduler != nil {
 		s.vpsMgr.SetOnNodeAdded(func(node config.MonitoredNode) {
 			s.scheduler.UpsertTransitNode(node)
-			go func() {
-				checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-				defer cancel()
-				s.scheduler.RunAllChecks(checkCtx, true)
-			}()
+			s.launchBackground(5*time.Minute, func(ctx context.Context) {
+				s.scheduler.RunAllChecks(ctx, true)
+			})
 		})
 		s.vpsMgr.SetOnURLUpdated(func(oldURL, newURL string) {
 			s.scheduler.UpdateNodeURL(oldURL, newURL)
@@ -183,7 +192,11 @@ func NewAPIServer(
 
 	var snapshotMgr *substore.SnapshotManager
 	if sc != nil {
-		snapshotMgr = substore.NewSnapshotManager(sc, filepath.Join("data", "snapshots"))
+		snapshotDir := os.Getenv("VPN_PROBE_SNAPSHOT_DIR")
+		if snapshotDir == "" {
+			snapshotDir = filepath.Join("data", "snapshots")
+		}
+		snapshotMgr = substore.NewSnapshotManager(sc, snapshotDir)
 		if cfg.SubStore.Enabled {
 			snapshotMgr.StartAutoWarmup(15*time.Minute, defaultSnapshotFiles)
 			if sched != nil {
@@ -194,6 +207,7 @@ func NewAPIServer(
 		}
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	server := &APIServer{
 		app:            app,
 		cfg:            cfg,
@@ -205,6 +219,9 @@ func NewAPIServer(
 		scheduler:      sched,
 		rulesMgr:       rm,
 		orchestrator:   monitor.NewOrchestrator(sched),
+		policyStop:     make(chan struct{}),
+		bgCtx:          bgCtx,
+		bgCancel:       bgCancel,
 	}
 
 	if st != nil {
@@ -380,11 +397,9 @@ func (s *APIServer) setupRoutes() {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "scheduler not initialized"})
 		}
 		checkSplit := c.QueryBool("split", false)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		go func() {
-			defer cancel()
+		s.launchBackground(10*time.Minute, func(ctx context.Context) {
 			s.scheduler.RunAllChecks(ctx, checkSplit)
-		}()
+		})
 		return c.JSON(fiber.Map{"status": "ok", "message": "inspection round triggered"})
 	})
 
@@ -911,11 +926,9 @@ func (s *APIServer) setupRoutes() {
 			})
 		}
 		if changed || c.QueryBool("probe", false) {
-			go func() {
-				checkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-				defer cancel()
-				s.scheduler.RunAllChecks(checkCtx, false)
-			}()
+			s.launchBackground(10*time.Minute, func(ctx context.Context) {
+				s.scheduler.RunAllChecks(ctx, false)
+			})
 		}
 		customlog.Audit("refresh_residential_nodes", c.IP(), "/api/monitor/residential/refresh", "success",
 			fmt.Sprintf("changed=%v count=%d", changed, syncStatus.NodeCount))
@@ -1529,14 +1542,44 @@ func (s *APIServer) Start(addr string) error {
 	return s.app.Listen(addr)
 }
 
+func (s *APIServer) launchBackground(timeout time.Duration, fn func(context.Context)) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.bgMu.Lock()
+	if s.bgClosed || s.bgCtx == nil {
+		s.bgMu.Unlock()
+		return
+	}
+	s.bgWG.Add(1)
+	parent := s.bgCtx
+	s.bgMu.Unlock()
+
+	go func() {
+		defer s.bgWG.Done()
+		ctx, cancel := context.WithTimeout(parent, timeout)
+		defer cancel()
+		fn(ctx)
+	}()
+}
+
 // Shutdown 优雅关闭 HTTP 服务与关联后台资源 (支持带超时控制，等待在途请求处理完毕)
 func (s *APIServer) Shutdown(timeout time.Duration) error {
+	s.bgMu.Lock()
+	s.bgClosed = true
+	cancel := s.bgCancel
+	s.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.stopPolicyAutoSync()
 	if s.snapshotMgr != nil {
 		s.snapshotMgr.Stop()
 	}
 	if s.policyPublisher != nil {
 		s.policyPublisher.Close()
 	}
+	s.bgWG.Wait()
 	return s.app.ShutdownWithTimeout(timeout)
 }
 
@@ -2357,11 +2400,9 @@ func (s *APIServer) handleHealPort(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(resp)
 	}
 	// 触发立即重检并刷新大盘
-	go func() {
-		checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		s.scheduler.RunAllChecks(checkCtx, true)
-	}()
+	s.launchBackground(5*time.Minute, func(ctx context.Context) {
+		s.scheduler.RunAllChecks(ctx, true)
+	})
 	return c.JSON(resp)
 }
 
@@ -2803,14 +2844,12 @@ func (s *APIServer) handleBindCustomChain(c *fiber.Ctx) error {
 	}
 
 	if s.scheduler != nil {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
+		s.launchBackground(2*time.Minute, func(ctx context.Context) {
 			_ = s.scheduler.SyncFiveGroupsNow(ctx)
-			if s.snapshotMgr != nil {
+			if ctx.Err() == nil && s.snapshotMgr != nil {
 				s.snapshotMgr.TriggerAsyncWarmup(append([]string{"ashan-master", "ashan-纯净"}, defaultSnapshotFiles...))
 			}
-		}()
+		})
 	}
 
 	return c.JSON(fiber.Map{
@@ -2845,14 +2884,12 @@ func (s *APIServer) handleUnbindCustomChain(c *fiber.Ctx) error {
 	}
 
 	if s.scheduler != nil {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
+		s.launchBackground(2*time.Minute, func(ctx context.Context) {
 			_ = s.scheduler.SyncFiveGroupsNow(ctx)
-			if s.snapshotMgr != nil {
+			if ctx.Err() == nil && s.snapshotMgr != nil {
 				s.snapshotMgr.TriggerAsyncWarmup(append([]string{"ashan-master", "ashan-纯净"}, defaultSnapshotFiles...))
 			}
-		}()
+		})
 	}
 
 	return c.JSON(fiber.Map{

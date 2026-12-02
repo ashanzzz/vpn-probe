@@ -316,6 +316,19 @@ var (
 	modeFile  = filepath.Join("data", "substore_mode.json")
 )
 
+// SetModeFileForTest 测试模式状态文件路径重定向钩子。
+func SetModeFileForTest(p string) func() {
+	modeMutex.Lock()
+	old := modeFile
+	modeFile = p
+	modeMutex.Unlock()
+	return func() {
+		modeMutex.Lock()
+		modeFile = old
+		modeMutex.Unlock()
+	}
+}
+
 // GetCurrentMode 获取当前生效的模式，若未配置则默认为 external+self
 func (c *Client) GetCurrentMode() SubStoreMode {
 	modeMutex.RLock()

@@ -290,3 +290,61 @@ type IPGeoRecord struct {
 	Source      string    `json:"source"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }
+
+// Clone 返回 DiagnosticInfo 的深拷贝。
+func (d *DiagnosticInfo) Clone() *DiagnosticInfo {
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	return &cp
+}
+
+// Clone 返回 SplitInfo 的深拷贝。
+func (s *SplitInfo) Clone() *SplitInfo {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if s.Details != nil {
+		cp.Details = make(map[string]SplitTargetResult, len(s.Details))
+		for k, v := range s.Details {
+			cp.Details[k] = v
+		}
+	}
+	return &cp
+}
+
+// Clone 返回 SpeedResult 的深拷贝。
+func (s *SpeedResult) Clone() *SpeedResult {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	return &cp
+}
+
+// Clone 返回 NodeProbeResult 的完整深拷贝，消除跨 goroutine 共享嵌套指针/切片的数据竞争。
+func (r *NodeProbeResult) Clone() *NodeProbeResult {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if r.Segments != nil {
+		cp.Segments = make([]ChainSegmentResult, len(r.Segments))
+		copy(cp.Segments, r.Segments)
+	}
+	cp.Diagnostic = r.Diagnostic.Clone()
+	cp.Split = r.Split.Clone()
+	cp.Speed = r.Speed.Clone()
+	if r.TopologyTrace != nil {
+		cp.TopologyTrace = make([]*TopologyHopTrace, len(r.TopologyTrace))
+		for i, hop := range r.TopologyTrace {
+			if hop != nil {
+				hc := *hop
+				cp.TopologyTrace[i] = &hc
+			}
+		}
+	}
+	return &cp
+}

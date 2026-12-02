@@ -76,6 +76,7 @@ func TestOrchestrationEndpoints(t *testing.T) {
 	})
 
 	server := NewAPIServer(cfg, nil, nil, sc, nil, sch, nil)
+	defer server.Shutdown(2 * time.Second)
 
 	// 2. 测试 GET /api/orchestration/atoms (原子节点查询)
 	t.Run("GetAtoms", func(t *testing.T) {
@@ -398,6 +399,7 @@ func TestChainAtomsHealthAndLatencyAccuracy(t *testing.T) {
 	})
 
 	server := NewAPIServer(cfg, nil, nil, nil, nil, sch, nil)
+	defer server.Shutdown(2 * time.Second)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/orchestration/atoms?country=US&kind=chain", nil)
 	req.Header.Set("Authorization", "Bearer admin-token-123")
@@ -469,6 +471,7 @@ func TestPolicyGroupBatchAndDefaultsEndpoints(t *testing.T) {
 	sc := substore.NewClient(&cfg.SubStore)
 	sch := monitor.NewScheduler(cfg, nil, nil, sc)
 	server := NewAPIServer(cfg, nil, nil, sc, nil, sch, nil)
+	defer server.Shutdown(2 * time.Second)
 
 	// 1. GET /api/v1/policy-groups/defaults
 	t.Run("GetDefaults", func(t *testing.T) {

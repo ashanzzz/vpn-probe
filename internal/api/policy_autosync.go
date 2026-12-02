@@ -123,17 +123,44 @@ func shortFP(fp string) string {
 // （链式原子随家宽探完才出现），逐轮入队会造成发布风暴，还可能把「全是待巡检」的
 // 空名单写进订阅。因此要求同一指纹连续稳定 minStableFor 秒、且当前没有在途作业才入队。
 func (s *APIServer) startPolicyAutoSync() {
-	if s.policyPublisher == nil {
+	if s.policyPublisher == nil || s.policyStop == nil {
 		return
 	}
+	select {
+	case <-s.policyStop:
+		return
+	default:
+	}
+	done := make(chan struct{})
+	s.policyDone = done
 	go func() {
+		defer close(done)
 		s.checkPolicyDrift("startup")
 		tk := time.NewTicker(policyAutoSyncInterval)
 		defer tk.Stop()
-		for range tk.C {
-			s.checkPolicyDrift("ticker")
+		for {
+			select {
+			case <-s.policyStop:
+				return
+			case <-tk.C:
+				s.checkPolicyDrift("ticker")
+			}
 		}
 	}()
+}
+
+func (s *APIServer) stopPolicyAutoSync() {
+	if s == nil {
+		return
+	}
+	s.policyStopOnce.Do(func() {
+		if s.policyStop != nil {
+			close(s.policyStop)
+		}
+	})
+	if s.policyDone != nil {
+		<-s.policyDone
+	}
 }
 
 const minStableFor = 120 * time.Second
@@ -143,8 +170,22 @@ func (s *APIServer) checkPolicyDrift(reason string) {
 	if s.policyPublisher == nil || s.orchestrator == nil {
 		return
 	}
+	if s.policyStop != nil {
+		select {
+		case <-s.policyStop:
+			return
+		default:
+		}
+	}
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
+	if s.policyStop != nil {
+		select {
+		case <-s.policyStop:
+			return
+		default:
+		}
+	}
 
 	fp := fingerprintMembers(s.collectPolicyMembers())
 	if fp == "" {

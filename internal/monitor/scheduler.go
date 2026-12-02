@@ -29,6 +29,16 @@ type NodeState struct {
 	LastChecked time.Time              `json:"last_checked"`
 }
 
+// Clone 返回 NodeState 的深拷贝。
+func (ns *NodeState) Clone() *NodeState {
+	if ns == nil {
+		return nil
+	}
+	cp := *ns
+	cp.LastResult = ns.LastResult.Clone()
+	return &cp
+}
+
 type Scheduler struct {
 	cfg                   *config.Config
 	engine                *probe.Engine
@@ -1001,7 +1011,7 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 		}
 		if matched != nil {
 			if res.Speed == nil && matched.LastResult != nil && matched.LastResult.Speed != nil {
-				res.Speed = matched.LastResult.Speed
+				res.Speed = matched.LastResult.Speed.Clone()
 				res.Score = speedtest.CalculateScore(res.Speed, res.LatencyMs, res.Online)
 			}
 			// 送中判定不确定时保持上一轮结论，不默认不送中污染干净组
@@ -1009,11 +1019,11 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 				res.ChinaExit = matched.LastResult.ChinaExit
 				res.Category = classifier.Classify(res.IsSelf, res.Online, res.ChinaExit)
 			}
-			prevResult := matched.LastResult
-			matched.LastResult = res
+			prevResult := matched.LastResult.Clone()
+			matched.LastResult = res.Clone()
 			matched.LastChecked = time.Now()
 			if prevResult != nil {
-				events = append(events, [2]*model.NodeProbeResult{prevResult, res})
+				events = append(events, [2]*model.NodeProbeResult{prevResult, matched.LastResult.Clone()})
 			}
 		}
 	}
@@ -1134,13 +1144,12 @@ func (s *Scheduler) RunSpeedTestOne(ctx context.Context, nodeName string, isStre
 			IsSelf:      true,
 		}
 		if state.LastResult != nil {
-			cloned := *state.LastResult
-			base = &cloned
+			base = state.LastResult.Clone()
 		}
-		base.Speed = res
+		base.Speed = res.Clone()
 		base.Score = res.Score
 		state.LastResult = base
-		updated = base
+		updated = base.Clone()
 	}
 	s.mu.Unlock()
 
@@ -1194,11 +1203,11 @@ func (s *Scheduler) RunSpeedTestAll(ctx context.Context, isStream bool, duration
 			var toSave *model.NodeProbeResult
 			s.mu.Lock()
 			if state, ok := s.nodeStates[t.key]; ok && state.LastResult != nil {
-				cloned := *state.LastResult
-				cloned.Speed = res
+				cloned := state.LastResult.Clone()
+				cloned.Speed = res.Clone()
 				cloned.Score = res.Score
-				state.LastResult = &cloned
-				toSave = &cloned
+				state.LastResult = cloned
+				toSave = cloned.Clone()
 			}
 			s.mu.Unlock()
 			if toSave != nil && s.store != nil {
@@ -1224,11 +1233,12 @@ func (s *Scheduler) RunSpeedTestAll(ctx context.Context, isStream bool, duration
 	var allResis []*model.NodeProbeResult
 	s.mu.RLock()
 	for _, state := range s.nodeStates {
-		if state.LastResult != nil {
-			if state.LastResult.NodeType == "transit" {
-				allTransits = append(allTransits, state.LastResult)
+		if state != nil && state.LastResult != nil {
+			cloned := state.LastResult.Clone()
+			if cloned.NodeType == "transit" {
+				allTransits = append(allTransits, cloned)
 			} else {
-				allResis = append(allResis, state.LastResult)
+				allResis = append(allResis, cloned)
 			}
 		}
 	}
@@ -1283,11 +1293,12 @@ func (s *Scheduler) SyncFiveGroupsNow(ctx context.Context) error {
 	var allResis []*model.NodeProbeResult
 	s.mu.RLock()
 	for _, state := range s.nodeStates {
-		if state.LastResult != nil {
-			if state.LastResult.NodeType == "transit" {
-				allTransits = append(allTransits, state.LastResult)
+		if state != nil && state.LastResult != nil {
+			cloned := state.LastResult.Clone()
+			if cloned.NodeType == "transit" {
+				allTransits = append(allTransits, cloned)
 			} else {
-				allResis = append(allResis, state.LastResult)
+				allResis = append(allResis, cloned)
 			}
 		}
 	}
@@ -1524,7 +1535,7 @@ func getHostGroupKey(res *model.NodeProbeResult) string {
 	return name
 }
 
-// GetStatus 返回当前所有监控节点的实时健康度与分组 (返回结构体浅拷贝，防止并发读写冲突)
+// GetStatus 返回当前所有监控节点的实时健康度与分组 (返回深拷贝，彻底隔离并发读写冲突)
 func (s *Scheduler) GetStatus() map[string]*NodeState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1534,43 +1545,88 @@ func (s *Scheduler) GetStatus() map[string]*NodeState {
 		if v == nil {
 			continue
 		}
-		st := *v
-		copyMap[k] = &st
+		copyMap[k] = v.Clone()
 	}
 	return copyMap
 }
 
-// GetChainResults 返回最近一次真实两跳探测的所有链式链路结果副本
+// GetChainResults 返回最近一次真实两跳探测的所有链式链路结果深拷贝副本
 func (s *Scheduler) GetChainResults() []*model.NodeProbeResult {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]*model.NodeProbeResult, 0, len(s.chainResults))
 	for _, r := range s.chainResults {
 		if r != nil {
-			cp := *r
-			out = append(out, &cp)
+			out = append(out, r.Clone())
 		}
 	}
 	return out
 }
 
-// GetChainResultMap 返回按 URL 和 Name 索引的真实链式探测结果副本
+// GetChainResultMap 返回按 URL 和 Name 索引的真实链式探测结果深拷贝副本
 func (s *Scheduler) GetChainResultMap() map[string]*model.NodeProbeResult {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.chainResultMapLocked()
+}
+
+func (s *Scheduler) chainResultMapLocked() map[string]*model.NodeProbeResult {
 	out := make(map[string]*model.NodeProbeResult, len(s.chainResults)*2)
 	for _, r := range s.chainResults {
 		if r != nil {
-			cp := *r
+			cp := r.Clone()
 			if cp.OriginalURL != "" {
-				out[cp.OriginalURL] = &cp
+				out[cp.OriginalURL] = cp
 			}
 			if cp.Name != "" {
-				out[cp.Name] = &cp
+				out[cp.Name] = cp
 			}
 		}
 	}
 	return out
+}
+
+// OrchestratorSnapshot 供编排器无锁消费的原子状态深拷贝快照，杜绝持锁重入与跨 goroutine 竞态。
+type OrchestratorSnapshot struct {
+	AllTransits    []*model.NodeProbeResult
+	ActiveTransits []*model.NodeProbeResult
+	Resis          []*model.NodeProbeResult
+	ChainProbedMap map[string]*model.NodeProbeResult
+	RateSnapshots  map[string]model.OfflineRateSnapshot
+}
+
+// SnapshotForOrchestrator 在单次读锁内完成节点结果、链式探测结果与离线率快照的完整深拷贝。
+func (s *Scheduler) SnapshotForOrchestrator() OrchestratorSnapshot {
+	snap := OrchestratorSnapshot{}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for _, state := range s.nodeStates {
+		if state == nil || state.LastResult == nil {
+			continue
+		}
+		res := state.LastResult.Clone()
+		if res.NodeType == "residential" {
+			if res.Diagnostic != nil && res.Diagnostic.FaultType == model.FaultMachineDown {
+				continue
+			}
+			snap.Resis = append(snap.Resis, res)
+		} else {
+			snap.AllTransits = append(snap.AllTransits, res)
+			if res.Online {
+				snap.ActiveTransits = append(snap.ActiveTransits, res)
+			}
+		}
+	}
+
+	snap.ChainProbedMap = s.chainResultMapLocked()
+	if len(s.rateSnapshots) > 0 {
+		snap.RateSnapshots = make(map[string]model.OfflineRateSnapshot, len(s.rateSnapshots))
+		for k, v := range s.rateSnapshots {
+			snap.RateSnapshots[k] = v
+		}
+	}
+	return snap
 }
 
 func (s *Scheduler) probeChains(ctx context.Context, chainLinks []string, transits []*model.NodeProbeResult, resis []*model.NodeProbeResult) []*model.NodeProbeResult {
@@ -1708,7 +1764,7 @@ func (s *Scheduler) SetHealerForTest(h *healer.Healer) {
 	s.healer = h
 }
 
-// InjectNodeStateForTest 测试注入节点状态钩子
+// InjectNodeStateForTest 测试注入节点状态钩子（存入深拷贝，隔离外部并发写）。
 func (s *Scheduler) InjectNodeStateForTest(key string, res *model.NodeProbeResult) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1720,7 +1776,7 @@ func (s *Scheduler) InjectNodeStateForTest(key string, res *model.NodeProbeResul
 	}
 	s.nodeStates[key] = &NodeState{
 		Config:     config.MonitoredNode{Name: key, URL: origURL, IsSelf: isSelf},
-		LastResult: res,
+		LastResult: res.Clone(),
 	}
 }
 

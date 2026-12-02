@@ -17,6 +17,10 @@ func TestVerifyEndpoint_ResidentialAware(t *testing.T) {
 	ResetAuthTracker()
 	cleanupDomains := substore.SetShareDomainsForTest(nil)
 	defer cleanupDomains()
+	tmpDir := t.TempDir()
+	t.Setenv("VPN_PROBE_POLICY_STATE", tmpDir+"/policy_sync_state.json")
+	t.Setenv("VPN_PROBE_PUBLISH_JOBS", tmpDir+"/publish_jobs.json")
+	t.Setenv("VPN_PROBE_SNAPSHOT_DIR", tmpDir+"/snapshots")
 
 	// 1. Mock SubStore Server: 返回合法订阅与策略组
 	mockSubStore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -80,6 +84,7 @@ func TestVerifyEndpoint_ResidentialAware(t *testing.T) {
 	sch.InjectNodeStateForTest("LZ-JP-Resi-01", resiResult)
 
 	server := NewAPIServer(cfg, nil, nil, sc, nil, sch, nil)
+	defer server.Shutdown(2 * time.Second)
 	app := server.app
 
 	// 请求 /api/substore/verify?file=ashan
@@ -118,6 +123,7 @@ func TestVerifyEndpoint_ResidentialAware(t *testing.T) {
 	// 模拟家宽节点中转端口通但家庭端反向隧道断开 (AbroadReachable=true 但 FaultType=FaultResidentialTunnelOffline)
 	resiResult.Diagnostic.AbroadReachable = true
 	resiResult.Diagnostic.FaultType = model.FaultResidentialTunnelOffline
+	sch.InjectNodeStateForTest("LZ-JP-Resi-01", resiResult)
 
 	reqTunnelDown := httptest.NewRequest("GET", "/api/substore/verify?file=ashan", nil)
 	reqTunnelDown.Header.Set("Authorization", "Bearer admin-token-123")
@@ -133,6 +139,7 @@ func TestVerifyEndpoint_ResidentialAware(t *testing.T) {
 	// 模拟家宽节点彻底故障 (机器离线且海外隧道断)
 	resiResult.Diagnostic.AbroadReachable = false
 	resiResult.Diagnostic.FaultType = model.FaultMachineDown
+	sch.InjectNodeStateForTest("LZ-JP-Resi-01", resiResult)
 
 	req2 := httptest.NewRequest("GET", "/api/substore/verify?file=ashan", nil)
 	req2.Header.Set("Authorization", "Bearer admin-token-123")
@@ -150,6 +157,10 @@ func TestVerifyEndpoint_ResidentialFallbackNameMatch(t *testing.T) {
 	ResetAuthTracker()
 	cleanupDomains := substore.SetShareDomainsForTest(nil)
 	defer cleanupDomains()
+	tmpDir := t.TempDir()
+	t.Setenv("VPN_PROBE_POLICY_STATE", tmpDir+"/policy_sync_state.json")
+	t.Setenv("VPN_PROBE_PUBLISH_JOBS", tmpDir+"/publish_jobs.json")
+	t.Setenv("VPN_PROBE_SNAPSHOT_DIR", tmpDir+"/snapshots")
 
 	mockSubStore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -199,6 +210,7 @@ func TestVerifyEndpoint_ResidentialFallbackNameMatch(t *testing.T) {
 	sch.InjectNodeStateForTest("LZ-US-Pavlov-家宽-01", resiResult)
 
 	server := NewAPIServer(cfg, nil, nil, sc, nil, sch, nil)
+	defer server.Shutdown(2 * time.Second)
 	app := server.app
 
 	req := httptest.NewRequest("GET", "/api/substore/verify?file=ashan", nil)

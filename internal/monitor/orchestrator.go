@@ -70,11 +70,8 @@ func NewOrchestrator(scheduler *Scheduler) *Orchestrator {
 }
 
 // fillRateFields 把离线率快照填入原子节点（无快照时外部节点标 not_applicable）。
-func (o *Orchestrator) fillRateFields(a *model.AtomNode, nodeID string) {
-	if o.scheduler == nil {
-		return
-	}
-	if snap, ok := o.scheduler.rateSnapshots[nodeID]; ok {
+func fillRateFieldsFromSnapshot(a *model.AtomNode, nodeID string, rates map[string]model.OfflineRateSnapshot, isSelf bool) {
+	if snap, ok := rates[nodeID]; ok {
 		rate := snap.OfflineRate
 		a.OfflineRate30m = &rate
 		a.SampleCount30m = snap.SlotsValid
@@ -85,7 +82,7 @@ func (o *Orchestrator) fillRateFields(a *model.AtomNode, nodeID string) {
 		}
 		return
 	}
-	if !a.IsSelf {
+	if !isSelf {
 		a.GroupRuleState = string(model.RuleStateNotApplicable)
 	}
 }
@@ -97,31 +94,12 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 		return atoms
 	}
 
-	o.scheduler.mu.RLock()
-	defer o.scheduler.mu.RUnlock()
-
-	var allTransits []*model.NodeProbeResult
-	var activeTransits []*model.NodeProbeResult
-	var resis []*model.NodeProbeResult
-
-	for _, state := range o.scheduler.nodeStates {
-		if state.LastResult == nil {
-			continue
-		}
-		res := state.LastResult
-		if res.NodeType == "residential" {
-			// 家宽机：只要不是机器彻底关机(FaultMachineDown)，均纳入原子池与中继中转
-			if res.Diagnostic != nil && res.Diagnostic.FaultType == model.FaultMachineDown {
-				continue
-			}
-			resis = append(resis, res)
-		} else {
-			allTransits = append(allTransits, res)
-			if res.Online {
-				activeTransits = append(activeTransits, res)
-			}
-		}
-	}
+	snap := o.scheduler.SnapshotForOrchestrator()
+	allTransits := snap.AllTransits
+	activeTransits := snap.ActiveTransits
+	resis := snap.Resis
+	chainProbedMap := snap.ChainProbedMap
+	rates := snap.RateSnapshots
 
 	// 1. 线路机原子
 	activeTransitLinks := filterActiveTransitNodes(allTransits)
@@ -154,7 +132,7 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 			Online:    t.Online,
 			TestedAt:  t.TestedAt,
 		}
-		o.fillRateFields(&atom, model.StableNodeID(t))
+		fillRateFieldsFromSnapshot(&atom, model.StableNodeID(t), rates, atom.IsSelf)
 		atoms = append(atoms, atom)
 	}
 
@@ -179,7 +157,7 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 			Online:    r.Online,
 			TestedAt:  r.TestedAt,
 		}
-		o.fillRateFields(&atom, model.StableNodeID(r))
+		fillRateFieldsFromSnapshot(&atom, model.StableNodeID(r), rates, atom.IsSelf)
 		atoms = append(atoms, atom)
 	}
 
@@ -187,7 +165,6 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 	if o.scheduler.healer != nil {
 		fullMesh := o.scheduler.healer.BuildFullMeshRegionalChains(activeTransits, uniqueResis)
 		chains := mergeCustomChains(fullMesh)
-		chainProbedMap := o.scheduler.GetChainResultMap()
 
 		for _, ch := range chains {
 			chainName := ch
@@ -303,7 +280,7 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 				Online:    chainOnline,
 				TestedAt:  testedAt,
 			}
-			o.fillRateFields(&chainAtom, chainName)
+			fillRateFieldsFromSnapshot(&chainAtom, chainName, rates, chainAtom.IsSelf)
 			atoms = append(atoms, chainAtom)
 		}
 	}

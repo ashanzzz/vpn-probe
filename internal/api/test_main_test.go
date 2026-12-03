@@ -21,6 +21,8 @@ func TestMain(m *testing.M) {
 		_ = os.Setenv("VPN_PROBE_SUBSTORE_CONFIG", filepath.Join(tmpDir, "substore_config.json"))
 		_ = os.Setenv("VPN_PROBE_RESIDENTIAL_CACHE", filepath.Join(tmpDir, "residential_nodes.json"))
 		_ = os.Setenv("VPN_PROBE_CONFIG_BACKUP_DIR", filepath.Join(tmpDir, "config-backups"))
+		_ = os.Setenv("VPN_PROBE_SSH_KNOWN_HOSTS", filepath.Join(tmpDir, "ssh_known_hosts.json"))
+		_ = os.Setenv("VPS_STORE_PATH", filepath.Join(tmpDir, "vps_instances.json"))
 		cleanups = append(cleanups,
 			monitor.SetCustomGroupsFileForTest(filepath.Join(tmpDir, "custom_groups.json")),
 			monitor.SetCustomChainsFileForTest(filepath.Join(tmpDir, "custom_chains.json")),

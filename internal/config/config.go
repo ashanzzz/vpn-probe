@@ -326,6 +326,12 @@ func LoadConfig(path string) (*Config, error) {
 	if env := os.Getenv("VPN_PROBE_RESIDENTIAL_CACHE_PATH"); env != "" {
 		cfg.Monitor.ResidentialSource.CachePath = env
 	}
+	if env := os.Getenv("VPN_PROBE_SPEEDTEST_10M_URL"); env != "" {
+		cfg.SpeedTest.SelfHostedURL10M = env
+	}
+	if env := os.Getenv("VPN_PROBE_SPEEDTEST_30M_URL"); env != "" {
+		cfg.SpeedTest.SelfHostedURL30M = env
+	}
 
 	// 校验 monitor.nodes 的端口自洽性
 	for _, d := range cfg.CheckPortDrift() {
@@ -482,6 +488,9 @@ func BackupConfigBeforeWrite(path, tag string) (backupPath string, oldData []byt
 // WriteConfigInPlace 就地覆写已存在配置文件（O_WRONLY|O_TRUNC + Sync）。
 // 生产环境里 config.yaml 是单文件 bind mount，rename 会触发 EBUSY，必须走就地覆写并事先备份。
 func WriteConfigInPlace(path string, data []byte, perm os.FileMode) error {
+	if err := checkNotGitTracked(path); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, perm)
 	if err != nil {
 		return err
@@ -497,8 +506,25 @@ func WriteConfigInPlace(path string, data []byte, perm os.FileMode) error {
 	return f.Close()
 }
 
+func checkNotGitTracked(path string) error {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil
+	}
+	dir := filepath.Dir(absPath)
+	cmd := exec.Command("git", "ls-files", "--error-unmatch", filepath.Base(absPath))
+	cmd.Dir = dir
+	if err := cmd.Run(); err == nil {
+		return fmt.Errorf("security refusal: target file '%s' is tracked by git; untrack it first with 'git rm --cached' to protect credentials", path)
+	}
+	return nil
+}
+
 // WriteConfigSafely 先将原文件旧字节备份到持久化备份目录，再安全写入新字节（失败就地回滚）。
 func WriteConfigSafely(path string, newData []byte, perm os.FileMode, tag string) (string, error) {
+	if err := checkNotGitTracked(path); err != nil {
+		return "", err
+	}
 	backupPath, oldData, existed, err := BackupConfigBeforeWrite(path, tag)
 	if err != nil {
 		return "", err
@@ -545,15 +571,8 @@ func SaveConfig(path string, cfg *Config) error {
 	}
 
 	// 安全校验：拒绝写入已被 Git 跟踪的文件
-	absPath, err := filepath.Abs(path)
-	if err == nil {
-		dir := filepath.Dir(absPath)
-		cmd := exec.Command("git", "ls-files", "--error-unmatch", filepath.Base(absPath))
-		cmd.Dir = dir
-		if err := cmd.Run(); err == nil {
-			// 返回 0 说明该文件已被 Git 跟踪，拒绝序列化写回
-			return fmt.Errorf("security refusal: target file '%s' is tracked by git; untrack it first with 'git rm --cached' to protect credentials", path)
-		}
+	if err := checkNotGitTracked(path); err != nil {
+		return err
 	}
 
 	data, err := yaml.Marshal(cfg)

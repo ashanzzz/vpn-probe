@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"vpn-probe/internal/substore"
@@ -36,7 +37,9 @@ func (s *APIServer) getManifestCached(ctx context.Context) (*substore.SubStoreMa
 		s.manifestMu.Unlock()
 
 		if needRefresh {
-			go s.refreshManifestAsync()
+			s.launchBackground(60*time.Second, func(bgCtx context.Context) {
+				s.refreshManifestAsync(bgCtx)
+			})
 		}
 		return cached, nil
 	}
@@ -53,15 +56,12 @@ func (s *APIServer) getManifestCached(ctx context.Context) (*substore.SubStoreMa
 	return manifest, nil
 }
 
-func (s *APIServer) refreshManifestAsync() {
+func (s *APIServer) refreshManifestAsync(ctx context.Context) {
 	defer func() {
 		s.manifestMu.Lock()
 		s.manifestRefreshing = false
 		s.manifestMu.Unlock()
 	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
 
 	manifest, err := s.substoreClient.GetManifest(ctx)
 	if err != nil || manifest == nil {
@@ -85,11 +85,11 @@ func (s *APIServer) manifestForResponse(ctx context.Context, role Role) (*substo
 
 	raw, err := json.Marshal(manifest)
 	if err != nil {
-		return manifest, nil
+		return nil, fmt.Errorf("clone manifest for non-admin response: %w", err)
 	}
 	var copyManifest substore.SubStoreManifest
 	if err := json.Unmarshal(raw, &copyManifest); err != nil {
-		return manifest, nil
+		return nil, fmt.Errorf("clone manifest for non-admin response: %w", err)
 	}
 	substore.MaskManifestForNonAdmin(&copyManifest)
 	return &copyManifest, nil

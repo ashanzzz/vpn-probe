@@ -120,12 +120,85 @@ func buildSSHClientConfig(inst *VPSInstance) (*ssh.ClientConfig, string, error) 
 		return nil, "", fmt.Errorf("no SSH authentication configured for %s (missing ssh_key and ssh_password)", net.JoinHostPort(inst.IP, strconv.Itoa(port)))
 	}
 
+	addr := net.JoinHostPort(inst.IP, strconv.Itoa(port))
+	hostKeyCB, err := buildVPSHostKeyCallback(addr, inst.SSHHostFingerprint)
+	if err != nil {
+		return nil, "", err
+	}
+
 	return &ssh.ClientConfig{
 		User:            user,
 		Auth:            auths,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: hostKeyCB,
 		Timeout:         7 * time.Second,
-	}, net.JoinHostPort(inst.IP, strconv.Itoa(port)), nil
+	}, addr, nil
+}
+
+var sshKnownHostsMu sync.Mutex
+
+func sshKnownHostsPath() string {
+	if p := strings.TrimSpace(os.Getenv("VPN_PROBE_SSH_KNOWN_HOSTS")); p != "" {
+		return p
+	}
+	return filepath.Join("data", "ssh_known_hosts.json")
+}
+
+// buildVPSHostKeyCallback 校验 VPS SSH 主机公钥指纹：
+// 1. 显式配置了 SSHHostFingerprint 时强制精确匹配；
+// 2. 否则默认使用本地 TOFU (Trust On First Use) 钉扎至 ssh_known_hosts.json，防首次后中间人劫持；
+// 3. 当 VPN_PROBE_SSH_STRICT_HOSTKEY=true 且未命中已知主机时拒绝连接；
+// 4. 仅当显式设置 VPN_PROBE_SSH_INSECURE_HOSTKEY=true 时才放行跳过校验。
+func buildVPSHostKeyCallback(addr, expectedFingerprint string) (ssh.HostKeyCallback, error) {
+	if os.Getenv("VPN_PROBE_SSH_INSECURE_HOSTKEY") == "true" {
+		return ssh.InsecureIgnoreHostKey(), nil
+	}
+	expected := strings.TrimSpace(expectedFingerprint)
+	if expected != "" {
+		return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+			actual := ssh.FingerprintSHA256(key)
+			if actual != expected {
+				return fmt.Errorf("ssh host key mismatch for %s: expected %s, got %s", addr, expected, actual)
+			}
+			return nil
+		}, nil
+	}
+
+	strict := os.Getenv("VPN_PROBE_SSH_STRICT_HOSTKEY") == "true"
+	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		actual := ssh.FingerprintSHA256(key)
+		hostKey := strings.TrimSpace(addr)
+		if hostKey == "" {
+			hostKey = hostname
+		}
+
+		sshKnownHostsMu.Lock()
+		defer sshKnownHostsMu.Unlock()
+
+		khPath := sshKnownHostsPath()
+		known := make(map[string]string)
+		if raw, err := os.ReadFile(khPath); err == nil {
+			_ = json.Unmarshal(raw, &known)
+		}
+
+		if pinned, exists := known[hostKey]; exists && strings.TrimSpace(pinned) != "" {
+			if pinned != actual {
+				return fmt.Errorf("ssh host key changed for %s: pinned %s, got %s", hostKey, pinned, actual)
+			}
+			return nil
+		}
+
+		if strict {
+			return fmt.Errorf("ssh host key for %s is not pinned (fingerprint=%s) and VPN_PROBE_SSH_STRICT_HOSTKEY=true", hostKey, actual)
+		}
+
+		known[hostKey] = actual
+		_ = os.MkdirAll(filepath.Dir(khPath), 0755)
+		if data, err := json.MarshalIndent(known, "", "  "); err == nil {
+			_ = os.WriteFile(khPath, data, 0600)
+		}
+		logger.Infof("[SSH-TOFU] Pinned SSH host key for %s: %s", hostKey, actual)
+		return nil
+	}, nil
 }
 
 func (d *Detector) runSSHDirect(inst *VPSInstance, cmd string) (string, error) {

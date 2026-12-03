@@ -78,6 +78,7 @@ type persistedSubstoreConfig struct {
 	Password             string `json:"password"`
 	Token                string `json:"token"`
 	Enabled              bool   `json:"enabled"`
+	YamlSynced           bool   `json:"yaml_synced,omitempty"`
 	GroupSelfOnline      string `json:"group_self_online"`
 	GroupSelfOffline     string `json:"group_self_offline"`
 	GroupSelfOnlineChina string `json:"group_self_online_china"`
@@ -104,6 +105,30 @@ func loadPersistedSubstoreConfig() *persistedSubstoreConfig {
 	}
 	cfg.URL = strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
 	return &cfg
+}
+
+// shouldApplyPersistedSubstore 决定在重载 config.yaml 时是否使用 substore_config.json 覆写。
+// 仅当 config.yaml 缺失，或上次 UI 写入未能落盘 YAML 且磁盘上的 config.yaml 未被人工改新时才生效。
+func shouldApplyPersistedSubstore(cfgPath string, persisted *persistedSubstoreConfig) bool {
+	if persisted == nil {
+		return false
+	}
+	targetPath := strings.TrimSpace(cfgPath)
+	if targetPath == "" {
+		targetPath = "config.yaml"
+	}
+	yamlStat, err := os.Stat(targetPath)
+	if err != nil {
+		return true
+	}
+	if persisted.YamlSynced {
+		return false
+	}
+	jsonStat, err := os.Stat(substorePersistPath())
+	if err != nil {
+		return false
+	}
+	return !yamlStat.ModTime().After(jsonStat.ModTime())
 }
 
 func applyPersistedSubstoreConfig(base *config.SubStoreConfig, persisted *persistedSubstoreConfig) *config.SubStoreConfig {
@@ -154,19 +179,21 @@ func savePersistedSubstoreConfig(cfg *config.Config, configPath string, subCfg *
 	}
 	jsonPath := substorePersistPath()
 	_ = os.MkdirAll(filepath.Dir(jsonPath), 0755)
-	payload, err := json.MarshalIndent(persistedSubstoreConfig{
+	persistStruct := persistedSubstoreConfig{
 		URL:                  strings.TrimRight(strings.TrimSpace(subCfg.URL), "/"),
 		Username:             subCfg.Username,
 		Password:             subCfg.Password,
 		Token:                subCfg.Token,
 		Enabled:              subCfg.Enabled,
+		YamlSynced:           false,
 		GroupSelfOnline:      subCfg.GroupSelfOnline,
 		GroupSelfOffline:     subCfg.GroupSelfOffline,
 		GroupSelfOnlineChina: subCfg.GroupSelfOnlineChina,
 		GroupSelfOnlineClean: subCfg.GroupSelfOnlineClean,
 		GroupExtOnlineClean:  subCfg.GroupExtOnlineClean,
 		GroupExtOnlineChina:  subCfg.GroupExtOnlineChina,
-	}, "", "  ")
+	}
+	payload, err := json.MarshalIndent(persistStruct, "", "  ")
 	if err != nil {
 		return false, false, "", err
 	}
@@ -185,6 +212,10 @@ func savePersistedSubstoreConfig(cfg *config.Config, configPath string, subCfg *
 		if _, statErr := os.Stat(targetPath); statErr == nil {
 			if saveErr := config.SaveConfig(targetPath, cfg); saveErr == nil {
 				yamlSaved = true
+				persistStruct.YamlSynced = true
+				if updatedPayload, mErr := json.MarshalIndent(persistStruct, "", "  "); mErr == nil {
+					_ = os.WriteFile(jsonPath, updatedPayload, 0600)
+				}
 			} else {
 				yamlWarning = saveErr.Error()
 				customlog.Warnf("[SUBSTORE] config.yaml save skipped (%v), persisted in %s", saveErr, jsonPath)
@@ -367,6 +398,7 @@ func (s *APIServer) handleGetRecentLogs(c *fiber.Ctx) error {
 			"status": "ok",
 			"source": source,
 			"path":   logPath,
+			"total":  0,
 			"lines":  []string{},
 		})
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -16,11 +17,22 @@ import (
 )
 
 type MCPServer struct {
+	mu             sync.RWMutex
 	server         *server.MCPServer
 	engine         *probe.Engine
 	store          *store.Store
 	substoreClient *substore.Client
 	cfg            *config.Config
+}
+
+// UpdateConfig 热更新 MCPServer 持有的配置快照。
+func (m *MCPServer) UpdateConfig(cfg *config.Config) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.cfg = cfg
+	m.mu.Unlock()
 }
 
 func (m *MCPServer) isSubStoreEnabled() bool {
@@ -32,7 +44,10 @@ func (m *MCPServer) isSubStoreEnabled() bool {
 			return scCfg.Enabled
 		}
 	}
-	return m.cfg != nil && m.cfg.SubStore.Enabled
+	m.mu.RLock()
+	cfg := m.cfg
+	m.mu.RUnlock()
+	return cfg != nil && cfg.SubStore.Enabled
 }
 
 func NewMCPServer(cfg *config.Config, engine *probe.Engine, st *store.Store, sc *substore.Client) *MCPServer {

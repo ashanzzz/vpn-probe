@@ -3,6 +3,10 @@ package api
 import (
 	"regexp"
 	"strings"
+
+	customlog "vpn-probe/internal/logger"
+	"vpn-probe/internal/model"
+	"vpn-probe/internal/vpsmgr"
 )
 
 var (
@@ -126,4 +130,63 @@ func MaskNodeURL(raw string) string {
 	}
 
 	return res
+}
+
+// MaskNodeProbeResults 返回切片浅拷贝并对其中的 OriginalURL 做脱敏处理，避免污染并发共享状态。
+func MaskNodeProbeResults(results []*model.NodeProbeResult) []*model.NodeProbeResult {
+	if len(results) == 0 {
+		return results
+	}
+	masked := make([]*model.NodeProbeResult, len(results))
+	for i, r := range results {
+		if r == nil {
+			continue
+		}
+		cp := r.Clone()
+		cp.OriginalURL = MaskNodeURL(cp.OriginalURL)
+		masked[i] = cp
+	}
+	return masked
+}
+
+// MaskVPSInfos 返回 VPS 生命周期软件详情的深拷贝，并隐藏 VLESS 链接与提取入站中的 UUID/密码/公钥/ShortID。
+func MaskVPSInfos(infos []*vpsmgr.SoftwareInfo) []*vpsmgr.SoftwareInfo {
+	if len(infos) == 0 {
+		return infos
+	}
+	masked := make([]*vpsmgr.SoftwareInfo, len(infos))
+	for i, info := range infos {
+		if info == nil {
+			continue
+		}
+		cp := *info
+		cp.VLESSUrl = MaskNodeURL(cp.VLESSUrl)
+		if len(info.Proxies) > 0 {
+			cp.Proxies = make([]*vpsmgr.ExtractedProxy, len(info.Proxies))
+			for j, p := range info.Proxies {
+				if p == nil {
+					continue
+				}
+				pCopy := *p
+				if pCopy.UUID != "" {
+					pCopy.UUID = customlog.MaskSecret(pCopy.UUID)
+				}
+				if pCopy.Password != "" {
+					pCopy.Password = customlog.MaskSecret(pCopy.Password)
+				}
+				if pCopy.PublicKey != "" {
+					pCopy.PublicKey = customlog.MaskSecret(pCopy.PublicKey)
+				}
+				if pCopy.ShortID != "" {
+					pCopy.ShortID = customlog.MaskSecret(pCopy.ShortID)
+				}
+				if pCopy.Link != "" {
+					pCopy.Link = MaskNodeURL(pCopy.Link)
+				}
+				cp.Proxies[j] = &pCopy
+			}
+		}
+		masked[i] = &cp
+	}
+	return masked
 }

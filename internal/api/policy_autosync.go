@@ -168,7 +168,7 @@ const minStableFor = 120 * time.Second
 
 // checkPolicyDrift 计算当前指纹；只有「与已发布不同、且连续稳定 minStableFor、且无在途作业」才入队。
 func (s *APIServer) checkPolicyDrift(reason string) {
-	if s.policyPublisher == nil || s.getOrchestrator() == nil {
+	if s.policyPublisher == nil || s.getOrchestrator() == nil || !s.isSubStoreEnabled() {
 		return
 	}
 	if s.policyStop != nil {
@@ -180,6 +180,9 @@ func (s *APIServer) checkPolicyDrift(reason string) {
 	}
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
+	if !s.isSubStoreEnabled() {
+		return
+	}
 	if s.policyStop != nil {
 		select {
 		case <-s.policyStop:
@@ -189,9 +192,6 @@ func (s *APIServer) checkPolicyDrift(reason string) {
 	}
 
 	fp := fingerprintMembers(s.collectPolicyMembers())
-	if fp == "" {
-		return
-	}
 	st := s.loadPolicyState()
 	if fp == st.Published {
 		s.policyPendingFP, s.policyPendingSince = "", time.Time{}

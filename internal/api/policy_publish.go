@@ -35,6 +35,9 @@ func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) er
 	if orch == nil || s.substoreClient == nil {
 		return fmt.Errorf("orchestrator/substore unavailable")
 	}
+	if !s.isSubStoreEnabled() {
+		return fmt.Errorf("substore_disabled: SubStore integration is disabled")
+	}
 	groupsAshan, err := monitor.LoadCustomGroups("ashan")
 	if err != nil {
 		return err

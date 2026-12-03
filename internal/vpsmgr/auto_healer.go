@@ -347,8 +347,10 @@ func (h *AutoHealer) ExecutePortHeal(ctx context.Context, inst *VPSInstance, nod
 	// C. 放行新端口、清理旧端口并尽量持久化防火墙规则后平滑重启服务
 	fwAndRestartCmd := fmt.Sprintf("iptables -D INPUT -p tcp --dport %d -j ACCEPT 2>/dev/null || true; iptables -D INPUT -p udp --dport %d -j ACCEPT 2>/dev/null || true; iptables -I INPUT -p tcp --dport %d -j ACCEPT 2>/dev/null || true; iptables -I INPUT -p udp --dport %d -j ACCEPT 2>/dev/null || true; (command -v ufw >/dev/null 2>&1 && ufw allow %d >/dev/null 2>&1 && ufw delete allow %d >/dev/null 2>&1) || true; (command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1) || true; %s", oldPort, oldPort, newPort, newPort, newPort, oldPort, restartCmd)
 	if out, err := h.detector.RunSSH(inst, fwAndRestartCmd); err != nil {
-		// 重启失败时同步回滚配置文件，避免磁盘端口与运行实例不一致
-		_, _ = h.detector.RunSSH(inst, fmt.Sprintf("cp %s.bak %s", activeFile, activeFile))
+		// 重启失败时同步回滚配置文件与防火墙放行规则，避免磁盘端口、防火墙与运行实例不一致
+		fwRollbackCmd := fmt.Sprintf("cp %s.bak %s && (iptables -D INPUT -p tcp --dport %d -j ACCEPT 2>/dev/null || true; iptables -D INPUT -p udp --dport %d -j ACCEPT 2>/dev/null || true; iptables -I INPUT -p tcp --dport %d -j ACCEPT 2>/dev/null || true; iptables -I INPUT -p udp --dport %d -j ACCEPT 2>/dev/null || true; (command -v ufw >/dev/null 2>&1 && ufw allow %d >/dev/null 2>&1 && ufw delete allow %d >/dev/null 2>&1) || true; (command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1) || true)",
+			activeFile, activeFile, newPort, newPort, oldPort, oldPort, oldPort, newPort)
+		_, _ = h.detector.RunSSH(inst, fwRollbackCmd)
 		resp.Message = fmt.Sprintf("failed to restart service: %v (output: %s)", err, out)
 		return resp, err
 	}
@@ -758,8 +760,12 @@ func (h *AutoHealer) UpsertLocalConfigNode(name, nodeURL, vpsID string, publicPo
 			}
 		}
 		if name != "" && itemName == name {
-			// 仅当宿主机不冲突且没有另一台实例的明确端口差异时允许按名兜底
-			if newHost == "" || itemHost == "" || itemHost == newHost {
+			// 仅当宿主机与端口均不冲突时允许按名兜底（同宿主未填 vps_id 的兄弟 NAT 实例绝不跨端口误覆盖）
+			hostCompatible := newHost == "" || itemHost == "" || itemHost == newHost
+			portCompatible := (newPort <= 0 || itemPort <= 0 || itemPort == newPort) &&
+				(publicPort <= 0 || itemPubPort <= 0 || itemPubPort == publicPort) &&
+				(privatePort <= 0 || itemPrivPort <= 0 || itemPrivPort == privatePort)
+			if hostCompatible && portCompatible {
 				matchedItem = item
 				break
 			}
@@ -799,7 +805,7 @@ func (h *AutoHealer) UpsertLocalConfigNode(name, nodeURL, vpsID string, publicPo
 		return fmt.Errorf("close yaml encoder: %w", err)
 	}
 
-	_, err = config.WriteConfigSafely(h.configPath, buf.Bytes(), 0644, "upsert-node")
+	_, err = config.WriteConfigSafely(h.configPath, buf.Bytes(), 0600, "upsert-node")
 	return err
 }
 

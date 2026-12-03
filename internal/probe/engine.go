@@ -380,10 +380,18 @@ func (e *Engine) ProbeOneAdvanced(ctx context.Context, link string, isSelf bool,
 			peers := e.GetHealthyPeers()
 			protoDesc := parsed.Protocol
 			if parsed.RawOutbound != nil {
-				if tlsMap, ok := parsed.RawOutbound["tls"].(map[string]any); ok && tlsMap["reality"] != nil {
+				tlsMap, hasTLS := parsed.RawOutbound["tls"].(map[string]any)
+				tlsEnabled, _ := tlsMap["enabled"].(bool)
+				transMap, hasTrans := parsed.RawOutbound["transport"].(map[string]any)
+				isWS := hasTrans && transMap["type"] == "ws"
+				if hasTLS && tlsMap["reality"] != nil {
 					protoDesc = parsed.Protocol + "-reality"
-				} else if transMap, ok := parsed.RawOutbound["transport"].(map[string]any); ok && transMap["type"] == "ws" {
+				} else if isWS && tlsEnabled {
+					protoDesc = parsed.Protocol + "-ws-tls"
+				} else if isWS {
 					protoDesc = parsed.Protocol + "-ws"
+				} else if hasTLS && tlsEnabled {
+					protoDesc = parsed.Protocol + "-tls"
 				}
 			}
 			isResi := model.IsResidentialNode(parsed.Tag, link, parsed.Protocol)

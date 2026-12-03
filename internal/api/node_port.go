@@ -31,8 +31,45 @@ type nodePortUpdateRequest struct {
 	Reason        string `json:"reason,omitempty"`
 }
 
+func extractYAMLNameValue(trimmedLine string) string {
+	val := strings.TrimSpace(strings.TrimPrefix(trimmedLine, "- name:"))
+	if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+		return val[1 : len(val)-1]
+	}
+	if idx := strings.Index(val, " #"); idx != -1 {
+		val = strings.TrimSpace(val[:idx])
+	}
+	if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+		return val[1 : len(val)-1]
+	}
+	return val
+}
+
+func replacePortInURLLine(line string, oldPort, newPort int) (string, bool) {
+	oldToken := ":" + strconv.Itoa(oldPort)
+	newToken := ":" + strconv.Itoa(newPort)
+	searchFrom := 0
+	for {
+		idx := strings.Index(line[searchFrom:], oldToken)
+		if idx < 0 {
+			return line, false
+		}
+		pos := searchFrom + idx
+		after := pos + len(oldToken)
+		if after == len(line) {
+			return line[:pos] + newToken + line[after:], true
+		}
+		nextCh := line[after]
+		switch nextCh {
+		case '?', '#', '/', '"', '\'', ' ', '	', '\r':
+			return line[:pos] + newToken + line[after:], true
+		}
+		searchFrom = after
+	}
+}
+
 // replaceNodePortInConfig 在配置文本里把指定节点的 URL 端口换掉。
-// 只动那个节点块里的 url 行，保留注释、缩进和其它字段（不能用 yaml.Marshal 重写，
+// 只动那个节点块里的 url 行（以及同行缩进内的 public_port），保留注释、缩进和其它字段（不能用 yaml.Marshal 重写，
 // 那会把整份文件的人工注释全部抹掉）。
 func replaceNodePortInConfig(text, nodeName string, oldPort, newPort int) (string, error) {
 	lines := strings.Split(text, "\n")
@@ -41,38 +78,31 @@ func replaceNodePortInConfig(text, nodeName string, oldPort, newPort int) (strin
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "- name:") {
-			inBlock = strings.Contains(line, `"`+nodeName+`"`) || strings.HasSuffix(trimmed, nodeName)
+			inBlock = extractYAMLNameValue(trimmed) == nodeName
 			continue
 		}
 		if !inBlock {
 			continue
 		}
 		if strings.HasPrefix(trimmed, "url:") {
-			old := strconv.Itoa(oldPort)
-			next := strconv.Itoa(newPort)
-			candidates := []struct{ from, to string }{
-				{":" + old + "?", ":" + next + "?"},
-				{":" + old + `"`, ":" + next + `"`},
-			}
-			updated := line
-			for _, c := range candidates {
-				if strings.Contains(updated, c.from) {
-					updated = strings.Replace(updated, c.from, c.to, 1)
-					break
-				}
-			}
-			if updated == line {
+			updated, ok := replacePortInURLLine(line, oldPort, newPort)
+			if !ok {
 				return "", fmt.Errorf("节点 %q 的 url 里没找到端口 :%d", nodeName, oldPort)
 			}
 			lines[i] = updated
 			replaced++
-			inBlock = false
 			continue
 		}
-		// 进入下一个节点块前，块内只允许有一行 url
-		if strings.HasPrefix(trimmed, "is_self:") || strings.HasPrefix(trimmed, "vps_id:") ||
-			strings.HasPrefix(trimmed, "public_port:") || strings.HasPrefix(trimmed, "private_port:") {
+		if strings.HasPrefix(trimmed, "public_port:") {
+			oldVal := strconv.Itoa(oldPort)
+			newVal := strconv.Itoa(newPort)
+			if strings.TrimSpace(strings.TrimPrefix(trimmed, "public_port:")) == oldVal {
+				lines[i] = strings.Replace(line, oldVal, newVal, 1)
+			}
 			continue
+		}
+		if strings.HasPrefix(trimmed, "-") || (trimmed != "" && !strings.HasPrefix(trimmed, "#") && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "	")) {
+			inBlock = false
 		}
 	}
 	if replaced != 1 {
@@ -103,6 +133,10 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "new_public_port out of range"})
 	}
 
+	// 串行化端口改写事务，防止并发请求交叉写盘与回滚互相覆盖
+	s.nodePortMu.Lock()
+	defer s.nodePortMu.Unlock()
+
 	s.configMu.Lock()
 	cfgPath := s.configPath
 	if s.cfg == nil || cfgPath == "" {
@@ -110,23 +144,28 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "config unavailable"})
 	}
 
-	idx := -1
-	for i, n := range s.cfg.Monitor.Nodes {
+	var matched []config.MonitoredNode
+	for _, n := range s.cfg.Monitor.Nodes {
 		if req.Name != "" && n.Name == req.Name {
-			idx = i
+			matched = append(matched, n)
 			break
 		}
 		if req.Name == "" && req.VPSID != "" && n.VPSID == req.VPSID {
-			idx = i
-			break
+			matched = append(matched, n)
 		}
 	}
-	if idx < 0 {
-		s.configMu.Unlock()
+	s.configMu.Unlock()
+
+	if len(matched) == 0 {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "node not found"})
 	}
-	node := s.cfg.Monitor.Nodes[idx]
-	s.configMu.Unlock()
+	if len(matched) > 1 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error":  "ambiguous_node",
+			"detail": fmt.Sprintf("vps_id=%s 匹配到 %d 个多 NAT 实例，请指定 name", req.VPSID, len(matched)),
+		})
+	}
+	node := matched[0]
 
 	oldPort := nodePortFromURL(node.URL)
 	if oldPort == 0 {
@@ -172,7 +211,7 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{"error": err.Error()})
 	}
 
-	backup, err := config.WriteConfigSafely(cfgPath, []byte(updated), 0644, "api-port-"+node.Name)
+	backup, err := config.WriteConfigSafely(cfgPath, []byte(updated), 0600, "api-port-"+node.Name)
 	if err != nil {
 		rolledBack := strings.Contains(err.Error(), "rolled back")
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "write config: " + err.Error(), "rolled_back": rolledBack})
@@ -180,15 +219,24 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 
 	// 热更新内存 + 调度器，让下一轮巡检直接使用新端口
 	newURL := node.URL
-	if old := ":" + strconv.Itoa(oldPort); strings.Contains(newURL, old) {
-		newURL = strings.Replace(newURL, old, ":"+strconv.Itoa(req.NewPublicPort), 1)
+	if replacedURL, ok := replacePortInURLLine(newURL, oldPort, req.NewPublicPort); ok {
+		newURL = replacedURL
 	}
-	s.configMu.Lock()
-	if s.cfg != nil && idx < len(s.cfg.Monitor.Nodes) && s.cfg.Monitor.Nodes[idx].URL == node.URL {
-		s.cfg.Monitor.Nodes[idx].URL = newURL
-		s.cfg.Monitor.Nodes[idx].PublicPort = req.NewPublicPort
+	updateMemoryNode := func(matchURL, setURL string, setPort int) {
+		s.configMu.Lock()
+		defer s.configMu.Unlock()
+		if s.cfg == nil {
+			return
+		}
+		for i := range s.cfg.Monitor.Nodes {
+			if s.cfg.Monitor.Nodes[i].Name == node.Name && s.cfg.Monitor.Nodes[i].URL == matchURL {
+				s.cfg.Monitor.Nodes[i].URL = setURL
+				s.cfg.Monitor.Nodes[i].PublicPort = setPort
+				break
+			}
+		}
 	}
-	s.configMu.Unlock()
+	updateMemoryNode(node.URL, newURL, req.NewPublicPort)
 	if s.scheduler != nil {
 		s.scheduler.UpdateNodeURL(node.URL, newURL)
 	}
@@ -210,15 +258,10 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 		}
 	}
 	if s.engine != nil && !verified {
-		if err := config.WriteConfigInPlace(cfgPath, raw, 0644); err != nil {
+		if err := config.WriteConfigInPlace(cfgPath, raw, 0600); err != nil {
 			logger.Errorf("[NODE-PORT] 回滚写回失败: %v", err)
 		}
-		s.configMu.Lock()
-		if s.cfg != nil && idx < len(s.cfg.Monitor.Nodes) {
-			s.cfg.Monitor.Nodes[idx].URL = node.URL
-			s.cfg.Monitor.Nodes[idx].PublicPort = node.PublicPort
-		}
-		s.configMu.Unlock()
+		updateMemoryNode(newURL, node.URL, node.PublicPort)
 		if s.scheduler != nil {
 			s.scheduler.UpdateNodeURL(newURL, node.URL)
 		}

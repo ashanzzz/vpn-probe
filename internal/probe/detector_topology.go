@@ -152,15 +152,15 @@ var (
 		if ip == "" || ip == "unknown-nat" {
 			return ""
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), natGeoLookupTimeout)
+		defer cancel()
 		if net.ParseIP(ip) == nil {
-			ips, err := net.DefaultResolver.LookupIP(context.Background(), "ip4", ip)
+			ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", ip)
 			if err != nil || len(ips) == 0 {
 				return ""
 			}
 			ip = ips[0].String()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), natGeoLookupTimeout)
-		defer cancel()
 		geo := LookupGeo(ctx, natGeoHTTPClient, ip, "")
 		cc := strings.ToUpper(strings.TrimSpace(geo.CountryCode))
 		if cc == "GB" {

@@ -351,13 +351,11 @@ export const MonitorDashboard: React.FC<MonitorDashboardProps> = ({
 
     setIsSubmittingResi(true);
     try {
-      const existing = await api.getSubStoreNodes(targetSubGroup).catch(() => ({ nodes: [] }));
       const newLink = newResiURL.includes('#')
-        ? newResiURL
-        : `${newResiURL}#${encodeURIComponent(newResiName)}`;
-      const updatedLinks = [...(existing.nodes || []), newLink];
+        ? newResiURL.trim()
+        : `${newResiURL.trim()}#${encodeURIComponent(newResiName.trim())}`;
 
-      await api.updateSubStoreNodes(targetSubGroup, updatedLinks);
+      await api.updateSubStoreNodes(targetSubGroup, [newLink], 'append');
 
       setNewResiName('');
       setNewResiURL('');

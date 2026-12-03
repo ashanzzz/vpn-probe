@@ -23,8 +23,9 @@ type VPSInstance struct {
 	Node        string `json:"node,omitempty"`     // 宿主节点：HKG-3 / Global-JP-Entrance
 	PortLimit   int    `json:"port_limit,omitempty"`
 	PortCount   int    `json:"port_count,omitempty"`
-	Source      string `json:"source,omitempty"`   // "manual" | "hub" | "config"
-	Disabled    bool   `json:"disabled,omitempty"` // hub 实例被用户移除时置 true，避免下次同步又冒出来
+	Source             string `json:"source,omitempty"`               // "manual" | "hub" | "config"
+	Disabled           bool   `json:"disabled,omitempty"`             // hub 实例被用户移除时置 true，避免下次同步又冒出来
+	SSHHostFingerprint string `json:"ssh_host_fingerprint,omitempty"` // 可选的 SSH 公钥 SHA256 指纹
 }
 
 // HubInstance 是控制面 /api/instances 的原始条目（已脱敏，不含密码）

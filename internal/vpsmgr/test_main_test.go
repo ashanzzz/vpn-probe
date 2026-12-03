@@ -16,6 +16,7 @@ func TestMain(m *testing.M) {
 		_ = os.Setenv("VPN_PROBE_CONFIG_BACKUP_DIR", filepath.Join(tmpDir, "config-backups"))
 		_ = os.Setenv("VPN_PROBE_SNAPSHOT_DIR", filepath.Join(tmpDir, "snapshots"))
 		_ = os.Setenv("VPS_STORE_PATH", filepath.Join(tmpDir, "vps_instances.json"))
+		_ = os.Setenv("VPN_PROBE_SSH_KNOWN_HOSTS", filepath.Join(tmpDir, "ssh_known_hosts.json"))
 		cleanups = append(cleanups,
 			substore.SetModeFileForTest(filepath.Join(tmpDir, "substore_mode.json")),
 			substore.SetExternalSourcesFileForTest(filepath.Join(tmpDir, "external_sources.json")),

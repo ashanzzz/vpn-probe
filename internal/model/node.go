@@ -130,6 +130,7 @@ type NodeProbeResult struct {
 // BatchProbeRequest 批量探测请求
 type BatchProbeRequest struct {
 	Links              []string `json:"links"`
+	NodeNames          []string `json:"node_names,omitempty"`
 	IsSelf             bool     `json:"is_self"`
 	SyncSubStore       bool     `json:"sync_substore"`
 	CheckDetailedSplit bool     `json:"check_detailed_split"`

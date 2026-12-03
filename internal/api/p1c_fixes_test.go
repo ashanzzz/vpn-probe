@@ -35,6 +35,7 @@ func TestPutSubstoreConfig_ReadOnlyYamlFallsBackToJSON(t *testing.T) {
 	}
 	sc := substore.NewClient(&cfg.SubStore)
 	srv := NewAPIServer(cfg, nil, nil, sc, nil, nil, nil)
+	defer srv.Shutdown(2 * time.Second)
 	srv.SetConfigPath(cfgPath)
 
 	// 先验证提交脱敏占位符不会覆盖原始密钥
@@ -84,6 +85,7 @@ func TestPutSubstoreConfig_ReadOnlyYamlFallsBackToJSON(t *testing.T) {
 		Server:   config.ServerConfig{AuthToken: "tok"},
 		SubStore: config.SubStoreConfig{Enabled: false, URL: "http://127.0.0.1:2999"},
 	}, nil, nil, substore.NewClient(&config.SubStoreConfig{}), nil, nil, nil)
+	defer srv2.Shutdown(2 * time.Second)
 	gotCfg := srv2.substoreClient.GetConfig()
 	if !gotCfg.Enabled || gotCfg.URL != "http://127.0.0.1:3001" || gotCfg.Token != "new-sub-token" {
 		t.Fatalf("expected substore_config.json backfill on startup, got %+v", gotCfg)
@@ -314,5 +316,111 @@ func TestAuditFixes_TabPreviewMasksURLAndGuardsReveal(t *testing.T) {
 	_ = json.NewDecoder(respAdminReveal.Body).Decode(&adminBody)
 	if len(adminBody.MatchedNodes) == 0 || adminBody.MatchedNodes[0].URL != rawURL {
 		t.Fatalf("expected unmasked URL %q for admin reveal, got %+v", rawURL, adminBody.MatchedNodes)
+	}
+
+	// /api/auth/verify 校验鉴权有效性（read/admin 通过，未带或错误 token 返回 401，且 /health 不泄露节点名或 host:port）
+	reqAuthNoTok := httptest.NewRequest(http.MethodGet, "/api/auth/verify", nil)
+	respAuthNoTok, err := srv.app.Test(reqAuthNoTok, 5000)
+	if err != nil || respAuthNoTok.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /api/auth/verify without token, got %v %v", respAuthNoTok, err)
+	}
+	reqAuthBad := httptest.NewRequest(http.MethodGet, "/api/auth/verify", nil)
+	reqAuthBad.Header.Set("Authorization", "Bearer wrong-tok")
+	respAuthBad, err := srv.app.Test(reqAuthBad, 5000)
+	if err != nil || respAuthBad.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /api/auth/verify with bad token, got %v %v", respAuthBad, err)
+	}
+	reqAuthRead := httptest.NewRequest(http.MethodGet, "/api/auth/verify", nil)
+	reqAuthRead.Header.Set("Authorization", "Bearer read-tok")
+	respAuthRead, err := srv.app.Test(reqAuthRead, 5000)
+	if err != nil || respAuthRead.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/auth/verify with read token, got %v %v", respAuthRead, err)
+	}
+	var authBody map[string]any
+	_ = json.NewDecoder(respAuthRead.Body).Decode(&authBody)
+	if authBody["ok"] != true || authBody["role"] != "read" {
+		t.Fatalf("unexpected /api/auth/verify body: %+v", authBody)
+	}
+}
+
+func TestAuditFixes_ProbeMaskAndVPSManageMask(t *testing.T) {
+	ResetAuthTracker()
+	secretUUID := "deadbeef-aaaa-bbbb-cccc-111122223333"
+	rawURL := "vless://" + secretUUID + "@198.51.100.77:443?pbk=secretkey999#HK-Node"
+	cfg := &config.Config{
+		Server: config.ServerConfig{
+			AuthToken: "admin-tok",
+			ReadToken: "read-tok",
+		},
+		Monitor: config.MonitorConfig{
+			Nodes: []config.MonitoredNode{
+				{Name: "HK-Node", URL: rawURL, IsSelf: true, VPSID: "100"},
+			},
+		},
+	}
+	eng := probe.NewEngine(cfg)
+	sched := monitor.NewScheduler(cfg, eng, nil, nil)
+	tmpStore := filepath.Join(t.TempDir(), "vps_instances.json")
+	t.Setenv("VPS_STORE_PATH", tmpStore)
+	vm := vpsmgr.NewManager(cfg, nil, "")
+	if _, err := vm.UpsertInstance(&vpsmgr.VPSInstance{
+		Name: "hk-vps", IP: "198.51.100.77", SSHUser: "root", SSHPassword: "super-secret-ssh-password", SSHKey: "PRIVATE-KEY",
+	}); err != nil {
+		t.Fatalf("UpsertInstance failed: %v", err)
+	}
+	srv := NewAPIServer(cfg, eng, nil, nil, nil, sched, nil)
+	defer srv.Shutdown(2 * time.Second)
+	srv.SetVPSManager(vm)
+
+	// 1. /api/vps/manage 默认脱敏 VLESS 链接与提取入站中的 UUID/密钥
+	reqVPS := httptest.NewRequest(http.MethodGet, "/api/vps/manage", nil)
+	reqVPS.Header.Set("Authorization", "Bearer read-tok")
+	respVPS, err := srv.app.Test(reqVPS, 5000)
+	if err != nil || respVPS.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/vps/manage failed: %v %v", respVPS, err)
+	}
+	var vpsPayload struct {
+		Instances []vpsmgr.SoftwareInfo `json:"instances"`
+	}
+	_ = json.NewDecoder(respVPS.Body).Decode(&vpsPayload)
+	if len(vpsPayload.Instances) != 1 {
+		t.Fatalf("expected 1 instance, got %+v", vpsPayload)
+	}
+	if strings.Contains(vpsPayload.Instances[0].VLESSUrl, secretUUID) || strings.Contains(vpsPayload.Instances[0].VLESSUrl, "secretkey999") {
+		t.Fatalf("expected VLESSUrl masked in /api/vps/manage, got %q", vpsPayload.Instances[0].VLESSUrl)
+	}
+
+	// 1b. /api/vps/instances 同样绝不回传 SSH 凭据
+	reqInst := httptest.NewRequest(http.MethodGet, "/api/vps/instances", nil)
+	reqInst.Header.Set("Authorization", "Bearer read-tok")
+	respInst, err := srv.app.Test(reqInst, 5000)
+	if err != nil || respInst.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/vps/instances failed: %v %v", respInst, err)
+	}
+	var instPayload struct {
+		Instances []vpsmgr.VPSInstance `json:"instances"`
+	}
+	_ = json.NewDecoder(respInst.Body).Decode(&instPayload)
+	if len(instPayload.Instances) == 0 || instPayload.Instances[0].SSHPassword != "" || instPayload.Instances[0].SSHKey != "" {
+		t.Fatalf("expected SSH credentials stripped in /api/vps/instances, got %+v", instPayload)
+	}
+
+	// 2. /api/probe 传 node_names 在找不到时返回 404，传非法的脱敏占位链接返回 400
+	badBody, _ := json.Marshal(map[string]any{"node_names": []string{"NonExistent"}})
+	reqNotFound := httptest.NewRequest(http.MethodPost, "/api/probe", bytes.NewReader(badBody))
+	reqNotFound.Header.Set("Authorization", "Bearer admin-tok")
+	reqNotFound.Header.Set("Content-Type", "application/json")
+	respNotFound, err := srv.app.Test(reqNotFound, 5000)
+	if err != nil || respNotFound.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown node_names in /api/probe, got %v %v", respNotFound, err)
+	}
+
+	maskedBody, _ := json.Marshal(map[string]any{"links": []string{"vless://******@198.51.100.99:443#Missing"}})
+	reqMaskedBad := httptest.NewRequest(http.MethodPost, "/api/probe", bytes.NewReader(maskedBody))
+	reqMaskedBad.Header.Set("Authorization", "Bearer admin-tok")
+	reqMaskedBad.Header.Set("Content-Type", "application/json")
+	respMaskedBad, err := srv.app.Test(reqMaskedBad, 5000)
+	if err != nil || respMaskedBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on unresolved masked link in /api/probe, got %v %v", respMaskedBad, err)
 	}
 }

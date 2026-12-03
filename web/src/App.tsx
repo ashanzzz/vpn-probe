@@ -136,7 +136,7 @@ const MainShell: React.FC<{
   const handleRetestSingleNode = async (node: NodeProbeResult) => {
     const nodeName = node.name || node.id;
     try {
-      const resp = await api.probeBatch([node.original_url], node.is_self ?? true, false, true, 8, true);
+      const resp = await api.probeBatch([node.id || node.name || node.original_url], node.is_self ?? true, false, true, 8, true);
       if (resp.results && resp.results.length > 0) {
         const updated = resp.results[0];
         setSelectedReportNode(updated);

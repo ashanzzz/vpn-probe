@@ -469,4 +469,39 @@ func TestCheckAbroadViaProxy_BlackholeAndRealAppBytes(t *testing.T) {
 	if !ok || err != nil {
 		t.Fatalf("expected real SOCKS5 upstream to succeed, got ok=%v err=%v", ok, err)
 	}
+
+	// 协议感知单测 3：Shadowsocks 等不透明非 TLS 协议禁止盲发 TLS ClientHello 误报掉线
+	ok, _, err = CheckAbroadViaProxyWithProtocol(context.Background(), ln.Addr().String(), "127.0.0.1", 8388, "shadowsocks", time.Second)
+	if ok || !errors.Is(err, ErrUnsupportedAppProbeProtocol) {
+		t.Fatalf("expected ErrUnsupportedAppProbeProtocol for shadowsocks, got ok=%v err=%v", ok, err)
+	}
+
+	// 协议感知单测 4：非 TLS vless-ws 使用 HTTP HEAD 探测可识别真实 HTTP 响应
+	realHTTPLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen real http echo: %v", err)
+	}
+	defer realHTTPLn.Close()
+	go func() {
+		for {
+			c, err := realHTTPLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 256)
+				n, _ := conn.Read(buf)
+				if n >= 4 && string(buf[:4]) == "HEAD" {
+					_, _ = conn.Write([]byte("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"))
+				}
+			}(c)
+		}
+	}()
+	httpHost, httpPortStr, _ := net.SplitHostPort(realHTTPLn.Addr().String())
+	httpPort, _ := strconv.Atoi(httpPortStr)
+	ok, _, err = CheckAbroadViaProxyWithProtocol(context.Background(), ln.Addr().String(), httpHost, httpPort, "vless-ws", time.Second)
+	if !ok || err != nil {
+		t.Fatalf("expected plain HTTP/WS upstream to succeed, got ok=%v err=%v", ok, err)
+	}
 }

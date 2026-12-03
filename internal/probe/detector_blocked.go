@@ -329,13 +329,38 @@ func CheckAbroadViaProxy(ctx context.Context, socksAddr string, targetHost strin
 	return CheckAbroadViaProxyWithProtocol(ctx, socksAddr, targetHost, targetPort, "", timeout)
 }
 
-// CheckAbroadViaProxyWithProtocol 支持按目标端口协议选择应用层探测载荷（SOCKS5 Greeting 或 TLS ClientHello）。
+var ErrUnsupportedAppProbeProtocol = errors.New("protocol does not support unauthenticated TCP app probe")
+
+func isOpaqueNonTLSProtocol(protocol string) bool {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "shadowsocks", "ss", "vmess":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPlainHTTPOrWSProtocol(protocol string) bool {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "vless-ws", "vmess-ws", "http", "ws":
+		return true
+	default:
+		return false
+	}
+}
+
+// CheckAbroadViaProxyWithProtocol 支持按目标端口协议选择应用层探测载荷（SOCKS5 Greeting、HTTP HEAD 或 TLS ClientHello）。
 func CheckAbroadViaProxyWithProtocol(ctx context.Context, socksAddr string, targetHost string, targetPort int, protocol string, timeout time.Duration) (bool, time.Duration, error) {
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
 	if ctx.Err() != nil {
 		return false, 0, ctx.Err()
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(protocol))
+	if isOpaqueNonTLSProtocol(proto) {
+		return false, 0, fmt.Errorf("%w: %s", ErrUnsupportedAppProbeProtocol, proto)
 	}
 
 	target := net.JoinHostPort(targetHost, fmt.Sprintf("%d", targetPort))
@@ -352,7 +377,7 @@ func CheckAbroadViaProxyWithProtocol(ctx context.Context, socksAddr string, targ
 		return rem
 	}
 
-	isSocks := strings.HasPrefix(strings.ToLower(strings.TrimSpace(protocol)), "socks")
+	isSocks := strings.HasPrefix(proto, "socks")
 	socksGreeting := []byte{0x05, 0x02, 0x00, 0x02}
 
 	conn, err := dialSOCKS5Target(ctx, socksAddr, target, remaining())
@@ -369,6 +394,16 @@ func CheckAbroadViaProxyWithProtocol(ctx context.Context, socksAddr string, targ
 		return true, time.Since(start), nil
 	}
 
+	if isPlainHTTPOrWSProtocol(proto) {
+		httpProbe := []byte(fmt.Sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", targetHost))
+		_, probeErr := probeConnAppBytes(conn, httpProbe, deadline, 'H')
+		_ = conn.Close()
+		if probeErr == nil {
+			return true, time.Since(start), nil
+		}
+		return false, 0, fmt.Errorf("http/ws app probe failed: %w", probeErr)
+	}
+
 	hello := buildMinimalTLSClientHello(targetHost)
 	_, probeErr := probeConnAppBytes(conn, hello, deadline)
 	_ = conn.Close()
@@ -377,7 +412,7 @@ func CheckAbroadViaProxyWithProtocol(ctx context.Context, socksAddr string, targ
 	}
 
 	// 若未指定目标协议且对端立即返回 EOF（例如远端明文 SOCKS5 拒绝 TLS 首字节），在剩余预算内补探一次 SOCKS5 greeting
-	if strings.TrimSpace(protocol) == "" && errors.Is(probeErr, io.EOF) && ctx.Err() == nil && time.Until(deadline) > 150*time.Millisecond {
+	if proto == "" && errors.Is(probeErr, io.EOF) && ctx.Err() == nil && time.Until(deadline) > 150*time.Millisecond {
 		conn2, err2 := dialSOCKS5Target(ctx, socksAddr, target, remaining())
 		if err2 == nil {
 			_, probeErr2 := probeConnAppBytes(conn2, socksGreeting, deadline, 0x05)
@@ -439,6 +474,19 @@ func CheckAbroadTieredWithProtocol(
 			return false, "public:check-host.net", 0, fmt.Sprintf("公共API探测异常: %v", err)
 		}
 		return ok, "public:check-host.net", 0, dt
+	}
+
+	// Shadowsocks / 非 TLS VMess 等不透明加密流无法通过无凭据首包触发服务端回包；
+	// 跳过必败的自有节点 TLS Hello 尝试以省出诊断预算，直接由公共海外 TCP 探针判定。
+	if isOpaqueNonTLSProtocol(protocol) {
+		if fallbackPublic || mode == "auto" {
+			ok, dt, err := CheckAbroadPort(ctx, targetHost, targetPort)
+			if err != nil {
+				return false, "public:check-host.net", 0, fmt.Sprintf("公共API探测异常: %v", err)
+			}
+			return ok, "public:check-host.net", 0, dt
+		}
+		return false, "unsupported", 0, fmt.Sprintf("协议 %s 不支持经自有节点发起无凭据应用层探测，且已禁用公共API", protocol)
 	}
 
 	// 2. 筛选可用的自有健康节点 (过滤掉目标自身，避免自测自)
@@ -650,7 +698,7 @@ func EvaluateFault(
 			statusText = "【认证失败】SOCKS5账号密码错误或服务器设置了源IP白名单"
 			actionType = "CHECK_SOCKS_AUTH_OR_WHITELIST"
 			tip = fmt.Sprintf("【非被墙】目标 %s:%d 在境内与海外(%s)均能成功建立TCP握手，但SOCKS5代理握手失败。端口未被墙，通常为SOCKS5用户名密码不匹配，或服务器配置了源IP白名单限制！", host, port, abroadSource)
-		case "vless-ws", "vmess-ws":
+		case "vless-ws", "vmess-ws", "vless-ws-tls", "vmess-ws-tls":
 			statusText = "【配置错误】WebSocket路径(path)、Host反代域名或UUID不匹配"
 			actionType = "CHECK_WS_PATH_OR_UUID"
 			tip = fmt.Sprintf("【非被墙】目标 %s:%d 在境内与海外(%s)均能成功建立TCP握手，但WebSocket握手失败。端口未被墙，通常是WS Path路径错误、反代Host未匹配或UUID与服务端不符！", host, port, abroadSource)
@@ -658,7 +706,7 @@ func EvaluateFault(
 			statusText = "【配置错误】Reality公钥(pbk)、ShortID校验失败或缺少flow参数"
 			actionType = "CHECK_REALITY_KEYS"
 			tip = fmt.Sprintf("【非被墙】目标 %s:%d 在境内与海外(%s)均能成功建立TCP握手，但sing-box代理协商失败(reality verification failed)。说明端口未被墙，机器好着，纯属客户端配置的Reality公钥(pbk)、ShortID与服务端不一致，或未匹配flow参数！", host, port, abroadSource)
-		case "shadowsocks":
+		case "shadowsocks", "ss":
 			statusText = "【配置错误】Shadowsocks密码或加密算法不匹配"
 			actionType = "CHECK_SS_PASSWORD"
 			tip = fmt.Sprintf("【非被墙】目标 %s:%d 在境内与海外(%s)均能成功建立TCP握手，但Shadowsocks代理握手失败，请核对密码与加密算法！", host, port, abroadSource)

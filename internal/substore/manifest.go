@@ -213,7 +213,7 @@ func (c *Client) GetManifest(ctx context.Context) (*SubStoreManifest, error) {
 	}
 	buildSubURL := func(d, escapedName string) string {
 		if cfg.Password != "" {
-			return fmt.Sprintf("https://%s:%s@%s/%s/api/file/%s", cfg.Username, cfg.Password, d, cfg.Password, escapedName)
+			return fmt.Sprintf("https://%s:***@%s/api/file/%s", cfg.Username, d, escapedName)
 		}
 		return fmt.Sprintf("https://%s/api/file/%s", d, escapedName)
 	}
@@ -524,17 +524,29 @@ func (c *Client) UpdateScript(ctx context.Context, scriptName string, newContent
 		Timeout:         10 * time.Second,
 	}
 
-	client, err := ssh.Dial("tcp", sshHost, sshCfg)
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	rawConn, err := dialer.DialContext(ctx, "tcp", sshHost)
 	if err != nil {
 		return fmt.Errorf("dial ssh %s: %w", sshHost, err)
 	}
+	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, sshHost, sshCfg)
+	if err != nil {
+		_ = rawConn.Close()
+		return fmt.Errorf("ssh handshake %s: %w", sshHost, err)
+	}
+	client := ssh.NewClient(sshConn, chans, reqs)
 	defer client.Close()
 
-	// 备份原文件
+	// 备份原文件 (仅当目标已存在时备份；备份失败则阻断写入)
 	bkSession, err := client.NewSession()
-	if err == nil {
-		_ = bkSession.Run(fmt.Sprintf("cp -f %s %s 2>/dev/null || true", posixShellQuote(remotePath), posixShellQuote(backupPath)))
-		bkSession.Close()
+	if err != nil {
+		return fmt.Errorf("create backup session: %w", err)
+	}
+	bkCmd := fmt.Sprintf("if [ -e %s ]; then cp -f %s %s; fi", posixShellQuote(remotePath), posixShellQuote(remotePath), posixShellQuote(backupPath))
+	bkErr := bkSession.Run(bkCmd)
+	bkSession.Close()
+	if bkErr != nil {
+		return fmt.Errorf("backup remote file %s: %w", remotePath, bkErr)
 	}
 
 	// 写入新脚本内容
@@ -580,6 +592,11 @@ func (c *Client) bustScriptCacheInFiles(ctx context.Context, scriptName, newVer 
 		return err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("fetch files status %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+	}
 
 	var filesResp struct {
 		Data []map[string]any `json:"data"`
@@ -627,8 +644,13 @@ func (c *Client) bustScriptCacheInFiles(ctx context.Context, scriptName, newVer 
 				c.setAuth(pReq)
 				pReq.Header.Set("Content-Type", "application/json")
 				if pResp, err := c.getHTTPClient().Do(pReq); err == nil {
+					statusCode := pResp.StatusCode
 					pResp.Body.Close()
-					logger.Sync("[SUBSTORE] Updated file %s with new script version %s", fileName, newVer)
+					if statusCode >= 200 && statusCode < 300 {
+						logger.Sync("[SUBSTORE] Updated file %s with new script version %s", fileName, newVer)
+					} else {
+						logger.Warnf("[SUBSTORE] Patch file %s returned status %d", fileName, statusCode)
+					}
 				}
 			}
 		}

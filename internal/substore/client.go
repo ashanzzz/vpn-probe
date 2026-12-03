@@ -30,12 +30,30 @@ type Client struct {
 	socksChecker SocksLivenessChecker
 }
 
+func cloneSubStoreConfig(cfg *config.SubStoreConfig) *config.SubStoreConfig {
+	if cfg == nil {
+		return nil
+	}
+	cp := *cfg
+	if cfg.ExternalSources != nil {
+		cp.ExternalSources = append([]string(nil), cfg.ExternalSources...)
+	}
+	if cfg.Domains != nil {
+		cp.Domains = append([]string(nil), cfg.Domains...)
+	}
+	if cfg.ShareDomains != nil {
+		cp.ShareDomains = append([]string(nil), cfg.ShareDomains...)
+	}
+	return &cp
+}
+
 func NewClient(cfg *config.SubStoreConfig) *Client {
-	if cfg != nil && len(cfg.ShareDomains) > 0 {
-		SetShareDomains(cfg.ShareDomains)
+	cloned := cloneSubStoreConfig(cfg)
+	if cloned != nil && len(cloned.ShareDomains) > 0 {
+		SetShareDomains(cloned.ShareDomains)
 	}
 	return &Client{
-		cfg: cfg,
+		cfg: cloned,
 		httpClient: &http.Client{
 			Timeout: 90 * time.Second,
 		},
@@ -110,19 +128,20 @@ func ResolveFallbackURL(cfg *config.SubStoreConfig) string {
 
 // UpdateConfig 动态热更新 SubStore 连接参数 (并发写安全，支持无需重启进程切换地址或账密)
 func (c *Client) UpdateConfig(newCfg *config.SubStoreConfig) {
+	cloned := cloneSubStoreConfig(newCfg)
 	c.mu.Lock()
-	c.cfg = newCfg
+	c.cfg = cloned
 	c.mu.Unlock()
-	if newCfg != nil && len(newCfg.ShareDomains) > 0 {
-		SetShareDomains(newCfg.ShareDomains)
+	if cloned != nil && len(cloned.ShareDomains) > 0 {
+		SetShareDomains(cloned.ShareDomains)
 	}
 }
 
-// GetConfig 获取当前生效的 SubStore 配置 (并发读安全)
+// GetConfig 获取当前生效的 SubStore 配置副本 (并发读写安全，避免指针别名竞态)
 func (c *Client) GetConfig() *config.SubStoreConfig {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.cfg
+	return cloneSubStoreConfig(c.cfg)
 }
 
 // ResolveSelfSubName 返回配置的主自建订阅名称（优先 SelfSubName，默认回退 DefaultSelfSubscriptions[0]）。

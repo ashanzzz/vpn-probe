@@ -120,6 +120,7 @@ func TestHandleHealPort_StatusCodesAndAmbiguity(t *testing.T) {
 	})
 	vm := vpsmgr.NewManager(cfg, nil, "")
 	srv := NewAPIServer(cfg, nil, nil, nil, nil, sched, nil)
+	defer srv.Shutdown(2 * time.Second)
 	srv.SetVPSManager(vm)
 
 	for _, tc := range []struct {
@@ -159,6 +160,7 @@ func TestSetVPSManager_PreservesTargetLookupAndUpdatesConfig(t *testing.T) {
 	sched := monitor.NewScheduler(cfg, eng, nil, nil)
 	vm := vpsmgr.NewManager(cfg, nil, "")
 	srv := NewAPIServer(cfg, eng, nil, nil, nil, sched, nil)
+	defer srv.Shutdown(2 * time.Second)
 	srv.SetVPSManager(vm)
 
 	// RunSpeedTestOne 对不存在或重名节点的精确校验
@@ -198,6 +200,7 @@ func TestAuditFixes_NilStoreSubGroupAndSubstoreDisabled503(t *testing.T) {
 	sc := substore.NewClient(&cfg.SubStore)
 	sched := monitor.NewScheduler(cfg, nil, nil, sc)
 	srv := NewAPIServer(cfg, nil, nil, sc, nil, sched, nil)
+	defer srv.Shutdown(2 * time.Second)
 
 	// 1. store==nil 时 GET /api/sub/:group 返回 503，不 panic
 	subReq := httptest.NewRequest(http.MethodGet, "/api/sub/self-online", nil)
@@ -266,6 +269,7 @@ func TestAuditFixes_TabPreviewMasksURLAndGuardsReveal(t *testing.T) {
 	})
 
 	srv := NewAPIServer(cfg, nil, st, nil, nil, sched, nil)
+	defer srv.Shutdown(2 * time.Second)
 	srv.SetOrchestrator(monitor.NewOrchestrator(sched))
 
 	// 默认脱敏（read token 不允许拿明文凭据）

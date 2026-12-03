@@ -165,9 +165,10 @@ func parseResidentialResponse(body []byte) ([]config.MonitoredNode, error) {
 				name = fmt.Sprintf("LZ-Node-%d", n.ID)
 			}
 			out = append(out, config.MonitoredNode{
-				Name:   name,
-				URL:    rawURL,
-				IsSelf: true,
+				Name:       name,
+				URL:        rawURL,
+				IsSelf:     true,
+				PublicPort: n.PublicPort,
 			})
 		}
 
@@ -197,9 +198,12 @@ func parseResidentialResponse(body []byte) ([]config.MonitoredNode, error) {
 				}
 			}
 			out = append(out, config.MonitoredNode{
-				Name:   name,
-				URL:    rawURL,
-				IsSelf: true,
+				Name:        name,
+				URL:         rawURL,
+				IsSelf:      true,
+				VPSID:       n.VPSID,
+				PublicPort:  n.PublicPort,
+				PrivatePort: n.PrivatePort,
 			})
 		}
 		return out, nil

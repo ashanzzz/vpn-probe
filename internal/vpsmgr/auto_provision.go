@@ -144,7 +144,7 @@ func (m *Manager) maybeAutoProvision(infos []*SoftwareInfo) {
 				return
 			}
 			if resp != nil {
-				logger.Infof("[AUTO-PROVISION] ✅ %s 自动上线完成: node=%s url_port=%d config=%v substore=%v",
+				logger.Infof("[AUTO-PROVISION] %s 自动上线完成: node=%s url_port=%d config=%v substore=%v",
 					vpsID, resp.NodeName, resp.PublicPort, resp.ConfigSynced, resp.SubStoreSynced)
 			}
 		}()

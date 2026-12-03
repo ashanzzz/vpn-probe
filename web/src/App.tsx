@@ -136,7 +136,7 @@ const MainShell: React.FC<{
   const handleRetestSingleNode = async (node: NodeProbeResult) => {
     const nodeName = node.name || node.id;
     try {
-      const resp = await api.probeBatch([node.original_url], node.is_self ?? true, false, true, 8, true);
+      const resp = await api.probeBatch([node.id || node.name || node.original_url], node.is_self ?? true, false, true, 8, true);
       if (resp.results && resp.results.length > 0) {
         const updated = resp.results[0];
         setSelectedReportNode(updated);
@@ -207,7 +207,7 @@ const MainShell: React.FC<{
   const allNodeNames = Object.values(statusMap).map((s) => s.config.name);
 
   return (
-    <div className="min-h-screen bg-[#f6f8fa] flex flex-col font-sans pb-12">
+    <div className="min-h-screen bg-[#f8fafc] flex flex-col font-sans pb-12 text-slate-900">
       <Header
         currentTab={currentTab}
         onTabChange={(t) => onTabChange(t)}

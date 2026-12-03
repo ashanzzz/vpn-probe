@@ -110,3 +110,22 @@ func TestVersionFromReleaseURL(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeUpdateScriptWithInit_SystemdAndZeroPort(t *testing.T) {
+	s := NativeUpdateScriptWithInit("1.14.6", "amd64", "systemd", 0)
+	for _, want := range []string{
+		`PORT="0"`,
+		`sing-box-${VERSION}-linux-${ARCH}-musl.tar.gz`,
+		"systemctl restart sing-box",
+		"systemctl is-active --quiet sing-box",
+		"ss -ltn",
+		"UPDATED_OK",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("systemd script missing %q\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "30021") {
+		t.Fatalf("script must not hardcode port 30021 when listenPort=0")
+	}
+}

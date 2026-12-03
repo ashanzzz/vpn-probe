@@ -36,21 +36,56 @@ func restartCommandFor(initSystem, service string) string {
 	return fmt.Sprintf("rc-service %s restart 2>/dev/null || systemctl restart %s 2>/dev/null", service, service)
 }
 
-// NativeUpdateScript 生成 native sing-box 的安全升级/修复脚本。
+func stopCommandFor(initSystem, service string) string {
+	if initSystem == "openrc" {
+		return fmt.Sprintf("rc-service %s stop", service)
+	}
+	if initSystem == "systemd" {
+		return fmt.Sprintf("systemctl stop %s", service)
+	}
+	return fmt.Sprintf("rc-service %s stop 2>/dev/null || systemctl stop %s 2>/dev/null", service, service)
+}
+
+func startCommandFor(initSystem, service string) string {
+	if initSystem == "openrc" {
+		return fmt.Sprintf("rc-service %s start", service)
+	}
+	if initSystem == "systemd" {
+		return fmt.Sprintf("systemctl start %s", service)
+	}
+	return fmt.Sprintf("rc-service %s start 2>/dev/null || systemctl start %s 2>/dev/null", service, service)
+}
+
+// NativeUpdateScript 生成 OpenRC (Alpine/musl) native sing-box 的安全升级/修复脚本。
+func NativeUpdateScript(version, arch string, listenPort int) string {
+	return NativeUpdateScriptWithInit(version, arch, "openrc", listenPort)
+}
+
+// NativeUpdateScriptWithInit 生成 native sing-box 的安全升级/修复脚本（支持 OpenRC 与 systemd）。
 //
 // 为什么不用 deb-install.sh / install.sh：官方脚本在 Debian/Ubuntu 上装的是
 // glibc 动态链接构建，Alpine(musl) 上内核直接报 "not found"，服务崩溃。
 // HKG-3 就是这么被搞挂的（ldd 指向 /lib64/ld-linux-x86-64.so.2）。
 //
 // 安全边界：
-//  1. 只下载 GitHub Release 的静态 tar.gz；
+//  1. 只下载 GitHub Release 的静态 tar.gz（优先 -musl，按需回退常规包）；
 //  2. 替换前跑 `version` 与 `check -c`，任何一步失败都不动现网二进制；
 //  3. 原子 mv 替换，失败自动回滚 .prev；
-//  4. 重启后用端口监听做真实健康校验，不信任退出码；
-//  5. 全程不读写 config.json 内容，绝不轮换 UUID / Reality 密钥。
-func NativeUpdateScript(version, arch string, listenPort int) string {
+//  4. 重启后用端口监听（或无入站端口时的服务存活状态）做真实健康校验，不信任退出码；
+//  5. 全程不读写/覆盖 /etc/sing-box/config.json 内容，绝不轮换 UUID / Reality 密钥。
+func NativeUpdateScriptWithInit(version, arch, initSystem string, listenPort int) string {
+	restartCmd := restartCommandFor(initSystem, "sing-box")
+	statusCheck := `(rc-service sing-box status 2>&1 | grep -qiE "started|active" || systemctl is-active --quiet sing-box 2>/dev/null)`
+	if initSystem == "openrc" {
+		statusCheck = `rc-service sing-box status 2>&1 | grep -qi "started"`
+	} else if initSystem == "systemd" {
+		statusCheck = `systemctl is-active --quiet sing-box 2>/dev/null`
+	}
 	return fmt.Sprintf(`set -e
 VERSION="%s"; ARCH="%s"; PORT="%d"
+if [ "$PORT" -le 0 ] 2>/dev/null && [ -f /etc/sing-box/config.json ]; then
+  PORT=$(grep -oE '"listen_port"[[:space:]]*:[[:space:]]*[0-9]+' /etc/sing-box/config.json 2>/dev/null | head -n1 | grep -oE '[0-9]+' || echo 0)
+fi
 TMP=$(mktemp -d /tmp/sbupd.XXXXXX) || exit 10
 cd "$TMP" || exit 10
 BASE="https://github.com/SagerNet/sing-box/releases/download/v${VERSION}"
@@ -67,14 +102,20 @@ NEW=$(find "$TMP" -type f -name sing-box | head -n1)
 cp -f /usr/local/bin/sing-box "$TMP/sing-box.prev" 2>/dev/null || true
 install -m 0755 "$NEW" /usr/local/bin/sing-box.new || exit 16
 mv -f /usr/local/bin/sing-box.new /usr/local/bin/sing-box || exit 16
-if ! rc-service sing-box restart >/dev/null 2>&1; then
+if ! %s >/dev/null 2>&1; then
   echo "SERVICE_RESTART_FAILED"
-  [ -f "$TMP/sing-box.prev" ] && mv -f "$TMP/sing-box.prev" /usr/local/bin/sing-box && rc-service sing-box restart >/dev/null 2>&1
+  [ -f "$TMP/sing-box.prev" ] && mv -f "$TMP/sing-box.prev" /usr/local/bin/sing-box && %s >/dev/null 2>&1
   exit 17
 fi
 i=0
 while [ $i -lt 15 ]; do
-  if netstat -ltn 2>/dev/null | grep -q ":%d "; then
+  if [ "$PORT" -gt 0 ] 2>/dev/null; then
+    if (ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | grep -qE "[:.]${PORT}([[:space:]]|$)"; then
+      /usr/local/bin/sing-box version 2>/dev/null | head -1
+      echo "UPDATED_OK"
+      exit 0
+    fi
+  elif %s; then
     /usr/local/bin/sing-box version 2>/dev/null | head -1
     echo "UPDATED_OK"
     exit 0
@@ -82,9 +123,9 @@ while [ $i -lt 15 ]; do
   i=$((i+1)); sleep 1
 done
 echo "PORT_NOT_LISTENING"
-[ -f "$TMP/sing-box.prev" ] && mv -f "$TMP/sing-box.prev" /usr/local/bin/sing-box && rc-service sing-box restart >/dev/null 2>&1
+[ -f "$TMP/sing-box.prev" ] && mv -f "$TMP/sing-box.prev" /usr/local/bin/sing-box && %s >/dev/null 2>&1
 exit 18
-`, version, arch, listenPort, listenPort)
+`, version, arch, listenPort, restartCmd, restartCmd, statusCheck, restartCmd)
 }
 
 // DetectRuntime 探测 init 系统、架构与发行版。
@@ -131,8 +172,8 @@ func (m *Manager) RepairSoftwareWithVersion(ctx context.Context, vpsID, version 
 	if err != nil {
 		return "", err
 	}
-	if rt.Init != "openrc" {
-		return "", fmt.Errorf("binary repair is implemented for OpenRC hosts, got init=%s", rt.Init)
+	if rt.Init != "openrc" && rt.Init != "systemd" {
+		return "", fmt.Errorf("binary repair requires OpenRC or systemd, got init=%s", rt.Init)
 	}
 
 	ver := strings.TrimSpace(version)
@@ -143,12 +184,12 @@ func (m *Manager) RepairSoftwareWithVersion(ctx context.Context, vpsID, version 
 		}
 		ver = resolved
 	}
-	port := 30021
+	port := 0
 	if len(info.ActivePorts) > 0 {
 		port = info.ActivePorts[0]
 	}
 
-	out, err := m.detector.RunSSH(inst, NativeUpdateScript(ver, rt.Arch, port))
+	out, err := m.detector.RunSSH(inst, NativeUpdateScriptWithInit(ver, rt.Arch, rt.Init, port))
 	if err != nil {
 		return out, fmt.Errorf("repair failed: %w", err)
 	}

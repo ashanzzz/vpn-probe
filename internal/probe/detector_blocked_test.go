@@ -3,7 +3,11 @@ package probe
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 	"vpn-probe/internal/model"
@@ -323,5 +327,181 @@ func TestMakeProxyHTTPClient_ContextPropagation(t *testing.T) {
 	_, doErr := client.Do(req)
 	if doErr == nil {
 		t.Errorf("expected error with cancelled context, got nil")
+	}
+}
+
+func TestCheckAbroadViaProxy_BlackholeAndRealAppBytes(t *testing.T) {
+	// 1. 启动本地 mock SOCKS5 代理（模拟 sing-box 延迟拨号特性）：
+	// 对客户端立即回发 SOCKS5 0x05 0x00 成功握手，然后尝试真实连接目标或黑洞。
+	// 若目标为黑洞 (192.0.2.1:9999)，模拟黑洞/超时不回发任何应用层字节，CheckAbroadViaProxy 必须判 false。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock socks5: %v", err)
+	}
+	defer ln.Close()
+
+	// 本地模拟一个真实的 TLS-like 响应服务与一个 SOCKS5-like 响应服务
+	realTLSLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen real tls echo: %v", err)
+	}
+	defer realTLSLn.Close()
+	go func() {
+		for {
+			c, err := realTLSLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 512)
+				n, _ := conn.Read(buf)
+				if n > 0 && buf[0] == 0x16 {
+					// 回发合法 TLS ServerHello 记录头 (0x16 0x03 0x03 ...)
+					_, _ = conn.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x05, 0x02, 0x00, 0x00, 0x01, 0x00})
+				}
+			}(c)
+		}
+	}()
+
+	realSocksLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen real socks echo: %v", err)
+	}
+	defer realSocksLn.Close()
+	go func() {
+		for {
+			c, err := realSocksLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 16)
+				n, _ := conn.Read(buf)
+				if n >= 2 && buf[0] == 0x05 {
+					_, _ = conn.Write([]byte{0x05, 0x00})
+				}
+			}(c)
+		}
+	}()
+
+	// Mock SOCKS5 proxy：无论目标是不是黑洞都先返回 SOCKS5 CONNECT 成功 (0x05 0x00)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				hdr := make([]byte, 262)
+				n, err := conn.Read(hdr)
+				if err != nil || n < 3 || hdr[0] != 0x05 {
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x00}) // no auth
+
+				req := make([]byte, 262)
+				rn, err := conn.Read(req)
+				if err != nil || rn < 7 || req[1] != 0x01 {
+					return
+				}
+				var targetHost string
+				var targetPort int
+				switch req[3] {
+				case 0x01: // IPv4
+					targetHost = net.IP(req[4:8]).String()
+					targetPort = int(req[8])<<8 | int(req[9])
+				case 0x03: // domain
+					dlen := int(req[4])
+					targetHost = string(req[5 : 5+dlen])
+					targetPort = int(req[5+dlen])<<8 | int(req[6+dlen])
+				default:
+					return
+				}
+				// 先按 sing-box 延迟拨号假象直接返回 SOCKS5 0x05 0x00 建连成功
+				_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+
+				// 黑洞地址 192.0.2.1:9999：只吃掉应用层字节但不回任何响应，模拟黑洞丢包/延迟拨号卡死
+				if targetHost == "192.0.2.1" && targetPort == 9999 {
+					drain := make([]byte, 512)
+					_, _ = conn.Read(drain)
+					time.Sleep(1500 * time.Millisecond)
+					return
+				}
+
+				upstream, err := net.DialTimeout("tcp", net.JoinHostPort(targetHost, fmt.Sprintf("%d", targetPort)), time.Second)
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				go io.Copy(upstream, conn)
+				io.Copy(conn, upstream)
+			}(c)
+		}
+	}()
+
+	// 负向单测 1：RFC 5737 黑洞地址 192.0.2.1:9999，即使代理返回 SOCKS5 0x05 0x00，因无真实应用层字节回包必须判 false
+	ok, _, err := CheckAbroadViaProxy(context.Background(), ln.Addr().String(), "192.0.2.1", 9999, 400*time.Millisecond)
+	if ok {
+		t.Fatalf("expected blackhole 192.0.2.1:9999 to be unreachable (false), got true")
+	}
+	if err == nil {
+		t.Fatalf("expected non-nil error for blackhole target")
+	}
+
+	// 正向单测 1：真实 TLS 目标有 ServerHello 回包，判 true
+	tlsHost, tlsPortStr, _ := net.SplitHostPort(realTLSLn.Addr().String())
+	tlsPort, _ := strconv.Atoi(tlsPortStr)
+	ok, rtt, err := CheckAbroadViaProxy(context.Background(), ln.Addr().String(), tlsHost, tlsPort, time.Second)
+	if !ok || err != nil {
+		t.Fatalf("expected real TLS upstream to succeed, got ok=%v err=%v", ok, err)
+	}
+	if rtt < 0 {
+		t.Fatalf("expected non-negative RTT, got %v", rtt)
+	}
+
+	// 正向单测 2：显式 socks5 目标协议有 0x05 0x00 回包，判 true
+	socksHost, socksPortStr, _ := net.SplitHostPort(realSocksLn.Addr().String())
+	socksPort, _ := strconv.Atoi(socksPortStr)
+	ok, _, err = CheckAbroadViaProxyWithProtocol(context.Background(), ln.Addr().String(), socksHost, socksPort, "socks5", time.Second)
+	if !ok || err != nil {
+		t.Fatalf("expected real SOCKS5 upstream to succeed, got ok=%v err=%v", ok, err)
+	}
+
+	// 协议感知单测 3：Shadowsocks 等不透明非 TLS 协议禁止盲发 TLS ClientHello 误报掉线
+	ok, _, err = CheckAbroadViaProxyWithProtocol(context.Background(), ln.Addr().String(), "127.0.0.1", 8388, "shadowsocks", time.Second)
+	if ok || !errors.Is(err, ErrUnsupportedAppProbeProtocol) {
+		t.Fatalf("expected ErrUnsupportedAppProbeProtocol for shadowsocks, got ok=%v err=%v", ok, err)
+	}
+
+	// 协议感知单测 4：非 TLS vless-ws 使用 HTTP HEAD 探测可识别真实 HTTP 响应
+	realHTTPLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen real http echo: %v", err)
+	}
+	defer realHTTPLn.Close()
+	go func() {
+		for {
+			c, err := realHTTPLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 256)
+				n, _ := conn.Read(buf)
+				if n >= 4 && string(buf[:4]) == "HEAD" {
+					_, _ = conn.Write([]byte("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"))
+				}
+			}(c)
+		}
+	}()
+	httpHost, httpPortStr, _ := net.SplitHostPort(realHTTPLn.Addr().String())
+	httpPort, _ := strconv.Atoi(httpPortStr)
+	ok, _, err = CheckAbroadViaProxyWithProtocol(context.Background(), ln.Addr().String(), httpHost, httpPort, "vless-ws", time.Second)
+	if !ok || err != nil {
+		t.Fatalf("expected plain HTTP/WS upstream to succeed, got ok=%v err=%v", ok, err)
 	}
 }

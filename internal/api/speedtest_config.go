@@ -72,6 +72,161 @@ func savePersistedSpeedtestConfig(cfg *config.Config, configPath, url10m, url30m
 	return true, yamlSaved, nil
 }
 
+type persistedSubstoreConfig struct {
+	URL                  string `json:"url"`
+	Username             string `json:"username"`
+	Password             string `json:"password"`
+	Token                string `json:"token"`
+	Enabled              bool   `json:"enabled"`
+	YamlSynced           bool   `json:"yaml_synced,omitempty"`
+	GroupSelfOnline      string `json:"group_self_online"`
+	GroupSelfOffline     string `json:"group_self_offline"`
+	GroupSelfOnlineChina string `json:"group_self_online_china"`
+	GroupSelfOnlineClean string `json:"group_self_online_clean"`
+	GroupExtOnlineClean  string `json:"group_ext_online_clean"`
+	GroupExtOnlineChina  string `json:"group_ext_online_china"`
+}
+
+func substorePersistPath() string {
+	if p := os.Getenv("VPN_PROBE_SUBSTORE_CONFIG"); strings.TrimSpace(p) != "" {
+		return p
+	}
+	return filepath.Join("data", "substore_config.json")
+}
+
+func loadPersistedSubstoreConfig() *persistedSubstoreConfig {
+	raw, err := os.ReadFile(substorePersistPath())
+	if err != nil {
+		return nil
+	}
+	var cfg persistedSubstoreConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil
+	}
+	cfg.URL = strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
+	return &cfg
+}
+
+// shouldApplyPersistedSubstore 决定在重载 config.yaml 时是否使用 substore_config.json 覆写。
+// 仅当 config.yaml 缺失，或上次 UI 写入未能落盘 YAML 且磁盘上的 config.yaml 未被人工改新时才生效。
+func shouldApplyPersistedSubstore(cfgPath string, persisted *persistedSubstoreConfig) bool {
+	if persisted == nil {
+		return false
+	}
+	targetPath := strings.TrimSpace(cfgPath)
+	if targetPath == "" {
+		targetPath = "config.yaml"
+	}
+	yamlStat, err := os.Stat(targetPath)
+	if err != nil {
+		return true
+	}
+	if persisted.YamlSynced {
+		return false
+	}
+	jsonStat, err := os.Stat(substorePersistPath())
+	if err != nil {
+		return false
+	}
+	return !yamlStat.ModTime().After(jsonStat.ModTime())
+}
+
+func applyPersistedSubstoreConfig(base *config.SubStoreConfig, persisted *persistedSubstoreConfig) *config.SubStoreConfig {
+	out := &config.SubStoreConfig{}
+	if base != nil {
+		*out = *base
+	}
+	if persisted == nil {
+		return out
+	}
+	if persisted.URL != "" {
+		out.URL = strings.TrimRight(strings.TrimSpace(persisted.URL), "/")
+	}
+	if persisted.Username != "" {
+		out.Username = persisted.Username
+	}
+	if persisted.Password != "" {
+		out.Password = persisted.Password
+	}
+	if persisted.Token != "" {
+		out.Token = persisted.Token
+	}
+	out.Enabled = persisted.Enabled
+	if persisted.GroupSelfOnline != "" {
+		out.GroupSelfOnline = persisted.GroupSelfOnline
+	}
+	if persisted.GroupSelfOffline != "" {
+		out.GroupSelfOffline = persisted.GroupSelfOffline
+	}
+	if persisted.GroupSelfOnlineChina != "" {
+		out.GroupSelfOnlineChina = persisted.GroupSelfOnlineChina
+	}
+	if persisted.GroupSelfOnlineClean != "" {
+		out.GroupSelfOnlineClean = persisted.GroupSelfOnlineClean
+	}
+	if persisted.GroupExtOnlineClean != "" {
+		out.GroupExtOnlineClean = persisted.GroupExtOnlineClean
+	}
+	if persisted.GroupExtOnlineChina != "" {
+		out.GroupExtOnlineChina = persisted.GroupExtOnlineChina
+	}
+	return out
+}
+
+func savePersistedSubstoreConfig(cfg *config.Config, configPath string, subCfg *config.SubStoreConfig) (bool, bool, string, error) {
+	if subCfg == nil {
+		return false, false, "", fmt.Errorf("substore config is nil")
+	}
+	jsonPath := substorePersistPath()
+	_ = os.MkdirAll(filepath.Dir(jsonPath), 0755)
+	persistStruct := persistedSubstoreConfig{
+		URL:                  strings.TrimRight(strings.TrimSpace(subCfg.URL), "/"),
+		Username:             subCfg.Username,
+		Password:             subCfg.Password,
+		Token:                subCfg.Token,
+		Enabled:              subCfg.Enabled,
+		YamlSynced:           false,
+		GroupSelfOnline:      subCfg.GroupSelfOnline,
+		GroupSelfOffline:     subCfg.GroupSelfOffline,
+		GroupSelfOnlineChina: subCfg.GroupSelfOnlineChina,
+		GroupSelfOnlineClean: subCfg.GroupSelfOnlineClean,
+		GroupExtOnlineClean:  subCfg.GroupExtOnlineClean,
+		GroupExtOnlineChina:  subCfg.GroupExtOnlineChina,
+	}
+	payload, err := json.MarshalIndent(persistStruct, "", "  ")
+	if err != nil {
+		return false, false, "", err
+	}
+	if err := os.WriteFile(jsonPath, payload, 0600); err != nil {
+		return false, false, "", fmt.Errorf("write %s: %w", jsonPath, err)
+	}
+
+	yamlSaved := false
+	var yamlWarning string
+	targetPath := strings.TrimSpace(configPath)
+	if targetPath == "" {
+		targetPath = "config.yaml"
+	}
+	if cfg != nil {
+		cfg.SubStore = *subCfg
+		if _, statErr := os.Stat(targetPath); statErr == nil {
+			if saveErr := config.SaveConfig(targetPath, cfg); saveErr == nil {
+				yamlSaved = true
+				persistStruct.YamlSynced = true
+				if updatedPayload, mErr := json.MarshalIndent(persistStruct, "", "  "); mErr == nil {
+					_ = os.WriteFile(jsonPath, updatedPayload, 0600)
+				}
+			} else {
+				yamlWarning = saveErr.Error()
+				customlog.Warnf("[SUBSTORE] config.yaml save skipped (%v), persisted in %s", saveErr, jsonPath)
+			}
+		} else {
+			yamlWarning = statErr.Error()
+		}
+	}
+	return true, yamlSaved, yamlWarning, nil
+}
+
 func (s *APIServer) handleSaveSpeedtestConfig(c *fiber.Ctx) error {
 	var req struct {
 		SelfHostedURL10M string `json:"self_hosted_url_10m"`
@@ -131,7 +286,15 @@ func (s *APIServer) handleSaveSpeedtestConfig(c *fiber.Ctx) error {
 	}
 
 	speedtest.SetSelfHostedSpeedURLsExact(u10, u30)
-	jsonSaved, yamlSaved, saveErr := savePersistedSpeedtestConfig(s.cfg, s.configPath, u10, u30)
+	s.configMu.Lock()
+	if s.cfg != nil {
+		s.cfg.SpeedTest.SelfHostedURL10M = strings.TrimSpace(u10)
+		s.cfg.SpeedTest.SelfHostedURL30M = strings.TrimSpace(u30)
+	}
+	cfgSnapshot := s.cfg.Clone()
+	cfgPath := s.configPath
+	s.configMu.Unlock()
+	jsonSaved, yamlSaved, saveErr := savePersistedSpeedtestConfig(cfgSnapshot, cfgPath, u10, u30)
 	if saveErr != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"status":  "error",
@@ -223,8 +386,10 @@ func (s *APIServer) handleGetRecentLogs(c *fiber.Ctx) error {
 	logPath := filepath.Join("data", "vpn-probe.log")
 	if source == "audit" {
 		logPath = filepath.Join("data", "audit.log")
-	} else if s.cfg != nil && strings.TrimSpace(s.cfg.Logging.FilePath) != "" {
-		logPath = s.cfg.Logging.FilePath
+	} else if s != nil {
+		if cfg := s.getConfig(); cfg != nil && strings.TrimSpace(cfg.Logging.FilePath) != "" {
+			logPath = cfg.Logging.FilePath
+		}
 	}
 
 	raw, err := os.ReadFile(logPath)
@@ -233,6 +398,7 @@ func (s *APIServer) handleGetRecentLogs(c *fiber.Ctx) error {
 			"status": "ok",
 			"source": source,
 			"path":   logPath,
+			"total":  0,
 			"lines":  []string{},
 		})
 	}

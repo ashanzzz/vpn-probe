@@ -1,6 +1,8 @@
 package monitor
 
 import (
+	"math"
+	"sort"
 	"time"
 
 	"vpn-probe/internal/config"
@@ -77,6 +79,20 @@ func resolveRateParams(cfg *config.Config) rateParams {
 	if oc.EngineFreezeRatio > 0 {
 		p.EngineFreezeRatio = oc.EngineFreezeRatio
 	}
+	slotsTotal := int(p.Window / p.SlotWidth)
+	if slotsTotal < 1 {
+		slotsTotal = 1
+	}
+	if p.MinSlots > slotsTotal {
+		scaled := int(math.Ceil(float64(slotsTotal) * p.MinCoverage))
+		if scaled < 1 {
+			scaled = 1
+		}
+		if scaled > slotsTotal {
+			scaled = slotsTotal
+		}
+		p.MinSlots = scaled
+	}
 	return p
 }
 
@@ -110,9 +126,15 @@ func isEngineErrorSample(r *model.NodeProbeResult) bool {
 }
 
 // ComputeOfflineRate 时间槽口径计算单节点离线率快照。
-// samples 须为同一节点的样本（任意顺序）；每槽取最后裁决；引擎错误槽不计入分子分母。
+// samples 须为同一节点的样本（任意顺序）；采用抗边界抖动分槽（邻槽空且间距 >= SlotWidth/2 时自动归位），
+// 同槽突发复测取最后裁决；引擎错误槽不计入分子分母。
 func ComputeOfflineRate(samples []*model.NodeProbeResult, now time.Time, p rateParams) model.OfflineRateSnapshot {
+	if p.SlotWidth <= 0 {
+		p.SlotWidth = 2 * time.Minute
+	}
 	windowStart := now.Add(-p.Window)
+	minAllowed := windowStart.Truncate(time.Second)
+	maxAllowed := now.Add(time.Second)
 	slotsTotal := int(p.Window / p.SlotWidth)
 	if slotsTotal <= 0 {
 		slotsTotal = 1
@@ -129,22 +151,63 @@ func ComputeOfflineRate(samples []*model.NodeProbeResult, now time.Time, p rateP
 		latency   int
 		testedAt  time.Time
 	}
-	slots := make(map[int]slotVerdict)
+
+	inWindow := make([]*model.NodeProbeResult, 0, len(samples))
 	var last *model.NodeProbeResult
 	for _, r := range samples {
-		if r == nil || r.TestedAt.Before(windowStart) || r.TestedAt.After(now) {
+		if r == nil || r.TestedAt.Before(minAllowed) || r.TestedAt.After(maxAllowed) {
 			continue
 		}
-		idx := int(r.TestedAt.Sub(windowStart) / p.SlotWidth)
-		if idx >= slotsTotal {
-			idx = slotsTotal - 1
-		}
-		cur, ok := slots[idx]
-		if !ok || !r.TestedAt.Before(cur.testedAt) {
-			slots[idx] = slotVerdict{online: r.Online, engineErr: isEngineErrorSample(r), latency: r.LatencyMs, testedAt: r.TestedAt}
-		}
+		inWindow = append(inWindow, r)
 		if last == nil || r.TestedAt.After(last.TestedAt) {
 			last = r
+		}
+	}
+	sort.Slice(inWindow, func(i, j int) bool {
+		return inWindow[i].TestedAt.Before(inWindow[j].TestedAt)
+	})
+
+	slots := make(map[int]slotVerdict)
+	for _, r := range inWindow {
+		idx := 0
+		if r.TestedAt.After(windowStart) {
+			idx = int(r.TestedAt.Sub(windowStart) / p.SlotWidth)
+		}
+		if idx < 0 {
+			idx = 0
+		} else if idx >= slotsTotal {
+			idx = slotsTotal - 1
+		}
+		verdict := slotVerdict{online: r.Online, engineErr: isEngineErrorSample(r), latency: r.LatencyMs, testedAt: r.TestedAt}
+		cur, ok := slots[idx]
+		if !ok {
+			slots[idx] = verdict
+			continue
+		}
+		// 两个巡检周期若因执行耗时轻微抖动越过固定槽边，自动归位到紧邻空槽，避免样本吞并掉入 insufficient_data
+		if r.TestedAt.Sub(cur.testedAt) >= p.SlotWidth/2 {
+			if idx > 0 {
+				if _, leftBusy := slots[idx-1]; !leftBusy {
+					prevSlotStart := windowStart.Add(time.Duration(idx-1) * p.SlotWidth)
+					if cur.testedAt.Sub(prevSlotStart) < p.SlotWidth+p.SlotWidth/2 {
+						slots[idx-1] = cur
+						slots[idx] = verdict
+						continue
+					}
+				}
+			}
+			if idx+1 < slotsTotal {
+				if _, rightBusy := slots[idx+1]; !rightBusy {
+					curSlotStart := windowStart.Add(time.Duration(idx) * p.SlotWidth)
+					if r.TestedAt.Sub(curSlotStart) >= p.SlotWidth/2 {
+						slots[idx+1] = verdict
+						continue
+					}
+				}
+			}
+		}
+		if !r.TestedAt.Before(cur.testedAt) {
+			slots[idx] = verdict
 		}
 	}
 	// 按槽序统计有效槽与末尾连续在线
@@ -214,16 +277,17 @@ func newRateMachine(state model.GroupRuleState, published bool, slotsInState, ob
 // Evaluate 按一轮快照推进状态机，返回是否发生状态变更及触发原因。
 func (m *rateMachine) Evaluate(snap model.OfflineRateSnapshot, p rateParams, now time.Time) (bool, string) {
 	prev := m.State
-	m.SlotsInState++
 
 	if !snap.Sufficient {
 		if m.State != model.RuleStateInsufficientData {
+			// 进入数据不足态时保留 SlotsInState 与 RemovedAt，防止抖动反复清零冷却计时
 			m.State = model.RuleStateInsufficientData
-			m.SlotsInState = 0
 			return true, model.ChangeReasonInsufficientData
 		}
 		return false, ""
 	}
+
+	m.SlotsInState++
 
 	// 数据恢复充足时，先按进入不足前的发布资格归位再评估
 	effective := m.State
@@ -257,7 +321,9 @@ func (m *rateMachine) Evaluate(snap model.OfflineRateSnapshot, p rateParams, now
 			return true, model.ChangeReasonRateRestore
 		}
 	case model.RuleStateRemoved:
-		if m.SlotsInState >= p.MinRemovedSlots && rate <= p.RestoreThreshold && snap.ConsecutiveOnline >= p.RestoreConsecutiveOnline {
+		removedReady := m.SlotsInState >= p.MinRemovedSlots ||
+			(m.RemovedAt != nil && p.SlotWidth > 0 && now.Sub(*m.RemovedAt) >= time.Duration(p.MinRemovedSlots)*p.SlotWidth)
+		if removedReady && rate <= p.RestoreThreshold && snap.ConsecutiveOnline >= p.RestoreConsecutiveOnline {
 			m.transition(model.RuleStateRecovering, now)
 			return true, model.ChangeReasonRateRestore
 		}

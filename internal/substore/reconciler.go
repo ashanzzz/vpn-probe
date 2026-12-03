@@ -325,11 +325,8 @@ func (c *Client) UpdateFile(ctx context.Context, name string, payload map[string
 	return nil
 }
 
-// isExternalAirport 检查订阅名是否属于外部商业机场 (动态匹配配置的外部源或默认蜂窝云)
+// isExternalAirport 检查订阅名是否属于外部商业机场 (仅匹配动态配置的外部源)
 func (c *Client) isExternalAirport(subName string, extSet map[string]bool) bool {
-	if subName == "蜂窝云" {
-		return true
-	}
 	if extSet != nil {
 		return extSet[subName]
 	}
@@ -407,8 +404,7 @@ func (c *Client) AuditTopology(ctx context.Context) (*TopologyAudit, error) {
 	}
 
 	extSources := c.GetExternalSources()
-	extSet := make(map[string]bool, len(extSources)+1)
-	extSet["蜂窝云"] = true
+	extSet := make(map[string]bool, len(extSources))
 	for _, ext := range extSources {
 		extSet[ext] = true
 	}
@@ -452,7 +448,7 @@ func (c *Client) AuditTopology(ctx context.Context) (*TopologyAudit, error) {
 				audit.Discrepancies = append(audit.Discrepancies, msg)
 				audit.RecommendedFixes = append(audit.RecommendedFixes, fmt.Sprintf("从 '%s' 中剔除所有家宽分组，仅保留 [\"ashan-transit\", 外部机场]", qColName))
 			}
-			if !hasTransit || !hasAirport {
+			if !hasTransit || (len(extSources) > 0 && !hasAirport) {
 				audit.Healthy = false
 				msg := fmt.Sprintf("集合 '%s' 缺少骨干专线或外部机场订阅，未达成双轨融合", qColName)
 				audit.Discrepancies = append(audit.Discrepancies, msg)
@@ -474,7 +470,7 @@ func (c *Client) AuditTopology(ctx context.Context) (*TopologyAudit, error) {
 					hasResi = true
 				}
 			}
-			if !hasAirport {
+			if len(extSources) > 0 && !hasAirport {
 				audit.Healthy = false
 				msg := fmt.Sprintf("集合 '%s' (全量全家桶) 缺少外部机场订阅，未达到外部连接+自建连接的全家桶标准", aColName)
 				audit.Discrepancies = append(audit.Discrepancies, msg)
@@ -651,8 +647,7 @@ func (c *Client) ReconcileTopology(ctx context.Context) (*TopologyAudit, error) 
 	}
 
 	extSources := c.GetExternalSources()
-	extSet := make(map[string]bool, len(extSources)+1)
-	extSet["蜂窝云"] = true
+	extSet := make(map[string]bool, len(extSources))
 	for _, ext := range extSources {
 		extSet[ext] = true
 	}
@@ -698,12 +693,8 @@ func (c *Client) ReconcileTopology(ctx context.Context) (*TopologyAudit, error) 
 					hasAirport = true
 				}
 			}
-			if hasResi || !hasTransit || !hasAirport {
-				exts := c.GetExternalSources()
-				if len(exts) == 0 {
-					exts = []string{"蜂窝云"}
-				}
-				cleanQSubs := append([]string{"ashan-transit"}, exts...)
+			if hasResi || !hasTransit || (len(extSources) > 0 && !hasAirport) {
+				cleanQSubs := append([]string{"ashan-transit"}, extSources...)
 				payload := map[string]any{
 					"name":                  qColName,
 					"displayName":           "Q 高速骨干轻量组 (外部+自建骨干专线)",
@@ -719,11 +710,7 @@ func (c *Client) ReconcileTopology(ctx context.Context) (*TopologyAudit, error) 
 		}
 	}
 	if !hasQCol {
-		exts := c.GetExternalSources()
-		if len(exts) == 0 {
-			exts = []string{"蜂窝云"}
-		}
-		cleanQSubs := append([]string{"ashan-transit"}, exts...)
+		cleanQSubs := append([]string{"ashan-transit"}, extSources...)
 		payload := map[string]any{
 			"name":                  "col-q",
 			"displayName":           "Q 高速骨干轻量组 (外部+自建骨干专线)",
@@ -753,12 +740,8 @@ func (c *Client) ReconcileTopology(ctx context.Context) (*TopologyAudit, error) 
 					hasResi = true
 				}
 			}
-			if !hasAirport || !hasResi {
-				exts := c.GetExternalSources()
-				if len(exts) == 0 {
-					exts = []string{"蜂窝云"}
-				}
-				fullSubs := append([]string{"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other", "ashan-china-leak"}, exts...)
+			if (len(extSources) > 0 && !hasAirport) || !hasResi {
+				fullSubs := append([]string{"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other", "ashan-china-leak"}, extSources...)
 				payload := map[string]any{
 					"name":                  aColName,
 					"displayName":           "Ashan 全量全家桶 (外部+自建全景)",
@@ -774,11 +757,7 @@ func (c *Client) ReconcileTopology(ctx context.Context) (*TopologyAudit, error) 
 		}
 	}
 	if !hasAshanCol {
-		exts := c.GetExternalSources()
-		if len(exts) == 0 {
-			exts = []string{"蜂窝云"}
-		}
-		fullSubs := append([]string{"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other", "ashan-china-leak"}, exts...)
+		fullSubs := append([]string{"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other", "ashan-china-leak"}, extSources...)
 		payload := map[string]any{
 			"name":                  "col-ashan",
 			"displayName":           "Ashan 全量全家桶 (外部+自建全景)",
@@ -1061,7 +1040,7 @@ func (c *Client) DeleteItem(ctx context.Context, itemType, name string) error {
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(resp.Body)
 		if isSubStoreNotFound(resp.StatusCode, body) {
-			logger.Sync("[SUBSTORE] 🗑️ %s '%s' already absent from SubStore (idempotent)", itemType, name)
+			logger.Sync("[SUBSTORE] %s '%s' already absent from SubStore (idempotent)", itemType, name)
 			return nil
 		}
 		return fmt.Errorf("status %d: %s", resp.StatusCode, string(body))
@@ -1137,7 +1116,7 @@ func (c *Client) setAuth(req *http.Request) {
 		req.Header.Set("x-api-key", cfg.Token)
 	} else if cfg.Username != "" {
 		password := cfg.Password
-		// 当显式密码为空但配置了 URL 路径 Token (例如 /Woo@@@204317) 时，自动回落为 Basic Auth 密码，
+		// 当显式密码为空但配置了 URL 路径 Token (例如 /secret-path) 时，自动回落为 Basic Auth 密码，
 		// 同时设置 x-api-key，确保反向代理 HTTP Basic Auth 与 Sub-Store 后端鉴权双双通过
 		if password == "" && cfg.URL != "" {
 			if u, err := url.Parse(cfg.URL); err == nil && u.Path != "" && u.Path != "/" {

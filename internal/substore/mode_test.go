@@ -2,6 +2,7 @@ package substore
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -120,9 +121,9 @@ func TestDynamicExternalSourcesAndModes(t *testing.T) {
 		t.Fatalf("expected ['AirportA', 'AirportB'], got %v", sources)
 	}
 
-	// 3. 测试 ModeSelfOnly: 仅自建纯净 4 组订阅，零外部机场，零送中
+	// 3. 测试 ModeSelfOnly: 仅自建纯净 5 组订阅，零外部机场
 	selfSubs := client.GetModeSubscriptions(ModeSelfOnly)
-	expectedSelf := []string{"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other"}
+	expectedSelf := append([]string(nil), DefaultSelfSubscriptions...)
 	if len(selfSubs) != len(expectedSelf) {
 		t.Fatalf("expected %v, got %v", expectedSelf, selfSubs)
 	}
@@ -138,10 +139,10 @@ func TestDynamicExternalSourcesAndModes(t *testing.T) {
 		t.Fatalf("expected ['AirportA', 'AirportB'], got %v", extSubs)
 	}
 
-	// 5. 测试 ModeExternalAndSelf: 外部机场 + 自建 4 组
+	// 5. 测试 ModeExternalAndSelf: 外部机场 + 自建 5 组
 	allSubs := client.GetModeSubscriptions(ModeExternalAndSelf)
-	if len(allSubs) != 6 {
-		t.Fatalf("expected 6 subs in external+self, got %d: %v", len(allSubs), allSubs)
+	if len(allSubs) != 2+len(DefaultSelfSubscriptions) {
+		t.Fatalf("expected %d subs in external+self, got %d: %v", 2+len(DefaultSelfSubscriptions), len(allSubs), allSubs)
 	}
 	// 验证绝对不能含有废弃的 ashan's vps 或递归的 Q
 	for _, s := range allSubs {
@@ -203,16 +204,20 @@ func TestUpsertAndDeleteExternalSource(t *testing.T) {
 }
 
 func TestCleanupDeadSocks_PathEscapeAndAtomicWrite(t *testing.T) {
+	t.Setenv("VPN_PROBE_SNAPSHOT_DIR", t.TempDir())
 	var requestedPath string
+	var patchedBody string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == "GET" && r.URL.Path == "/api/subs" {
 			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`{"status":"success","data":[{"name":"test sub with spaces","content":"socks5://1.2.3.4:1080\nvless://user@5.6.7.8:443"}]}`))
+			w.Write([]byte(`{"status":"success","data":[{"name":"test sub with spaces","content":"socks5://198.51.100.1:1080#dead\nsocks5://198.51.100.2:1080#alive\nvless://user@198.51.100.3:443#vless-keep"}]}`))
 			return
 		}
 		if r.Method == "PATCH" {
 			requestedPath = r.RequestURI
+			raw, _ := io.ReadAll(r.Body)
+			patchedBody = string(raw)
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(`{"status":"success"}`))
 			return
@@ -225,13 +230,19 @@ func TestCleanupDeadSocks_PathEscapeAndAtomicWrite(t *testing.T) {
 		Enabled: true,
 		URL:     server.URL,
 	})
+	client.SetSocksLivenessChecker(func(ctx context.Context, link string) (bool, error) {
+		return strings.Contains(link, "#alive"), nil
+	})
 
 	res, err := client.CleanupDeadSocks(context.Background(), "test sub with spaces")
 	if err != nil {
 		t.Fatalf("CleanupDeadSocks failed: %v", err)
 	}
-	if res.RemovedCount != 1 || res.RemainingCount != 1 {
-		t.Errorf("expected 1 removed and 1 remaining, got %+v", res)
+	if res.RemovedCount != 1 || res.RemainingCount != 2 {
+		t.Errorf("expected 1 removed and 2 remaining, got %+v", res)
+	}
+	if !strings.Contains(patchedBody, "198.51.100.2:1080#alive") || !strings.Contains(patchedBody, "vless-keep") || strings.Contains(patchedBody, "198.51.100.1:1080#dead") {
+		t.Errorf("unexpected patched content: %s", patchedBody)
 	}
 	if !strings.Contains(requestedPath, "test%20sub%20with%20spaces") {
 		t.Errorf("expected URL path to be escaped with test%%20sub%%20with%%20spaces, got %s", requestedPath)

@@ -64,7 +64,8 @@ func fingerprintMembers(members map[string][]string) string {
 // 链式名单本来就在每次发布时按当时的真实探测结果重建，不需要靠指纹驱动。
 func (s *APIServer) collectPolicyMembers() map[string][]string {
 	members := map[string][]string{}
-	if s.orchestrator == nil {
+	orch := s.getOrchestrator()
+	if orch == nil {
 		return members
 	}
 	for _, profile := range []string{"ashan", "q", "business"} {
@@ -77,7 +78,7 @@ func (s *APIServer) collectPolicyMembers() map[string][]string {
 				continue
 			}
 			names := make([]string, 0, 8)
-			for _, a := range s.orchestrator.EvaluateGroupAtoms(g.Filter) {
+			for _, a := range orch.EvaluateGroupAtoms(g.Filter) {
 				if strings.TrimSpace(a.Name) == "" || a.Kind == "chain" {
 					continue
 				}
@@ -123,33 +124,74 @@ func shortFP(fp string) string {
 // （链式原子随家宽探完才出现），逐轮入队会造成发布风暴，还可能把「全是待巡检」的
 // 空名单写进订阅。因此要求同一指纹连续稳定 minStableFor 秒、且当前没有在途作业才入队。
 func (s *APIServer) startPolicyAutoSync() {
-	if s.policyPublisher == nil {
+	if s.policyPublisher == nil || s.policyStop == nil {
 		return
 	}
+	select {
+	case <-s.policyStop:
+		return
+	default:
+	}
+	done := make(chan struct{})
+	s.policyDone = done
 	go func() {
+		defer close(done)
 		s.checkPolicyDrift("startup")
 		tk := time.NewTicker(policyAutoSyncInterval)
 		defer tk.Stop()
-		for range tk.C {
-			s.checkPolicyDrift("ticker")
+		for {
+			select {
+			case <-s.policyStop:
+				return
+			case <-tk.C:
+				s.checkPolicyDrift("ticker")
+			}
 		}
 	}()
+}
+
+func (s *APIServer) stopPolicyAutoSync() {
+	if s == nil {
+		return
+	}
+	s.policyStopOnce.Do(func() {
+		if s.policyStop != nil {
+			close(s.policyStop)
+		}
+	})
+	if s.policyDone != nil {
+		<-s.policyDone
+	}
 }
 
 const minStableFor = 120 * time.Second
 
 // checkPolicyDrift 计算当前指纹；只有「与已发布不同、且连续稳定 minStableFor、且无在途作业」才入队。
 func (s *APIServer) checkPolicyDrift(reason string) {
-	if s.policyPublisher == nil || s.orchestrator == nil {
+	if s.policyPublisher == nil || s.getOrchestrator() == nil || !s.isSubStoreEnabled() {
 		return
+	}
+	if s.policyStop != nil {
+		select {
+		case <-s.policyStop:
+			return
+		default:
+		}
 	}
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
-
-	fp := fingerprintMembers(s.collectPolicyMembers())
-	if fp == "" {
+	if !s.isSubStoreEnabled() {
 		return
 	}
+	if s.policyStop != nil {
+		select {
+		case <-s.policyStop:
+			return
+		default:
+		}
+	}
+
+	fp := fingerprintMembers(s.collectPolicyMembers())
 	st := s.loadPolicyState()
 	if fp == st.Published {
 		s.policyPendingFP, s.policyPendingSince = "", time.Time{}

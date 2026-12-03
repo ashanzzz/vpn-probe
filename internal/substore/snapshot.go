@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -33,17 +34,28 @@ type SnapshotMeta struct {
 
 // SnapshotManager 快照烘焙与极速分发管理器 (彻底解决 Sub-Store 即时计算 300% CPU 风暴)
 type SnapshotManager struct {
-	mu         sync.RWMutex
-	client     *Client
-	httpClient *http.Client
-	storageDir string
-	cache      map[string][]byte
-	metas      map[string]*SnapshotMeta
-	isWarming  map[string]bool
-	asyncMu    sync.Mutex
-	asyncQueue map[string]bool
-	stopChan   chan struct{}
-	stopOnce   sync.Once
+	mu          sync.RWMutex
+	client      *Client
+	httpClient  *http.Client
+	storageDir  string
+	cache       map[string][]byte
+	metas       map[string]*SnapshotMeta
+	isWarming   map[string]bool
+	asyncMu     sync.Mutex
+	asyncQueue  map[string]bool
+	stopChan    chan struct{}
+	stopOnce    sync.Once
+	wg          sync.WaitGroup
+	autoEnabled atomic.Bool
+	autoOnce    sync.Once
+}
+
+// ValidateSnapshotFileName 校验快照文件名，防止路径穿越与非法路径分隔符。
+func ValidateSnapshotFileName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "..") || strings.ContainsAny(name, "/\\") {
+		return fmt.Errorf("invalid snapshot file name: %q", name)
+	}
+	return nil
 }
 
 // NewSnapshotManager 创建快照管理器
@@ -70,10 +82,22 @@ func NewSnapshotManager(client *Client, storageDir string) *SnapshotManager {
 		asyncQueue: make(map[string]bool),
 		stopChan:   make(chan struct{}),
 	}
+	sm.autoEnabled.Store(true)
 
 	// 启动时自动从磁盘加载已有快照，实现秒级冷启动保底
 	sm.loadFromDisk()
 	return sm
+}
+
+// SetAutoWarmupEnabled 动态启停自动预烘焙任务（支持运行时热切换 SubStore 开关）。
+func (sm *SnapshotManager) SetAutoWarmupEnabled(enabled bool, interval time.Duration, fileNames []string) {
+	if sm == nil {
+		return
+	}
+	sm.autoEnabled.Store(enabled)
+	if enabled {
+		sm.StartAutoWarmup(interval, fileNames)
+	}
 }
 
 // SetHTTPClient 注入自定义 HTTP 客户端 (便于单测与超时控制)
@@ -139,6 +163,9 @@ func (sm *SnapshotManager) loadFromDisk() {
 
 // GetSnapshot 获取指定文件的最新快照内容与元数据 (毫秒级响应，零 Node.js 负载)
 func (sm *SnapshotManager) GetSnapshot(name string) ([]byte, *SnapshotMeta, bool) {
+	if err := ValidateSnapshotFileName(name); err != nil {
+		return nil, nil, false
+	}
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 
@@ -147,7 +174,11 @@ func (sm *SnapshotManager) GetSnapshot(name string) ([]byte, *SnapshotMeta, bool
 		return nil, nil, false
 	}
 	meta := sm.metas[name]
-	return data, meta, true
+	if meta == nil {
+		return data, nil, true
+	}
+	metaCopy := *meta
+	return data, &metaCopy, true
 }
 
 // GetMetas 获取所有订阅快照的当前元数据状态
@@ -166,7 +197,7 @@ func (sm *SnapshotManager) GetMetas() map[string]*SnapshotMeta {
 // Remove 删除指定快照的内存缓存与磁盘文件。
 // 用于自定义分组被删除后清理残留条目，避免它继续出现在 /api/sub/snapshot/status 中。
 func (sm *SnapshotManager) Remove(fileName string) {
-	if sm == nil || fileName == "" {
+	if sm == nil || ValidateSnapshotFileName(fileName) != nil {
 		return
 	}
 
@@ -186,6 +217,9 @@ func (sm *SnapshotManager) Remove(fileName string) {
 
 // WarmupOne 针对单个文件执行后台烘焙与快照固化
 func (sm *SnapshotManager) WarmupOne(ctx context.Context, fileName string) (*SnapshotMeta, error) {
+	if err := ValidateSnapshotFileName(fileName); err != nil {
+		return nil, err
+	}
 	sm.mu.Lock()
 	if sm.isWarming[fileName] {
 		sm.mu.Unlock()
@@ -314,9 +348,21 @@ func (sm *SnapshotManager) makeWarmupContext(timeout time.Duration) (context.Con
 
 // TriggerAsyncWarmup 异步触发一次预烘焙（带去重防抖与防协程堆积控制）
 func (sm *SnapshotManager) TriggerAsyncWarmup(fileNames []string) {
+	if !sm.autoEnabled.Load() {
+		return
+	}
+	select {
+	case <-sm.stopChan:
+		return
+	default:
+	}
+
 	sm.asyncMu.Lock()
 	var newTargets []string
 	for _, fn := range fileNames {
+		if ValidateSnapshotFileName(fn) != nil {
+			continue
+		}
 		if !sm.asyncQueue[fn] {
 			sm.asyncQueue[fn] = true
 			newTargets = append(newTargets, fn)
@@ -328,7 +374,9 @@ func (sm *SnapshotManager) TriggerAsyncWarmup(fileNames []string) {
 		return
 	}
 
+	sm.wg.Add(1)
 	go func(targets []string) {
+		defer sm.wg.Done()
 		defer func() {
 			sm.asyncMu.Lock()
 			for _, t := range targets {
@@ -337,51 +385,69 @@ func (sm *SnapshotManager) TriggerAsyncWarmup(fileNames []string) {
 			sm.asyncMu.Unlock()
 		}()
 
+		if !sm.autoEnabled.Load() {
+			return
+		}
 		ctx, cancel := sm.makeWarmupContext(5 * time.Minute)
 		defer cancel()
 		sm.Warmup(ctx, targets)
 	}(newTargets)
 }
 
-// StartAutoWarmup 启动后台常驻定时烘焙 Worker
+// StartAutoWarmup 启动后台常驻定时烘焙 Worker（幂等：仅启动一次，受 autoEnabled 控制）
 func (sm *SnapshotManager) StartAutoWarmup(interval time.Duration, fileNames []string) {
 	if interval < 1*time.Minute {
 		interval = 10 * time.Minute
 	}
-	go func() {
-		logger.Infof("[SNAPSHOT-WORKER] Auto-warmup worker started (interval: %v, targets: %v)", interval, fileNames)
-		// 启动后 5 秒立即执行初次预烘焙
-		select {
-		case <-time.After(5 * time.Second):
-			ctx, cancel := sm.makeWarmupContext(5 * time.Minute)
-			sm.Warmup(ctx, fileNames)
-			cancel()
-		case <-sm.stopChan:
-			return
-		}
-
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-
-		for {
+	sm.autoEnabled.Store(true)
+	select {
+	case <-sm.stopChan:
+		return
+	default:
+	}
+	sm.autoOnce.Do(func() {
+		sm.wg.Add(1)
+		go func() {
+			defer sm.wg.Done()
+			logger.Infof("[SNAPSHOT-WORKER] Auto-warmup worker started (interval: %v, targets: %v)", interval, fileNames)
+			// 启动后 5 秒立即执行初次预烘焙
 			select {
-			case <-ticker.C:
-				ctx, cancel := sm.makeWarmupContext(5 * time.Minute)
-				sm.Warmup(ctx, fileNames)
-				cancel()
+			case <-time.After(5 * time.Second):
+				if sm.autoEnabled.Load() {
+					ctx, cancel := sm.makeWarmupContext(5 * time.Minute)
+					sm.Warmup(ctx, fileNames)
+					cancel()
+				}
 			case <-sm.stopChan:
-				logger.Infof("[SNAPSHOT-WORKER] Auto-warmup worker stopped.")
 				return
 			}
-		}
-	}()
+
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+
+			for {
+				select {
+				case <-ticker.C:
+					if sm.autoEnabled.Load() {
+						ctx, cancel := sm.makeWarmupContext(5 * time.Minute)
+						sm.Warmup(ctx, fileNames)
+						cancel()
+					}
+				case <-sm.stopChan:
+					logger.Infof("[SNAPSHOT-WORKER] Auto-warmup worker stopped.")
+					return
+				}
+			}
+		}()
+	})
 }
 
-// Stop 停止后台任务 (并发幂等安全，可多次调用绝不 panic)
+// Stop 停止后台任务 (并发幂等安全，可多次调用绝不 panic，并等待在途烘焙退出)
 func (sm *SnapshotManager) Stop() {
 	sm.stopOnce.Do(func() {
 		close(sm.stopChan)
 	})
+	sm.wg.Wait()
 }
 
 // fetchRenderedYAML 向 Sub-Store 源站拉取渲染后的真实 YAML 文本 (带直连与多域名自动重试)
@@ -404,7 +470,7 @@ func (sm *SnapshotManager) fetchRenderedYAML(ctx context.Context, fileName strin
 		if fallbackURL != "" {
 			hasDirect := false
 			for _, u := range urlsToTry {
-				if strings.Contains(u, "156.231.113.91") || strings.EqualFold(u, fallbackURL) {
+				if strings.EqualFold(u, fallbackURL) {
 					hasDirect = true
 					break
 				}

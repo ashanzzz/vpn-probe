@@ -91,9 +91,9 @@ func runServer(args []string) {
 	bin := probe.ResolveSingboxBinary(cfg.Probe.SingboxBin)
 	checkCmd := exec.Command(bin, "version")
 	if out, err := checkCmd.Output(); err != nil {
-		logger.Warnf("⚠️  [ENGINE PRE-CHECK] sing-box binary '%s' execution test failed: %v. Probes will report probe_engine_error until installed.", bin, err)
+		logger.Warnf("[WARN] [ENGINE PRE-CHECK] sing-box binary '%s' execution test failed: %v. Probes will report probe_engine_error until installed.", bin, err)
 	} else {
-		logger.Infof("✅ [ENGINE PRE-CHECK] sing-box binary '%s' verified (%s)", bin, strings.TrimSpace(strings.Split(string(out), "\n")[0]))
+		logger.Infof("[OK] [ENGINE PRE-CHECK] sing-box binary '%s' verified (%s)", bin, strings.TrimSpace(strings.Split(string(out), "\n")[0]))
 	}
 
 	st, err := store.NewStore("./data/vpn-probe.db")
@@ -107,6 +107,17 @@ func runServer(args []string) {
 
 	engine := probe.NewEngine(cfg)
 	subClient := substore.NewClient(&cfg.SubStore)
+	st.SetExternalSourcesProvider(subClient.GetExternalSources)
+	subClient.SetSocksLivenessChecker(func(ctx context.Context, link string) (bool, error) {
+		res := engine.ProbeOne(ctx, link, true, false, 8)
+		if res == nil {
+			return false, fmt.Errorf("probe returned nil")
+		}
+		if res.Diagnostic != nil && res.Diagnostic.FaultType == model.FaultProbeEngineError {
+			return false, fmt.Errorf("probe engine error: %s", res.Diagnostic.StatusText)
+		}
+		return res.Online, nil
+	})
 	if cfg.SubStore.Enabled {
 		logger.Infof("SubStore sync enabled: %s", cfg.SubStore.URL)
 	} else {
@@ -196,6 +207,17 @@ func runMCPStdio(args []string) {
 
 	engine := probe.NewEngine(cfg)
 	subClient := substore.NewClient(&cfg.SubStore)
+	st.SetExternalSourcesProvider(subClient.GetExternalSources)
+	subClient.SetSocksLivenessChecker(func(ctx context.Context, link string) (bool, error) {
+		res := engine.ProbeOne(ctx, link, true, false, 8)
+		if res == nil {
+			return false, fmt.Errorf("probe returned nil")
+		}
+		if res.Diagnostic != nil && res.Diagnostic.FaultType == model.FaultProbeEngineError {
+			return false, fmt.Errorf("probe engine error: %s", res.Diagnostic.StatusText)
+		}
+		return res.Online, nil
+	})
 	mcpSrv := mcp.NewMCPServer(cfg, engine, st, subClient)
 
 	if err := server.ServeStdio(mcpSrv.GetServer()); err != nil {

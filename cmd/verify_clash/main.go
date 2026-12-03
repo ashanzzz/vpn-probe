@@ -104,7 +104,7 @@ func getLandingCountry(nodeName string) string {
 
 func findMihomoConfigDir() string {
 	candidates := []string{
-		"/opt/data/profiles/task/home/.config/mihomo",
+		os.Getenv("MIHOMO_HOME_DIR"),
 		filepath.Join(os.Getenv("HOME"), ".config", "mihomo"),
 		"/root/.config/mihomo",
 		"/etc/mihomo",
@@ -130,13 +130,16 @@ func findMihomoBin(custom string) string {
 		}
 	}
 	candidates := []string{
-		"/opt/data/tmp/mihomo",
+		os.Getenv("MIHOMO_BIN"),
 		"mihomo",
 		"/usr/local/bin/mihomo",
 		"/usr/bin/mihomo",
 		"./mihomo",
 	}
 	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
 		if p, err := exec.LookPath(c); err == nil {
 			return p
 		}
@@ -148,9 +151,13 @@ func findMihomoBin(custom string) string {
 }
 
 func main() {
-	targetURL := flag.String("url", "", "Subscription or Snapshot URL to verify")
+	defaultToken := os.Getenv("VPN_PROBE_SUBSTORE_TOKEN")
+	if defaultToken == "" {
+		defaultToken = os.Getenv("VPN_PROBE_AUTH_TOKEN")
+	}
+	targetURL := flag.String("url", os.Getenv("VERIFY_CLASH_URL"), "Subscription or Snapshot URL to verify")
 	targetFile := flag.String("file", "", "Local YAML file to verify")
-	token := flag.String("token", "Woo@@@204317", "Sub-Store / API Token")
+	token := flag.String("token", defaultToken, "Sub-Store / API Token (or env VPN_PROBE_SUBSTORE_TOKEN)")
 	customMihomo := flag.String("mihomo", "", "Path to mihomo binary (auto-detects if empty)")
 	skipKernel := flag.Bool("skip-kernel", false, "Skip Mihomo kernel compilation check")
 	profileFlag := flag.String("profile", "", "Profile to verify (ashan or q; auto-detected if empty)")
@@ -174,17 +181,18 @@ func main() {
 		}
 		yamlContent = data
 	} else {
-		u := *targetURL
+		u := strings.TrimSpace(*targetURL)
 		if u == "" {
-			u = "https://free.1992004.xyz/share/file/ashan"
+			fmt.Printf("%s请通过 -url、-file 或环境变量 VERIFY_CLASH_URL 指定待校验配置来源%s\n", Red, Reset)
+			os.Exit(1)
 		}
 		sourceName = "远程端点: " + u
-		fmt.Printf("🌐 正在从端点拉取渲染后的真实配置: %s%s%s ...\n", Purple, u, Reset)
+		fmt.Printf("正在从端点拉取渲染后的真实配置: %s%s%s ...\n", Purple, u, Reset)
 
 		client := &http.Client{
 			Timeout: 90 * time.Second,
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 			},
 		}
 		req, _ := http.NewRequest("GET", u, nil)
@@ -216,7 +224,7 @@ func main() {
 			os.Exit(1)
 		}
 		yamlContent = data
-		fmt.Printf("✅ 成功拉取配置! 大小: %s%d 字节%s, 耗时: %v\n\n", Green, len(data), Reset, time.Since(start))
+		fmt.Printf("[OK] 成功拉取配置! 大小: %s%d 字节%s, 耗时: %v\n\n", Green, len(data), Reset, time.Since(start))
 	}
 
 	report := &VerifyReport{}
@@ -601,7 +609,7 @@ func main() {
 	transitGroup := groupMap[transitGroupName]
 	dirtyInTransit := 0
 	for _, p := range transitGroup.Proxies {
-		if strings.Contains(p, "家宽") || strings.Contains(p, "➔") || p == "38.175.222.44" {
+		if strings.Contains(p, "家宽") || strings.Contains(p, "➔") {
 			dirtyInTransit++
 			report.Fail(fmt.Sprintf("【%s】中混入非骨干或送中节点: %s", transitGroupName, p))
 		}
@@ -746,7 +754,7 @@ func main() {
 	for _, gName := range cleanGroupNames {
 		grp := groupMap[gName]
 		for _, p := range grp.Proxies {
-			if strings.Contains(p, "送中") || strings.Contains(p, "China-Leak") || p == "38.175.222.44" {
+			if strings.Contains(p, "送中") || strings.Contains(p, "China-Leak") {
 				leakCount++
 				report.Fail(fmt.Sprintf("送中节点泄漏至干净组【%s】: %s", gName, p))
 			}
@@ -768,7 +776,7 @@ func main() {
 	} else {
 		mihomoBin := findMihomoBin(*customMihomo)
 		if mihomoBin == "" {
-			report.Warn("未在 PATH 或 /opt/data/tmp/mihomo 发现 mihomo 内核，跳过真机内核编译 (静态分析已通过)")
+			report.Warn("未在 PATH 或 MIHOMO_BIN 发现 mihomo 内核，跳过真机内核编译 (静态分析已通过)")
 		} else {
 			tmpFile, err := os.CreateTemp("", "clash_verify_*.yaml")
 			if err != nil {
@@ -837,21 +845,21 @@ func extractRuleTarget(rule string) string {
 func printSummary(report *VerifyReport, sourceName string) {
 	fmt.Println()
 	fmt.Printf("%s%s========================= 验收总结与裁决结果 =========================%s\n", Bold, Cyan, Reset)
-	fmt.Printf("🎯 验收数据源: %s\n", sourceName)
-	fmt.Printf("📊 总校验项: %d 项\n", report.TotalChecks)
+	fmt.Printf("验收数据源: %s\n", sourceName)
+	fmt.Printf("总校验项: %d 项\n", report.TotalChecks)
 	fmt.Printf("   - %s通过 (PASSED): %d 项%s\n", Green, report.Passed, Reset)
 	fmt.Printf("   - %s警告 (WARNINGS): %d 项%s\n", Yellow, report.Warnings, Reset)
 	fmt.Printf("   - %s失败 (FAILED): %d 项%s\n", Red, report.Failed, Reset)
 	fmt.Println()
 
 	if report.Failed == 0 {
-		fmt.Printf("%s%s🏆 验收裁决结果: 【100%% 全部通过 - 工业级完美状态】%s\n", Bold, Green, Reset)
-		fmt.Printf("   ✔ 分组体系完美 (上级业务策略组与自定落地组层次分明)\n")
-		fmt.Printf("   ✔ 命名规范严密 (符合自建-***分组命名体系与别名兼容)\n")
-		fmt.Printf("   ✔ Clash代理软件完美解析 (零语法错误/零悬空引用/零循环依赖)\n")
-		fmt.Printf("   ✔ 节点内容绝对纯净 (日区无美区混入、送中彻底物理隔离)\n")
+		fmt.Printf("%s%s[PASS] 验收裁决结果: 【100%% 全部通过 - 工业级完美状态】%s\n", Bold, Green, Reset)
+		fmt.Printf("   - 分组体系完美 (上级业务策略组与自定落地组层次分明)\n")
+		fmt.Printf("   - 命名规范严密 (符合自建-***分组命名体系与别名兼容)\n")
+		fmt.Printf("   - Clash代理软件完美解析 (零语法错误/零悬空引用/零循环依赖)\n")
+		fmt.Printf("   - 节点内容绝对纯净 (日区无美区混入、送中彻底物理隔离)\n")
 	} else {
-		fmt.Printf("%s%s❌ 验收裁决结果: 【未完全通过 - 存在 %d 项不符合标准】%s\n", Bold, Red, report.Failed, Reset)
+		fmt.Printf("%s%s[FAIL] 验收裁决结果: 【未完全通过 - 存在 %d 项不符合标准】%s\n", Bold, Red, report.Failed, Reset)
 		for i, errStr := range report.Errors {
 			fmt.Printf("   %d. %s\n", i+1, errStr)
 		}

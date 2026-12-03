@@ -29,10 +29,7 @@ func (c *Client) SyncProfileToSubStore(ctx context.Context, p *model.Subscriptio
 
 	// 2. 外部商业机场包含控制 (动态读取配置的外部源，对齐 Issue #18 & #19)
 	extSources := c.GetExternalSources()
-	if len(extSources) == 0 {
-		extSources = []string{"蜂窝云"}
-	}
-	extSet := make(map[string]bool)
+	extSet := make(map[string]bool, len(extSources))
 	for _, s := range extSources {
 		extSet[s] = true
 	}
@@ -43,7 +40,7 @@ func (c *Client) SyncProfileToSubStore(ctx context.Context, p *model.Subscriptio
 		// 显式剔除所有外部机场
 		var filtered []string
 		for _, s := range allSubs {
-			if !extSet[s] && s != "蜂窝云" {
+			if !extSet[s] {
 				filtered = append(filtered, s)
 			}
 		}
@@ -82,7 +79,7 @@ func (c *Client) SyncProfileToSubStore(ctx context.Context, p *model.Subscriptio
 	if err := c.UpdateCollection(ctx, colName, colPayload); err != nil {
 		return nil, fmt.Errorf("update collection '%s': %w", colName, err)
 	}
-	logger.Sync("[PROFILE-SYNC] ✅ Collection '%s' synced with subscriptions: %v", colName, resolvedSubs)
+	logger.Sync("[PROFILE-SYNC] Collection '%s' synced with subscriptions: %v", colName, resolvedSubs)
 
 	// 5. 绑定目标文件到专属集合
 	for _, fName := range boundFiles {
@@ -94,7 +91,7 @@ func (c *Client) SyncProfileToSubStore(ctx context.Context, p *model.Subscriptio
 		if err := c.UpdateFile(ctx, fName, filePayload); err != nil {
 			logger.Warnf("[PROFILE-SYNC] Failed to bind file '%s' to collection '%s': %v", fName, colName, err)
 		} else {
-			logger.Sync("[PROFILE-SYNC] ✅ File '%s' bound to collection '%s'", fName, colName)
+			logger.Sync("[PROFILE-SYNC] File '%s' bound to collection '%s'", fName, colName)
 		}
 	}
 

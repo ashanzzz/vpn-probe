@@ -44,6 +44,43 @@ func TestDetectRegionFromName(t *testing.T) {
 			}
 		})
 	}
+	t.Run("DetectNATRegion_GeoIPAndFallback", func(t *testing.T) {
+		origFn := natGeoLookupFn
+		defer func() {
+			natGeoLookupMu.Lock()
+			natGeoLookupFn = origFn
+			natGeoLookupMu.Unlock()
+		}()
+
+		natGeoLookupMu.Lock()
+		natGeoLookupFn = func(host string) string {
+			switch host {
+			case "198.51.100.10":
+				return "HK"
+			case "198.51.100.20":
+				return "SG"
+			default:
+				return ""
+			}
+		}
+		natGeoLookupMu.Unlock()
+
+		// 1. 标签显式包含区域代号时直接命中标签（不依赖 IP 前缀硬编码）
+		if got := DetectNATRegion("198.51.100.20", "HK-HKG3-NAT"); got != "HK" {
+			t.Errorf("tag priority failed: got %q, want HK", got)
+		}
+		// 2. 标签无区域词元时通过 GeoIP 动态解析
+		if got := DetectNATRegion("198.51.100.10", "Random-Node"); got != "HK" {
+			t.Errorf("geoip lookup failed for HK: got %q, want HK", got)
+		}
+		if got := DetectNATRegion("198.51.100.20", ""); got != "SG" {
+			t.Errorf("geoip lookup failed for SG: got %q, want SG", got)
+		}
+		// 3. 未知 IP 且无标签时兜底为 OTHER（严禁硬编码猜 JP）
+		if got := DetectNATRegion("203.0.113.99", "UnknownNode"); got != "OTHER" {
+			t.Errorf("unknown fallback must be OTHER, got %q", got)
+		}
+	})
 }
 
 func TestBuildNodeHopTrace(t *testing.T) {
@@ -233,5 +270,39 @@ func TestBuildTopologyOverview_TransitIsolationAndMultiRegionNAT(t *testing.T) {
 	}
 	if len(overview.Landings) != 2 {
 		t.Errorf("expected 2 landings (transit nodes must NOT leak into Landings), got %d", len(overview.Landings))
+	}
+}
+
+func TestBuildTopologyOverview_ProtocolFallbackFromURL(t *testing.T) {
+	results := []*model.NodeProbeResult{
+		{
+			Name:        "US-LAX-Transit",
+			OriginalURL: "vless://u@198.51.100.10:443#US-LAX-Transit",
+			NodeType:    "transit",
+			Online:      true,
+			LatencyMs:   30,
+		},
+		{
+			Name:        "US-Resi-01",
+			OriginalURL: "socks5://u:p@203.0.113.50:10080#US-Resi-01",
+			NodeType:    "residential",
+			Online:      true,
+			LatencyMs:   150,
+			ExitIP:      "203.0.113.50",
+			ExitCountry: "US",
+		},
+	}
+
+	overview := BuildTopologyOverview(results)
+	if len(overview.NATRelays) != 1 || len(overview.NATRelays[0].Ports) != 1 {
+		t.Fatalf("unexpected NATRelays: %+v", overview.NATRelays)
+	}
+	if got := overview.NATRelays[0].Ports[0].TargetProto; got != "socks5" {
+		t.Fatalf("TargetProto = %q, want socks5", got)
+	}
+	for _, edge := range overview.Links {
+		if edge.Proto == "" {
+			t.Fatalf("edge %s has empty Proto", edge.ID)
+		}
 	}
 }

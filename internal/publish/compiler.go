@@ -68,6 +68,15 @@ func CompileScript(groups []model.CustomGroupDef, atoms []model.AtomNode, target
 				}
 			}
 			matches = cleanMatches
+		} else if isBusiness {
+			// For business: strictly exclude commercial airports across all filter modes
+			cleanMatches := make([]model.AtomNode, 0, len(matches))
+			for _, a := range matches {
+				if a.Kind != "airport" {
+					cleanMatches = append(cleanMatches, a)
+				}
+			}
+			matches = cleanMatches
 		}
 		seenNames := map[string]bool{}
 		names := make([]string, 0, len(matches))

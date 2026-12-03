@@ -2,13 +2,17 @@ package substore
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
 	"vpn-probe/internal/config"
 )
 
@@ -17,7 +21,7 @@ func TestExtractScriptFileName(t *testing.T) {
 		input    string
 		expected string
 	}{
-		{"https://free.1992004.xyz/convert_openclash_v2.js?v=121#args=1", "convert_openclash_v2.js"},
+		{"https://sub.example.com/convert_openclash_v2.js?v=121#args=1", "convert_openclash_v2.js"},
 		{"https://sub.example.com/scripts/custom_patch.js", "custom_patch.js"},
 		{"// inline javascript\nfunction operator() { return 1; }", "inline_script.js"},
 		{"function test() { var a = 1; }", "inline_script.js"},
@@ -81,7 +85,7 @@ func TestGetManifest_InlineScriptHandling(t *testing.T) {
 	cfg := &config.SubStoreConfig{
 		Enabled:    true,
 		URL:        ts.URL,
-		ShareToken: "13602004317",
+		ShareToken: "test-share-token",
 	}
 	client := NewClient(cfg)
 	client.httpClient = ts.Client()
@@ -138,6 +142,80 @@ func TestGetManifest_InlineScriptHandling(t *testing.T) {
 	for k := range manifest.Scripts {
 		if strings.Contains(k, "\n") || strings.Contains(k, "function") || strings.Contains(k, ";") {
 			t.Errorf("found polluted script key with code fragment: %q", k)
+		}
+	}
+}
+
+func TestBuildSSHHostKeyCallback(t *testing.T) {
+	pubRaw, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("gen key: %v", err)
+	}
+	pub, err := ssh.NewPublicKey(pubRaw)
+	if err != nil {
+		t.Fatalf("ssh public key: %v", err)
+	}
+	fp := ssh.FingerprintSHA256(pub)
+
+	// 1. 默认未配置指纹且未开启不安全模式：必须拒绝
+	t.Setenv("SUBSTORE_SSH_INSECURE_HOSTKEY", "")
+	t.Setenv("SUBSTORE_SSH_FINGERPRINT", "")
+	if _, err := buildSSHHostKeyCallback(); err == nil {
+		t.Fatalf("expected error when both SUBSTORE_SSH_FINGERPRINT and SUBSTORE_SSH_INSECURE_HOSTKEY are unset")
+	}
+
+	// 2. 配置正确指纹：匹配通过，不匹配拦截
+	t.Setenv("SUBSTORE_SSH_FINGERPRINT", fp)
+	cb, err := buildSSHHostKeyCallback()
+	if err != nil {
+		t.Fatalf("buildSSHHostKeyCallback with valid fp failed: %v", err)
+	}
+	if err := cb("example.com:22", &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 22}, pub); err != nil {
+		t.Fatalf("expected matching host key to succeed, got: %v", err)
+	}
+
+	t.Setenv("SUBSTORE_SSH_FINGERPRINT", "SHA256:wrongfingerprint")
+	cbWrong, err := buildSSHHostKeyCallback()
+	if err != nil {
+		t.Fatalf("buildSSHHostKeyCallback failed: %v", err)
+	}
+	if err := cbWrong("example.com:22", &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 22}, pub); err == nil {
+		t.Fatalf("expected mismatched host key to fail")
+	}
+
+	// 3. 显式开启 SUBSTORE_SSH_INSECURE_HOSTKEY=true：允许回退
+	t.Setenv("SUBSTORE_SSH_FINGERPRINT", "")
+	t.Setenv("SUBSTORE_SSH_INSECURE_HOSTKEY", "true")
+	cbInsecure, err := buildSSHHostKeyCallback()
+	if err != nil {
+		t.Fatalf("expected insecure callback when explicitly opted in: %v", err)
+	}
+	if err := cbInsecure("example.com:22", &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 22}, pub); err != nil {
+		t.Fatalf("expected insecure callback to allow host key, got: %v", err)
+	}
+}
+
+func TestValidateScriptName_RejectsTraversalAndShellMetachars(t *testing.T) {
+	invalid := []string{
+		"",
+		"..",
+		"../secret.js",
+		"foo/bar.js",
+		`foo\bar.js`,
+		"foo..bar.js",
+		"foo;rm -rf.js",
+		"foo$(id).js",
+		"foo bar.js",
+	}
+	for _, name := range invalid {
+		if err := validateScriptName(name); err == nil {
+			t.Errorf("validateScriptName(%q) expected error, got nil", name)
+		}
+	}
+	valid := []string{"convert_openclash_v2.js", "custom-patch_v1.js"}
+	for _, name := range valid {
+		if err := validateScriptName(name); err != nil {
+			t.Errorf("validateScriptName(%q) unexpected error: %v", name, err)
 		}
 	}
 }

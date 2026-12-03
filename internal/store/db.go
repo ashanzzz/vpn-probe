@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -15,7 +16,32 @@ import (
 )
 
 type Store struct {
-	db *sql.DB
+	db                *sql.DB
+	extMu             sync.RWMutex
+	externalSourcesFn func() []string
+}
+
+// SetExternalSourcesProvider 注册动态外部机场订阅名获取回调（替代硬编码外部源名称）。
+func (s *Store) SetExternalSourcesProvider(fn func() []string) {
+	if s == nil {
+		return
+	}
+	s.extMu.Lock()
+	s.externalSourcesFn = fn
+	s.extMu.Unlock()
+}
+
+func (s *Store) getExternalSubNames() []string {
+	if s == nil {
+		return nil
+	}
+	s.extMu.RLock()
+	fn := s.externalSourcesFn
+	s.extMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }
 
 func NewStore(dbPath string) (*Store, error) {

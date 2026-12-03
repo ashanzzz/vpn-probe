@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -57,6 +59,8 @@ type APIServer struct {
 	app              *fiber.App
 	cfg              *config.Config
 	configPath       string
+	configMu         sync.Mutex
+	nodePortMu       sync.Mutex
 	engine           *probe.Engine
 	store            *store.Store
 	substoreClient   *substore.Client
@@ -65,6 +69,7 @@ type APIServer struct {
 	scheduler        *monitor.Scheduler
 	rulesMgr         *rules.Manager
 	vpsMgr           *vpsmgr.Manager
+	orchMu           sync.RWMutex
 	orchestrator     *monitor.Orchestrator
 	policyPublisher  *publish.Manager
 	publishInitError error
@@ -72,6 +77,16 @@ type APIServer struct {
 	policyMu           sync.Mutex
 	policyPendingFP    string
 	policyPendingSince time.Time
+	policyStopOnce     sync.Once
+	policyStop         chan struct{}
+	policyDone         chan struct{}
+
+	// 后台异步任务生命周期追踪，确保优雅关闭时不残留未取消 goroutine
+	bgMu     sync.Mutex
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgClosed bool
+	bgWG     sync.WaitGroup
 
 	// SubStore manifest 缓存：/api/substore/manifest 单次拉取约 17s、190KB+，
 	// 直接打远端会让「订阅与策略编排」整页阻塞，因此做 stale-while-revalidate。
@@ -83,7 +98,18 @@ type APIServer struct {
 
 // SetConfigPath 设置配置文件路径以支持运行时热改写保存
 func (s *APIServer) SetConfigPath(p string) {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 	s.configPath = p
+}
+
+func (s *APIServer) getConfig() *config.Config {
+	if s == nil {
+		return nil
+	}
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	return s.cfg.Clone()
 }
 
 // SetVPSManager 注入 VPS 管理器
@@ -93,29 +119,90 @@ func (s *APIServer) SetVPSManager(m *vpsmgr.Manager) {
 		return
 	}
 	if s.engine != nil {
-		s.vpsMgr.SetProbeFunc(func(ctx context.Context, link string) *model.NodeProbeResult {
-			return s.engine.ProbeOne(ctx, link, true, false, 8)
+		s.vpsMgr.SetProbeFunc(func(ctx context.Context, target string) *model.NodeProbeResult {
+			targetURL := strings.TrimSpace(target)
+			if s.scheduler != nil {
+				if resolved, ok := s.scheduler.GetMonitoredNodeURL(targetURL); ok && resolved != "" {
+					targetURL = resolved
+				}
+			}
+			if !strings.Contains(targetURL, "://") {
+				if cfg := s.getConfig(); cfg != nil {
+					for _, n := range cfg.Monitor.Nodes {
+						if n.Name == targetURL || strings.Contains(n.Name, targetURL) || n.URL == targetURL {
+							targetURL = n.URL
+							break
+						}
+					}
+					if !strings.Contains(targetURL, "://") {
+						for _, n := range cfg.Monitor.ResidentialNodes {
+							if n.Name == targetURL || strings.Contains(n.Name, targetURL) || n.URL == targetURL {
+								targetURL = n.URL
+								break
+							}
+						}
+					}
+				}
+			}
+			return s.engine.ProbeOne(ctx, targetURL, true, false, 8)
 		})
 	}
 	if s.substoreClient != nil {
 		s.vpsMgr.SetSubStoreSmokeFunc(func(ctx context.Context) error {
-			_, err := s.substoreClient.GetSubscriptionContent(ctx, "ashan-transit")
+			subName := s.substoreClient.ResolveSelfSubName()
+			_, err := s.substoreClient.GetSubscriptionContent(ctx, subName)
 			return err
 		})
 	}
 	if s.scheduler != nil {
 		s.vpsMgr.SetOnNodeAdded(func(node config.MonitoredNode) {
 			s.scheduler.UpsertTransitNode(node)
-			go func() {
-				checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-				defer cancel()
-				s.scheduler.RunAllChecks(checkCtx, true)
-			}()
+			s.configMu.Lock()
+			if s.cfg != nil {
+				s.cfg.Monitor.Nodes = upsertMonitoredNodeSlice(s.cfg.Monitor.Nodes, node)
+			}
+			s.configMu.Unlock()
+			s.launchBackground(5*time.Minute, func(ctx context.Context) {
+				s.scheduler.RunAllChecks(ctx, true)
+			})
 		})
 		s.vpsMgr.SetOnURLUpdated(func(oldURL, newURL string) {
 			s.scheduler.UpdateNodeURL(oldURL, newURL)
+			s.configMu.Lock()
+			if s.cfg != nil {
+				for idx, n := range s.cfg.Monitor.Nodes {
+					if n.URL == oldURL {
+						s.cfg.Monitor.Nodes[idx].URL = newURL
+						if p := nodePortFromURL(newURL); p > 0 {
+							s.cfg.Monitor.Nodes[idx].PublicPort = p
+						}
+					}
+				}
+			}
+			s.configMu.Unlock()
 		})
 	}
+}
+
+func upsertMonitoredNodeSlice(nodes []config.MonitoredNode, node config.MonitoredNode) []config.MonitoredNode {
+	for idx, n := range nodes {
+		if (node.VPSID != "" && n.VPSID == node.VPSID && (n.PrivatePort == 0 || node.PrivatePort == 0 || n.PrivatePort == node.PrivatePort)) ||
+			(n.URL != "" && n.URL == node.URL) ||
+			(node.VPSID == "" && n.VPSID == "" && n.Name != "" && n.Name == node.Name) {
+			if node.VPSID == "" {
+				node.VPSID = n.VPSID
+			}
+			if node.PublicPort == 0 {
+				node.PublicPort = n.PublicPort
+			}
+			if node.PrivatePort == 0 {
+				node.PrivatePort = n.PrivatePort
+			}
+			nodes[idx] = node
+			return nodes
+		}
+	}
+	return append(nodes, node)
 }
 
 // SetSnapshotManager 注入快照管理器 (支持测试隔离与自定义存储路径)
@@ -125,7 +212,73 @@ func (s *APIServer) SetSnapshotManager(sm *substore.SnapshotManager) {
 
 // SetOrchestrator 注入动态编排器 (支持测试隔离与自定义实例)
 func (s *APIServer) SetOrchestrator(orc *monitor.Orchestrator) {
+	s.orchMu.Lock()
 	s.orchestrator = orc
+	s.orchMu.Unlock()
+}
+
+func (s *APIServer) getOrchestrator() *monitor.Orchestrator {
+	if s == nil {
+		return nil
+	}
+	s.orchMu.RLock()
+	defer s.orchMu.RUnlock()
+	return s.orchestrator
+}
+
+func (s *APIServer) isSubStoreEnabled() bool {
+	if s.substoreClient == nil {
+		return s.getConfig() != nil && s.getConfig().SubStore.Enabled
+	}
+	if scCfg := s.substoreClient.GetConfig(); scCfg != nil {
+		return scCfg.Enabled
+	}
+	cfg := s.getConfig()
+	return cfg != nil && cfg.SubStore.Enabled
+}
+
+func (s *APIServer) requireSubStore(c *fiber.Ctx) bool {
+	if s.substoreClient == nil {
+		_ = c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		return false
+	}
+	if !s.isSubStoreEnabled() {
+		_ = c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error":   "substore_disabled",
+			"message": "SubStore integration is disabled in configuration",
+		})
+		return false
+	}
+	return true
+}
+
+func (s *APIServer) syncSubStoreLifecycle(enabled bool) {
+	if s.snapshotMgr != nil {
+		s.snapshotMgr.SetAutoWarmupEnabled(enabled, 15*time.Minute, defaultSnapshotFiles)
+	}
+	if s.scheduler != nil {
+		if enabled && s.snapshotMgr != nil {
+			s.scheduler.SetOnSubStoreSync(func() {
+				s.snapshotMgr.TriggerAsyncWarmup(defaultSnapshotFiles)
+			})
+		} else {
+			s.scheduler.SetOnSubStoreSync(nil)
+		}
+	}
+}
+
+func (s *APIServer) shareToken() string {
+	if s.substoreClient != nil {
+		if scCfg := s.substoreClient.GetConfig(); scCfg != nil && scCfg.ShareToken != "" {
+			return scCfg.ShareToken
+		}
+	}
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	if s.cfg != nil {
+		return s.cfg.SubStore.ShareToken
+	}
+	return ""
 }
 
 func NewAPIServer(
@@ -176,24 +329,22 @@ func NewAPIServer(
 	}))
 
 	if cfg.Server.AuthToken != "" || cfg.Server.ReadToken != "" || cfg.Server.AdminToken != "" {
-		customlog.Infof("[SECURITY] 🔒 API 与 MCP 统一多权限鉴权已就绪 (保护全部 /api/* 与 /mcp/* 接口)")
+		customlog.Infof("[SECURITY] API 与 MCP 统一多权限鉴权已就绪 (保护全部 /api/* 与 /mcp/* 接口)")
 	} else {
-		customlog.Warnf("[SECURITY] ⚠️  未配置任何 Token！API 与 MCP 控制接口处于无保护开放模式！")
+		customlog.Warnf("[SECURITY] [WARN] 未配置任何 Token！API 与 MCP 控制接口处于无保护开放模式！")
 	}
 
 	var snapshotMgr *substore.SnapshotManager
 	if sc != nil {
-		snapshotMgr = substore.NewSnapshotManager(sc, filepath.Join("data", "snapshots"))
-		if cfg.SubStore.Enabled {
-			snapshotMgr.StartAutoWarmup(15*time.Minute, defaultSnapshotFiles)
-			if sched != nil {
-				sched.SetOnSubStoreSync(func() {
-					snapshotMgr.TriggerAsyncWarmup(defaultSnapshotFiles)
-				})
-			}
+		snapshotDir := os.Getenv("VPN_PROBE_SNAPSHOT_DIR")
+		if snapshotDir == "" {
+			snapshotDir = filepath.Join("data", "snapshots")
 		}
+		snapshotMgr = substore.NewSnapshotManager(sc, snapshotDir)
+		snapshotMgr.SetAutoWarmupEnabled(false, 15*time.Minute, defaultSnapshotFiles)
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	server := &APIServer{
 		app:            app,
 		cfg:            cfg,
@@ -205,10 +356,30 @@ func NewAPIServer(
 		scheduler:      sched,
 		rulesMgr:       rm,
 		orchestrator:   monitor.NewOrchestrator(sched),
+		bgCtx:          bgCtx,
+		bgCancel:       bgCancel,
+		policyStop:     make(chan struct{}),
+		policyDone:     make(chan struct{}),
 	}
 
 	if st != nil {
 		probe.SetGlobalIPGeoStore(st)
+	}
+
+	if sc != nil && st != nil {
+		st.SetExternalSourcesProvider(sc.GetExternalSources)
+	}
+	if sc != nil && engine != nil {
+		sc.SetSocksLivenessChecker(func(ctx context.Context, link string) (bool, error) {
+			res := engine.ProbeOne(ctx, link, true, false, 8)
+			if res == nil {
+				return false, fmt.Errorf("probe returned nil")
+			}
+			if res.Diagnostic != nil && res.Diagnostic.FaultType == model.FaultProbeEngineError {
+				return false, fmt.Errorf("probe engine error: %s", res.Diagnostic.StatusText)
+			}
+			return res.Online, nil
+		})
 	}
 
 	if cfg != nil && (cfg.SpeedTest.SelfHostedURL10M != "" || cfg.SpeedTest.SelfHostedURL30M != "") {
@@ -221,24 +392,32 @@ func NewAPIServer(
 		}
 	}
 
+	if sc != nil {
+		if persistedSub := loadPersistedSubstoreConfig(); shouldApplyPersistedSubstore("", persistedSub) {
+			merged := applyPersistedSubstoreConfig(sc.GetConfig(), persistedSub)
+			sc.UpdateConfig(merged)
+			if cfg != nil {
+				cfg.SubStore = *merged
+			}
+		}
+	}
+
+	server.syncSubStoreLifecycle(server.isSubStoreEnabled())
 	server.initPublisher()
 	server.setupRoutes()
 	return server
 }
 
 func (s *APIServer) setupRoutes() {
-	// 基础探针
+	// 基础探针（免鉴权接口不泄露内部节点名或宿主 IP:Port 明细）
 	s.app.Get("/health", func(c *fiber.Ctx) error {
-		// 配置自洽性告警随健康检查一起暴露：只上 stderr 的话，重启后没人看得到
 		warnings := []string{}
-		if s.cfg != nil {
-			for _, d := range s.cfg.CheckPortDrift() {
-				warnings = append(warnings, fmt.Sprintf("port-drift: %s url_port=%d public_port=%d",
-					d.Name, d.URLPort, d.PublicPort))
+		if cfg := s.getConfig(); cfg != nil {
+			if drifts := cfg.CheckPortDrift(); len(drifts) > 0 {
+				warnings = append(warnings, fmt.Sprintf("port-drift: %d node(s) detected", len(drifts)))
 			}
-			for _, d := range s.cfg.CheckDuplicateEndpoints() {
-				warnings = append(warnings, fmt.Sprintf("duplicate-endpoint: %s 与 %s 都指向 %s",
-					d.NodeA, d.NodeB, d.HostPort))
+			if dups := cfg.CheckDuplicateEndpoints(); len(dups) > 0 {
+				warnings = append(warnings, fmt.Sprintf("duplicate-endpoint: %d conflict(s) detected", len(dups)))
 			}
 		}
 		return c.JSON(fiber.Map{"status": "ok", "service": "vpn-probe",
@@ -249,6 +428,15 @@ func (s *APIServer) setupRoutes() {
 	// 版本信息（免鉴权：仅暴露版本号与提交，不含任何配置）
 	s.app.Get("/api/version", func(c *fiber.Ctx) error {
 		return c.JSON(version.Info())
+	})
+
+	// 鉴权验证接口（受全局鉴权中间件保护，支持 read/write/admin 校验凭证有效性）
+	s.app.Get("/api/auth/verify", func(c *fiber.Ctx) error {
+		role, _ := c.Locals("role").(Role)
+		return c.JSON(fiber.Map{
+			"ok":   true,
+			"role": role,
+		})
 	})
 
 	// 1. 批量检测 API (REST)
@@ -380,11 +568,9 @@ func (s *APIServer) setupRoutes() {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "scheduler not initialized"})
 		}
 		checkSplit := c.QueryBool("split", false)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		go func() {
-			defer cancel()
+		s.launchBackground(10*time.Minute, func(ctx context.Context) {
 			s.scheduler.RunAllChecks(ctx, checkSplit)
-		}()
+		})
 		return c.JSON(fiber.Map{"status": "ok", "message": "inspection round triggered"})
 	})
 
@@ -398,8 +584,8 @@ func (s *APIServer) setupRoutes() {
 		// 分流探测按 SplitCheckInterval 节流，日配额应由间隔推导，
 		// 不能写死 1：30m 间隔对应每天 48 次，写死 1 会让计数永远"超限"。
 		splitLimit := 48
-		if s.cfg != nil {
-			if d, err := time.ParseDuration(s.cfg.Monitor.SplitCheckInterval); err == nil && d > 0 {
+		if cfg := s.getConfig(); cfg != nil {
+			if d, err := time.ParseDuration(cfg.Monitor.SplitCheckInterval); err == nil && d > 0 {
 				splitLimit = int((24 * time.Hour) / d)
 			}
 		}
@@ -501,10 +687,16 @@ func (s *APIServer) setupRoutes() {
 
 	// 5.1 SubStore 自有订阅节点管理 API (查阅/增删/更新自有链接)
 	s.app.Get("/api/substore/nodes", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
-		name := c.Query("name", "ashan's vps")
+		name := c.Query("name")
+		if name == "" && s.substoreClient != nil {
+			name = s.substoreClient.ResolveSelfSubName()
+		}
+		if name == "" && len(substore.DefaultSelfSubscriptions) > 0 {
+			name = substore.DefaultSelfSubscriptions[0]
+		}
 		reveal := c.QueryBool("reveal", false)
 		content, err := s.substoreClient.GetSubscriptionContent(c.Context(), name)
 		if err != nil {
@@ -533,33 +725,71 @@ func (s *APIServer) setupRoutes() {
 		return c.JSON(res)
 	})
 	s.app.Post("/api/substore/nodes", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
 		var body struct {
 			Name    string   `json:"name"`
 			Content string   `json:"content"`
 			Links   []string `json:"links"`
+			Mode    string   `json:"mode"`
 		}
 		if err := c.BodyParser(&body); err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 		}
 		subName := body.Name
-		if subName == "" {
-			subName = "ashan's vps"
+		if subName == "" && s.substoreClient != nil {
+			subName = s.substoreClient.ResolveSelfSubName()
+		}
+		if subName == "" && len(substore.DefaultSelfSubscriptions) > 0 {
+			subName = substore.DefaultSelfSubscriptions[0]
 		}
 		var links []string
 		if len(body.Links) > 0 {
-			links = body.Links
+			for _, l := range body.Links {
+				if trimmed := strings.TrimSpace(l); trimmed != "" {
+					links = append(links, trimmed)
+				}
+			}
 		} else if body.Content != "" {
 			for _, l := range strings.Split(body.Content, "\n") {
-				l = strings.TrimSpace(l)
-				if l != "" {
-					links = append(links, l)
+				if trimmed := strings.TrimSpace(l); trimmed != "" {
+					links = append(links, trimmed)
 				}
 			}
 		} else {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "either links or content is required"})
+		}
+		if len(links) == 0 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "links cannot be empty"})
+		}
+		for _, l := range links {
+			if strings.Contains(l, "******") || strings.Contains(l, "pbk=****") || strings.Contains(l, "sid=****") {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+					"error": "refusing to persist masked placeholder URLs to SubStore",
+				})
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(body.Mode), "append") {
+			existingContent, err := s.substoreClient.GetSubscriptionContent(c.Context(), subName)
+			if err != nil {
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "fetch existing subscription nodes: " + err.Error()})
+			}
+			merged := make([]string, 0)
+			seen := make(map[string]bool)
+			for _, l := range strings.Split(existingContent, "\n") {
+				if trimmed := strings.TrimSpace(l); trimmed != "" && !seen[trimmed] {
+					seen[trimmed] = true
+					merged = append(merged, trimmed)
+				}
+			}
+			for _, l := range links {
+				if !seen[l] {
+					seen[l] = true
+					merged = append(merged, l)
+				}
+			}
+			links = merged
 		}
 		if err := s.substoreClient.UpdateSubscriptionNodes(c.Context(), subName, links); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
@@ -574,8 +804,8 @@ func (s *APIServer) setupRoutes() {
 
 	// 5.2 SubStore 拓扑审计与自主整理 (Self-Healing Topology Reconciler)
 	s.app.Get("/api/substore/topology", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
 		audit, err := s.substoreClient.AuditTopology(c.Context())
 		if err != nil {
@@ -584,8 +814,8 @@ func (s *APIServer) setupRoutes() {
 		return c.JSON(audit)
 	})
 	s.app.Post("/api/substore/reconcile", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
 		audit, err := s.substoreClient.ReconcileTopology(c.Context())
 		if err != nil {
@@ -600,8 +830,8 @@ func (s *APIServer) setupRoutes() {
 
 	// 5.1.4 清理指定订阅中的失效 socks5 节点 (带快照备份)
 	s.app.Post("/api/substore/cleanup", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
 		var req struct {
 			Subscription string `json:"subscription"`
@@ -621,8 +851,8 @@ func (s *APIServer) setupRoutes() {
 
 	// 5.1.4.1 平退并删除 SubStore 中历史残留的旧三层独立订阅 (ashan-transit-direct, ashan-resi-direct, ashan-chain, ashan-tw-resi)
 	s.app.Post("/api/substore/purge-legacy", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
 		purged, err := s.substoreClient.PurgeLegacyThreeTierSubs(c.Context())
 		if err != nil {
@@ -643,15 +873,11 @@ func (s *APIServer) setupRoutes() {
 
 	// 5.1.5 审计指定 File 生成配置的策略组引用完整性 (检查空引用与双域名连通性)
 	s.app.Get("/api/substore/audit", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
 		fileName := c.Query("file", "Q")
-		defaultTok := ""
-		if s.cfg != nil {
-			defaultTok = s.cfg.SubStore.ShareToken
-		}
-		token := c.Query("token", defaultTok)
+		token := c.Query("token", s.shareToken())
 		audit, err := s.substoreClient.AuditFileGroups(c.Context(), fileName)
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
@@ -671,6 +897,7 @@ func (s *APIServer) setupRoutes() {
 		curr := s.substoreClient.GetCurrentMode()
 		extSources := s.substoreClient.GetExternalSources()
 		return c.JSON(fiber.Map{
+			"enabled":          s.isSubStoreEnabled(),
 			"current_mode":     curr,
 			"allowed_modes":    []string{"external+self", "self", "external"},
 			"external_sources": extSources,
@@ -680,8 +907,8 @@ func (s *APIServer) setupRoutes() {
 
 	// 5.1.7 动态切换组合订阅三模式并原子持久化 (支持传入 external_sources)
 	s.app.Post("/api/substore/mode", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
 		var req struct {
 			Mode            string   `json:"mode"`
@@ -721,8 +948,8 @@ func (s *APIServer) setupRoutes() {
 
 	// 5.1.7.2 动态更新或添加外部订阅 (支持直接传入 URL 联动 SubStore 自动创建，Issue #19)
 	s.app.Post("/api/external/subs", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
 		var req struct {
 			Sources     []string `json:"sources"`
@@ -768,15 +995,18 @@ func (s *APIServer) setupRoutes() {
 			curr := s.substoreClient.GetCurrentMode()
 			_, _ = s.substoreClient.SetMode(c.Context(), curr)
 			if s.snapshotMgr != nil {
-				s.snapshotMgr.TriggerAsyncWarmup([]string{"Q", "q", "ashan", "Ashan"})
+				s.snapshotMgr.TriggerAsyncWarmup(defaultSnapshotFiles)
 			}
-			customlog.Audit("upsert_external_source", c.IP(), subName, "success", fmt.Sprintf("Upserted external sub: %s (url=%s)", subName, req.URL))
+			maskedURL := customlog.MaskURL(req.URL)
+			customlog.Audit("upsert_external_source", c.IP(), subName, "success", fmt.Sprintf("Upserted external sub: %s (url=%s)", subName, maskedURL))
+			itemResp := item
+			itemResp.URL = maskedURL
 			return c.JSON(fiber.Map{
 				"status":  "ok",
 				"message": fmt.Sprintf("Remote subscription '%s' created in SubStore and mounted to active mode", subName),
 				"name":    subName,
-				"url":     req.URL,
-				"item":    item,
+				"url":     maskedURL,
+				"item":    itemResp,
 				"sources": s.substoreClient.GetExternalSources(),
 			})
 		}
@@ -823,8 +1053,8 @@ func (s *APIServer) setupRoutes() {
 
 	// 5.1.7.3 删除某个外部订阅 (支持 purge=true 联动物理删除，Issue #19)
 	s.app.Delete("/api/external/subs/:name", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
 		target := c.Params("name")
 		if target == "" {
@@ -911,11 +1141,9 @@ func (s *APIServer) setupRoutes() {
 			})
 		}
 		if changed || c.QueryBool("probe", false) {
-			go func() {
-				checkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-				defer cancel()
-				s.scheduler.RunAllChecks(checkCtx, false)
-			}()
+			s.launchBackground(10*time.Minute, func(ctx context.Context) {
+				s.scheduler.RunAllChecks(ctx, false)
+			})
 		}
 		customlog.Audit("refresh_residential_nodes", c.IP(), "/api/monitor/residential/refresh", "success",
 			fmt.Sprintf("changed=%v count=%d", changed, syncStatus.NodeCount))
@@ -998,16 +1226,27 @@ func (s *APIServer) setupRoutes() {
 		}
 
 		current := s.substoreClient.GetConfig()
-		if req.URL != "" {
-			current.URL = strings.TrimRight(req.URL, "/")
+		if current == nil {
+			current = &config.SubStoreConfig{}
+		} else {
+			copied := *current
+			current = &copied
+		}
+		if req.URL != "" && req.URL != customlog.MaskURL(current.URL) {
+			trimmedURL := strings.TrimRight(strings.TrimSpace(req.URL), "/")
+			parsedURL, parseErr := url.Parse(trimmedURL)
+			if parseErr != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Hostname() == "" {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid substore url: must be http:// or https://"})
+			}
+			current.URL = trimmedURL
 		}
 		if req.Username != "" {
 			current.Username = req.Username
 		}
-		if req.Password != "" {
+		if req.Password != "" && req.Password != "******" && req.Password != customlog.MaskSecret(current.Password) {
 			current.Password = req.Password
 		}
-		if req.Token != "" {
+		if req.Token != "" && req.Token != "******" && req.Token != customlog.MaskSecret(current.Token) {
 			current.Token = req.Token
 		}
 		if req.Enabled != nil {
@@ -1033,14 +1272,23 @@ func (s *APIServer) setupRoutes() {
 		}
 
 		s.substoreClient.UpdateConfig(current)
-		s.cfg.SubStore = *current
-
+		s.configMu.Lock()
+		if s.cfg != nil {
+			s.cfg.SubStore = *current
+		}
+		cfgSnapshot := s.cfg.Clone()
 		cfgPath := s.configPath
+		s.configMu.Unlock()
+		if s.scheduler != nil {
+			s.scheduler.SetSubStoreConfig(*current)
+		}
+		s.syncSubStoreLifecycle(current.Enabled)
 		if cfgPath == "" {
 			cfgPath = "config.yaml"
 		}
-		if err := config.SaveConfig(cfgPath, s.cfg); err != nil {
-			customlog.Event(customlog.LevelError, "config", "save_failed", fmt.Sprintf("path=%s err=%v", cfgPath, err))
+		jsonSaved, yamlSaved, saveWarn, err := savePersistedSubstoreConfig(cfgSnapshot, cfgPath, current)
+		if err != nil {
+			customlog.Event(customlog.LevelError, "config", "save_substore_failed", fmt.Sprintf("path=%s err=%v", cfgPath, err))
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 				"error":   "save_config_failed",
 				"message": err.Error(),
@@ -1048,14 +1296,17 @@ func (s *APIServer) setupRoutes() {
 		}
 
 		customlog.Audit("update_substore_config", c.IP(), "/api/substore/config", "success",
-			fmt.Sprintf("url=%s enabled=%v", customlog.MaskURL(current.URL), current.Enabled))
+			fmt.Sprintf("url=%s enabled=%v json=%v yaml=%v", customlog.MaskURL(current.URL), current.Enabled, jsonSaved, yamlSaved))
 
 		return c.JSON(fiber.Map{
-			"status":   "ok",
-			"message":  "SubStore connection configuration updated, persisted, and hot-reloaded successfully",
-			"url":      customlog.MaskURL(current.URL),
-			"username": current.Username,
-			"enabled":  current.Enabled,
+			"status":         "ok",
+			"message":        "SubStore connection configuration updated, persisted, and hot-reloaded successfully",
+			"url":            customlog.MaskURL(current.URL),
+			"username":       current.Username,
+			"enabled":        current.Enabled,
+			"persisted_json": jsonSaved,
+			"persisted_yaml": yamlSaved,
+			"yaml_warning":   saveWarn,
 		})
 	}
 
@@ -1064,7 +1315,9 @@ func (s *APIServer) setupRoutes() {
 
 	// 5.2.0.1 整体配置从磁盘重载
 	s.app.Post("/api/config/reload", func(c *fiber.Ctx) error {
+		s.configMu.Lock()
 		cfgPath := s.configPath
+		s.configMu.Unlock()
 		if cfgPath == "" {
 			cfgPath = "config.yaml"
 		}
@@ -1077,13 +1330,31 @@ func (s *APIServer) setupRoutes() {
 			})
 		}
 
+		if newCfg.SpeedTest.SelfHostedURL10M != "" || newCfg.SpeedTest.SelfHostedURL30M != "" {
+			speedtest.SetSelfHostedSpeedURLs(newCfg.SpeedTest.SelfHostedURL10M, newCfg.SpeedTest.SelfHostedURL30M)
+		} else if u10, u30 := loadPersistedSpeedtestConfig(); u10 != "" || u30 != "" {
+			speedtest.SetSelfHostedSpeedURLsExact(u10, u30)
+			newCfg.SpeedTest.SelfHostedURL10M = u10
+			newCfg.SpeedTest.SelfHostedURL30M = u30
+		}
+		if persistedSub := loadPersistedSubstoreConfig(); shouldApplyPersistedSubstore(cfgPath, persistedSub) {
+			merged := applyPersistedSubstoreConfig(&newCfg.SubStore, persistedSub)
+			newCfg.SubStore = *merged
+		}
+
+		s.configMu.Lock()
 		s.cfg = newCfg
+		s.configMu.Unlock()
 		if s.substoreClient != nil {
 			s.substoreClient.UpdateConfig(&newCfg.SubStore)
 		}
-		if s.scheduler != nil {
-			s.scheduler.ReloadMonitoredNodes(newCfg.Monitor.Nodes)
+		if s.mcpServer != nil {
+			s.mcpServer.UpdateConfig(newCfg)
 		}
+		if s.scheduler != nil {
+			s.scheduler.ReloadConfig(newCfg)
+		}
+		s.syncSubStoreLifecycle(s.isSubStoreEnabled())
 		customlog.Audit("reload_config", c.IP(), cfgPath, "success", "Configuration reloaded from disk")
 
 		return c.JSON(fiber.Map{
@@ -1111,10 +1382,11 @@ func (s *APIServer) setupRoutes() {
 	// 5.2.0.3 系统与探测运行时诊断
 	s.app.Get("/api/utils/env", func(c *fiber.Ctx) error {
 		singboxAvail := false
-		bin := s.cfg.Probe.SingboxBin
-		if bin == "" {
-			bin = "sing-box"
+		singboxBinCfg := ""
+		if cfg := s.getConfig(); cfg != nil {
+			singboxBinCfg = cfg.Probe.SingboxBin
 		}
+		bin := probe.ResolveSingboxBinary(singboxBinCfg)
 		cmd := exec.Command(bin, "version")
 		if out, err := cmd.Output(); err == nil && len(out) > 0 {
 			singboxAvail = true
@@ -1134,8 +1406,8 @@ func (s *APIServer) setupRoutes() {
 
 	// 5.2.0.4 算子管道启停 API
 	s.app.Put("/api/substore/shares/:name/pipeline", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
 		shareName := c.Params("name")
 		var req struct {
@@ -1163,8 +1435,8 @@ func (s *APIServer) setupRoutes() {
 
 	// 5.2.0.5 删除 SubStore 资源 API (subs, collections, files)
 	s.app.Delete("/api/substore/:type/:name", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
 		itemType := c.Params("type")
 		itemName := c.Params("name")
@@ -1189,7 +1461,7 @@ func (s *APIServer) setupRoutes() {
 		if s.substoreClient == nil {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
 		}
-		if !s.cfg.SubStore.Enabled {
+		if !s.isSubStoreEnabled() {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
 				"error":   "substore_disabled",
 				"message": "SubStore integration is disabled in configuration",
@@ -1206,6 +1478,12 @@ func (s *APIServer) setupRoutes() {
 	s.app.Get("/api/substore/shares", func(c *fiber.Ctx) error {
 		if s.substoreClient == nil {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		}
+		if !s.isSubStoreEnabled() {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+				"error":   "substore_disabled",
+				"message": "SubStore integration is disabled in configuration",
+			})
 		}
 		role, _ := c.Locals("role").(Role)
 		manifest, err := s.manifestForResponse(c.Context(), role)
@@ -1224,6 +1502,12 @@ func (s *APIServer) setupRoutes() {
 		if s.substoreClient == nil {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
 		}
+		if !s.isSubStoreEnabled() {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+				"error":   "substore_disabled",
+				"message": "SubStore integration is disabled in configuration",
+			})
+		}
 		manifest, err := s.getManifestCached(c.Context())
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
@@ -1236,8 +1520,8 @@ func (s *APIServer) setupRoutes() {
 	})
 
 	s.app.Get("/api/substore/scripts/:name", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
 		name := c.Params("name")
 		content, err := s.substoreClient.GetScriptContent(c.Context(), name)
@@ -1267,8 +1551,8 @@ func (s *APIServer) setupRoutes() {
 	})
 
 	s.app.Put("/api/substore/scripts/:name", func(c *fiber.Ctx) error {
-		if s.substoreClient == nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+		if !s.requireSubStore(c) {
+			return nil
 		}
 		name := c.Params("name")
 		var body struct {
@@ -1297,10 +1581,10 @@ func (s *APIServer) setupRoutes() {
 		if nodeName == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "node query parameter required"})
 		}
+		limit := c.QueryInt("limit", 50)
 		if s.store == nil {
 			return c.JSON(fiber.Map{"status": "success", "count": 0, "history": []*store.SpeedHistoryItem{}})
 		}
-		limit := c.QueryInt("limit", 50)
 		history, err := s.store.GetSpeedHistory(c.Context(), nodeName, limit)
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
@@ -1320,6 +1604,7 @@ func (s *APIServer) setupRoutes() {
 		if s.scheduler == nil {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "scheduler not initialized"})
 		}
+		reveal := c.QueryBool("reveal", false)
 		var req struct {
 			NodeName    string `json:"node_name"`
 			IsStream    bool   `json:"is_stream"`
@@ -1331,13 +1616,20 @@ func (s *APIServer) setupRoutes() {
 			if err != nil {
 				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"status": "error", "error": err.Error()})
 			}
+			out := []*model.NodeProbeResult{res}
+			if !reveal {
+				out = MaskNodeProbeResults(out)
+			}
 			return c.JSON(fiber.Map{
 				"status": "success",
 				"count":  1,
-				"nodes":  []*model.NodeProbeResult{res},
+				"nodes":  out,
 			})
 		}
 		ranked := s.scheduler.RunSpeedTestAll(c.Context(), req.IsStream, req.DurationSec)
+		if !reveal {
+			ranked = MaskNodeProbeResults(ranked)
+		}
 		return c.JSON(fiber.Map{
 			"status": "success",
 			"count":  len(ranked),
@@ -1349,6 +1641,7 @@ func (s *APIServer) setupRoutes() {
 		if s.scheduler == nil {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "scheduler not initialized"})
 		}
+		reveal := c.QueryBool("reveal", false)
 		var allTransits []*model.NodeProbeResult
 		for _, st := range s.scheduler.GetStatus() {
 			if st.LastResult != nil && st.LastResult.NodeType == "transit" {
@@ -1356,6 +1649,9 @@ func (s *APIServer) setupRoutes() {
 			}
 		}
 		ranked := speedtest.RankNodes(allTransits)
+		if !reveal {
+			ranked = MaskNodeProbeResults(ranked)
+		}
 		return c.JSON(fiber.Map{
 			"status":  "success",
 			"count":   len(ranked),
@@ -1390,9 +1686,19 @@ func (s *APIServer) setupRoutes() {
 			}
 			chainResults := s.scheduler.GetChainResults()
 			if len(chainResults) > 0 {
-				results = append(results, chainResults...)
-			} else if s.orchestrator != nil {
-				for _, atom := range s.orchestrator.CollectAtoms() {
+				now := time.Now()
+				for _, cr := range chainResults {
+					if cr == nil {
+						continue
+					}
+					if cr.TestedAt.IsZero() || now.Sub(cr.TestedAt) > monitor.ChainResultFreshness {
+						cr.Online = false
+						cr.LatencyMs = 0
+					}
+					results = append(results, cr)
+				}
+			} else if orch := s.getOrchestrator(); orch != nil {
+				for _, atom := range orch.CollectAtoms() {
 					if atom.Kind == "chain" {
 						results = append(results, &model.NodeProbeResult{
 							ID:          atom.ID,
@@ -1425,6 +1731,12 @@ func (s *APIServer) setupRoutes() {
 	s.app.Post("/api/substore/sync-threetier", func(c *fiber.Ctx) error {
 		if s.scheduler == nil {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "scheduler not initialized"})
+		}
+		if !s.isSubStoreEnabled() {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+				"error":   "substore_disabled",
+				"message": "SubStore integration is disabled in configuration",
+			})
 		}
 		if err := s.scheduler.SyncThreeTierNow(c.Context()); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
@@ -1529,18 +1841,100 @@ func (s *APIServer) Start(addr string) error {
 	return s.app.Listen(addr)
 }
 
-// Shutdown 优雅关闭 HTTP 服务与关联后台资源 (支持带超时控制，等待在途请求处理完毕)
+func (s *APIServer) launchBackground(timeout time.Duration, fn func(context.Context)) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.bgMu.Lock()
+	if s.bgClosed || s.bgCtx == nil {
+		s.bgMu.Unlock()
+		return
+	}
+	s.bgWG.Add(1)
+	parent := s.bgCtx
+	s.bgMu.Unlock()
+
+	go func() {
+		defer s.bgWG.Done()
+		ctx, cancel := context.WithTimeout(parent, timeout)
+		defer cancel()
+		fn(ctx)
+	}()
+}
+
+// Shutdown 优雅关闭 HTTP 服务与关联后台资源 (先排空在途 HTTP 请求，再停止后台发布/预烘焙协程)
 func (s *APIServer) Shutdown(timeout time.Duration) error {
+	shutdownErr := s.app.ShutdownWithTimeout(timeout)
+	s.bgMu.Lock()
+	s.bgClosed = true
+	cancel := s.bgCancel
+	s.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.stopPolicyAutoSync()
 	if s.snapshotMgr != nil {
 		s.snapshotMgr.Stop()
 	}
 	if s.policyPublisher != nil {
 		s.policyPublisher.Close()
 	}
-	return s.app.ShutdownWithTimeout(timeout)
+	s.bgWG.Wait()
+	return shutdownErr
+}
+
+func (s *APIServer) resolveProbeTargetURL(target string) (string, bool) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return "", false
+	}
+	if s.scheduler != nil {
+		for _, st := range s.scheduler.GetStatus() {
+			if st == nil {
+				continue
+			}
+			if st.Config.URL != "" {
+				if st.Config.Name == target || st.Config.URL == target || MaskNodeURL(st.Config.URL) == target {
+					return st.Config.URL, true
+				}
+			}
+			if st.LastResult != nil && st.LastResult.OriginalURL != "" {
+				if st.LastResult.Name == target ||
+					st.LastResult.ID == target ||
+					model.StableNodeID(st.LastResult) == target ||
+					st.LastResult.OriginalURL == target ||
+					MaskNodeURL(st.LastResult.OriginalURL) == target {
+					return st.LastResult.OriginalURL, true
+				}
+			}
+		}
+	}
+	if cfg := s.getConfig(); cfg != nil {
+		for _, n := range cfg.Monitor.Nodes {
+			if n.URL != "" && (n.Name == target || n.URL == target || MaskNodeURL(n.URL) == target) {
+				return n.URL, true
+			}
+		}
+		for _, n := range cfg.Monitor.ResidentialNodes {
+			if n.URL != "" && (n.Name == target || n.URL == target || MaskNodeURL(n.URL) == target) {
+				return n.URL, true
+			}
+		}
+	}
+	if orch := s.getOrchestrator(); orch != nil {
+		for _, atom := range orch.CollectAtoms() {
+			if atom.URL != "" && (atom.Name == target || atom.ID == target || atom.URL == target || MaskNodeURL(atom.URL) == target) {
+				return atom.URL, true
+			}
+		}
+	}
+	return "", false
 }
 
 func (s *APIServer) handleProbe(c *fiber.Ctx) error {
+	if s.engine == nil {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "probe engine not initialized"})
+	}
 	var req model.BatchProbeRequest
 	if err := c.BodyParser(&req); err != nil {
 		customlog.Warnf("Failed to parse probe request body: %v", err)
@@ -1549,9 +1943,46 @@ func (s *APIServer) handleProbe(c *fiber.Ctx) error {
 		})
 	}
 
+	resolvedLinks := make([]string, 0, len(req.Links)+len(req.NodeNames))
+	seen := make(map[string]bool)
+	addLink := func(raw string) {
+		if raw != "" && !seen[raw] {
+			seen[raw] = true
+			resolvedLinks = append(resolvedLinks, raw)
+		}
+	}
+	for _, name := range req.NodeNames {
+		u, ok := s.resolveProbeTargetURL(name)
+		if !ok {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
+				"error": fmt.Sprintf("node %q not found for probe", name),
+			})
+		}
+		addLink(u)
+	}
+	for _, l := range req.Links {
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" {
+			continue
+		}
+		isMasked := strings.Contains(trimmed, "******") || strings.Contains(trimmed, "pbk=****") || strings.Contains(trimmed, "sid=****")
+		if isMasked || !strings.Contains(trimmed, "://") {
+			u, ok := s.resolveProbeTargetURL(trimmed)
+			if !ok {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+					"error": "masked or bare node target could not be resolved to an active node URL",
+				})
+			}
+			addLink(u)
+			continue
+		}
+		addLink(trimmed)
+	}
+	req.Links = resolvedLinks
+
 	if len(req.Links) == 0 {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"error": "links cannot be empty",
+			"error": "links or node_names cannot be empty",
 		})
 	}
 
@@ -1559,12 +1990,14 @@ func (s *APIServer) handleProbe(c *fiber.Ctx) error {
 	resp := s.engine.ProbeBatch(ctx, &req)
 
 	// 写入历史
-	for _, res := range resp.Results {
-		_ = s.store.SaveResult(ctx, res)
+	if s.store != nil {
+		for _, res := range resp.Results {
+			_ = s.store.SaveResult(ctx, res)
+		}
 	}
 
 	// 同步到 SubStore
-	if req.SyncSubStore && s.substoreClient != nil && s.cfg.SubStore.Enabled {
+	if req.SyncSubStore && s.substoreClient != nil && s.isSubStoreEnabled() {
 		// 显式包含全部已知分类（空分类传空切片），使 SyncGroups 空组清零可达（验收 G2）
 		groups := substore.NewFullGroupUpdateMap()
 		for _, res := range resp.Results {
@@ -1581,10 +2014,17 @@ func (s *APIServer) handleProbe(c *fiber.Ctx) error {
 		}
 	}
 
+	if !c.QueryBool("reveal", false) {
+		resp.Results = MaskNodeProbeResults(resp.Results)
+	}
+
 	return c.JSON(resp)
 }
 
 func (s *APIServer) handleGetHistory(c *fiber.Ctx) error {
+	if s.store == nil {
+		return c.JSON([]*model.NodeProbeResult{})
+	}
 	limit := c.QueryInt("limit", 50)
 	reveal := c.QueryBool("reveal", false)
 	records, err := s.store.GetRecentResults(c.Context(), limit)
@@ -1601,7 +2041,7 @@ func (s *APIServer) handleGetHistory(c *fiber.Ctx) error {
 	return c.JSON(records)
 }
 
-// removedNodeKeySet 汇总离线率剔除节点的匹配键（node_id/名称/URL）。
+// removedNodeKeySet 汇总离线率剔除节点的精确匹配键（优先稳定 node_id；仅对纯名称节点保留 name 兼容）。
 // 调度器内存剔除集合优先，持久化状态表（published=0）兜底，覆盖重启后状态机尚未重算的窗口。
 func (s *APIServer) removedNodeKeySet(ctx context.Context) map[string]bool {
 	out := map[string]bool{}
@@ -1616,8 +2056,12 @@ func (s *APIServer) removedNodeKeySet(ctx context.Context) map[string]bool {
 			}
 			if s.scheduler.IsNodeRemoved(id, st.Config.Name, st.Config.URL) {
 				out[id] = true
-				out[st.Config.Name] = true
-				out[st.Config.URL] = true
+				if st.Config.URL != "" {
+					out[st.Config.URL] = true
+					if ep := model.NodeEndpointKey(st.Config.URL); ep != "" {
+						out[ep] = true
+					}
+				}
 			}
 		}
 	}
@@ -1626,7 +2070,9 @@ func (s *APIServer) removedNodeKeySet(ctx context.Context) map[string]bool {
 			for _, row := range rows {
 				if !row.Published {
 					out[row.NodeID] = true
-					out[row.Name] = true
+					if row.NodeID == row.Name && row.Name != "" {
+						out[row.Name] = true
+					}
 				}
 			}
 		}
@@ -1637,6 +2083,9 @@ func (s *APIServer) removedNodeKeySet(ctx context.Context) map[string]bool {
 // handleGetGroupSubscription 提供纯文本节点订阅列表，可直接配置给 SubStore 作为订阅源。
 // 离线率规则已剔除（未发布）的节点一律排除，避免从反向订阅残留进 SubStore（验收 G1）。
 func (s *APIServer) handleGetGroupSubscription(c *fiber.Ctx) error {
+	if s.store == nil {
+		return c.Status(fiber.StatusServiceUnavailable).SendString("database store not initialized")
+	}
 	groupName := c.Params("group")
 	records, err := s.store.GetRecentResults(c.Context(), 200)
 	if err != nil {
@@ -1651,7 +2100,8 @@ func (s *APIServer) handleGetGroupSubscription(c *fiber.Ctx) error {
 		if seen[r.OriginalURL] {
 			continue
 		}
-		if removed[model.StableNodeID(r)] || removed[r.Name] || removed[r.OriginalURL] {
+		ep := model.NodeEndpointKey(r.OriginalURL)
+		if removed[model.StableNodeID(r)] || removed[r.OriginalURL] || (ep != "" && removed[ep]) {
 			continue
 		}
 
@@ -1682,9 +2132,13 @@ func (s *APIServer) handleGetGroupSubscription(c *fiber.Ctx) error {
 }
 
 func (s *APIServer) handleSyncSubStore(c *fiber.Ctx) error {
-	if !s.cfg.SubStore.Enabled {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"error": "substore is disabled in config",
+	if s.substoreClient == nil {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+	}
+	if !s.isSubStoreEnabled() {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error":   "substore_disabled",
+			"message": "SubStore integration is disabled in configuration",
 		})
 	}
 
@@ -1843,7 +2297,7 @@ func (s *APIServer) handleAISummary(c *fiber.Ctx) error {
 			case model.FaultResidentialTunnelOffline:
 				aiInstruction = fmt.Sprintf("【家宽隧道离线】中转机(%s)正常但家庭端隧道断开或连接被拒。严禁更换端口，请核查家庭光猫/穿透客户端或稍候自动恢复。", targetIP)
 			case model.FaultTransitRelayDown:
-				aiInstruction = fmt.Sprintf("【中转宿主机故障】中转跳板机(%s)网络中断或宕机。请排查懒猫云宿主机网络与容器运行状态。", targetIP)
+				aiInstruction = fmt.Sprintf("【中转宿主机故障】中转跳板机(%s)网络中断或宕机。请排查中转宿主机网络与容器运行状态。", targetIP)
 			case model.FaultResidentialDirectBlocked:
 				aiInstruction = "【家宽直连受阻】国内直连受阻但海外隧道正常。系统已自动合成全网状链式中继(ashan-chain)，无需换端口或人工干预。"
 			case model.FaultProbeEngineError:
@@ -2006,16 +2460,12 @@ func (s *APIServer) handleAlerts(c *fiber.Ctx) error {
 
 // handleVerifySubscription 综合订阅全量校验：双域名分享链接本地可达测试 + 策略组及连接统计 + 仅自建节点延迟/送中/分流报告 + 组合创建正确性证明
 func (s *APIServer) handleVerifySubscription(c *fiber.Ctx) error {
-	if s.substoreClient == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "substore client not initialized"})
+	if !s.requireSubStore(c) {
+		return nil
 	}
 
 	fileName := c.Query("file", "Q")
-	defaultTok := ""
-	if s.cfg != nil {
-		defaultTok = s.cfg.SubStore.ShareToken
-	}
-	token := c.Query("token", defaultTok)
+	token := c.Query("token", s.shareToken())
 	reveal := c.QueryBool("reveal", false)
 
 	ctx := c.Context()
@@ -2044,13 +2494,15 @@ func (s *APIServer) handleVerifySubscription(c *fiber.Ctx) error {
 		}
 	}
 
-	// 2. 本地对 free.1992004.xyz 和 sub.ashanzzz.com 分享链接进行连通性与防墙测试
+	// 2. 本地对已配置的分享域名链接进行连通性与防墙测试
 	domainsCheck := substore.CheckShareDomains(ctx, fileName, token)
 	allDomainsReachable := true
+	reachableCount := 0
 	for _, d := range domainsCheck {
-		if !d.Reachable || d.PossibleGFW {
+		if d.Reachable && !d.PossibleGFW {
+			reachableCount++
+		} else {
 			allDomainsReachable = false
-			break
 		}
 	}
 
@@ -2178,8 +2630,16 @@ func (s *APIServer) handleVerifySubscription(c *fiber.Ctx) error {
 	// 4. 证明组合创建的正确性判定 (订阅无断链、策略组无悬空、至少有自建核心链路低延迟在线或链式中继)
 	compositeValid := audit.Valid && (len(audit.DanglingReferences) == 0) && (selfNodesOnlineCount > 0 || selfNodesResidentialChainedCount > 0)
 
-	summary := fmt.Sprintf("校验完成：双域名分享链接本地可达（free.1992004.xyz与sub.ashanzzz.com均未被墙且直连畅通）；共有 %d 个策略分组，每个分组连接数映射完整无悬空；已检测 %d 个自建节点（%d 个骨干专线在线，%d 个住宅家宽经专线链式中继正常，外部连接已按规则跳过检测）；自建连接均有延迟生效，证明组合订阅创建完全正确！",
-		audit.TotalGroups, selfNodesCount, selfNodesOnlineCount, selfNodesResidentialChainedCount)
+	var domainSummary string
+	if len(domainsCheck) == 0 {
+		domainSummary = "未配置分享域名探测"
+	} else if allDomainsReachable {
+		domainSummary = fmt.Sprintf("%d 个分享域名本地可达且未被阻断", len(domainsCheck))
+	} else {
+		domainSummary = fmt.Sprintf("%d/%d 个分享域名本地可达（存在异常域名，请查看 domains_check）", reachableCount, len(domainsCheck))
+	}
+	summary := fmt.Sprintf("校验完成：%s；共有 %d 个策略分组，每个分组连接数映射完整无悬空；已检测 %d 个自建节点（%d 个骨干专线在线，%d 个住宅家宽经专线链式中继正常，外部连接已按规则跳过检测）",
+		domainSummary, audit.TotalGroups, selfNodesCount, selfNodesOnlineCount, selfNodesResidentialChainedCount)
 
 	return c.JSON(fiber.Map{
 		"file_name":                      fileName,
@@ -2206,11 +2666,15 @@ func (s *APIServer) handleVPSManage(c *fiber.Ctx) error {
 	if s.vpsMgr == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "vps manager not initialized"})
 	}
+	reveal := c.QueryBool("reveal", false)
 	var infos []*vpsmgr.SoftwareInfo
 	if c.QueryBool("refresh", false) {
 		infos = s.vpsMgr.RefreshVPSInstances(c.Context())
 	} else {
 		infos = s.vpsMgr.ListVPSInstances(c.Context())
+	}
+	if !reveal {
+		infos = MaskVPSInfos(infos)
 	}
 	return c.JSON(fiber.Map{
 		"status":    "ok",
@@ -2354,14 +2818,25 @@ func (s *APIServer) handleHealPort(c *fiber.Ctx) error {
 	}
 	resp, err := s.vpsMgr.HealPort(c.Context(), req.NodeName, req.TargetPort, probeResults)
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(resp)
+		statusCode := fiber.StatusInternalServerError
+		errLower := strings.ToLower(err.Error())
+		switch {
+		case strings.Contains(errLower, "not found"):
+			statusCode = fiber.StatusNotFound
+		case strings.Contains(errLower, "forbidden"), strings.Contains(errLower, "ambiguous"), strings.Contains(errLower, "invalid"):
+			statusCode = fiber.StatusBadRequest
+		}
+		if resp == nil {
+			resp = &vpsmgr.PortHealResponse{NodeName: req.NodeName, Message: err.Error()}
+		} else if resp.Message == "" {
+			resp.Message = err.Error()
+		}
+		return c.Status(statusCode).JSON(resp)
 	}
 	// 触发立即重检并刷新大盘
-	go func() {
-		checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		s.scheduler.RunAllChecks(checkCtx, true)
-	}()
+	s.launchBackground(5*time.Minute, func(ctx context.Context) {
+		s.scheduler.RunAllChecks(ctx, true)
+	})
 	return c.JSON(resp)
 }
 
@@ -2534,9 +3009,10 @@ func (s *APIServer) handleGetSnapshotStatus(c *fiber.Ctx) error {
 	}
 	metas := s.snapshotMgr.GetMetas()
 	return c.JSON(fiber.Map{
-		"status":    "ok",
-		"count":     len(metas),
-		"snapshots": metas,
+		"status":           "ok",
+		"substore_enabled": s.isSubStoreEnabled(),
+		"count":            len(metas),
+		"snapshots":        metas,
 	})
 }
 
@@ -2544,6 +3020,12 @@ func (s *APIServer) handleGetSnapshotStatus(c *fiber.Ctx) error {
 func (s *APIServer) handleTriggerSnapshotWarmup(c *fiber.Ctx) error {
 	if s.snapshotMgr == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "snapshot manager not initialized"})
+	}
+	if !s.isSubStoreEnabled() {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error":   "substore_disabled",
+			"message": "SubStore integration is disabled in configuration",
+		})
 	}
 	var req struct {
 		Files     []string `json:"files"`
@@ -2567,7 +3049,8 @@ func (s *APIServer) handleTriggerSnapshotWarmup(c *fiber.Ctx) error {
 
 // handleGetAtoms 灵活查询系统所有原子节点
 func (s *APIServer) handleGetAtoms(c *fiber.Ctx) error {
-	if s.orchestrator == nil {
+	orch := s.getOrchestrator()
+	if orch == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "orchestrator not initialized"})
 	}
 	filter := monitor.AtomQueryFilter{
@@ -2576,7 +3059,7 @@ func (s *APIServer) handleGetAtoms(c *fiber.Ctx) error {
 		CleanOnly:     c.QueryBool("clean_only", false),
 		ChinaLeakOnly: c.QueryBool("china_leak_only", false) || c.QueryBool("leak_only", false),
 	}
-	atoms := s.orchestrator.QueryAtoms(filter)
+	atoms := orch.QueryAtoms(filter)
 	reveal := c.QueryBool("reveal", false)
 	if !reveal {
 		masked := make([]model.AtomNode, len(atoms))
@@ -2603,16 +3086,18 @@ func (s *APIServer) handleGetAtoms(c *fiber.Ctx) error {
 
 // handleGetCategories 获取全局分类统计大盘 (五维分组结构化概览)
 func (s *APIServer) handleGetCategories(c *fiber.Ctx) error {
-	if s.orchestrator == nil {
+	orch := s.getOrchestrator()
+	if orch == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "orchestrator not initialized"})
 	}
-	summary := s.orchestrator.GetCategoriesSummary()
+	summary := orch.GetCategoriesSummary()
 	return c.JSON(summary)
 }
 
 // handleEvaluateGroup 实时试算动态公式
 func (s *APIServer) handleEvaluateGroup(c *fiber.Ctx) error {
-	if s.orchestrator == nil {
+	orch := s.getOrchestrator()
+	if orch == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "orchestrator not initialized"})
 	}
 	var filter model.GroupFilter
@@ -2624,7 +3109,7 @@ func (s *APIServer) handleEvaluateGroup(c *fiber.Ctx) error {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": fmt.Sprintf("invalid custom_match_regex: %v", err)})
 		}
 	}
-	matched := s.orchestrator.EvaluateGroup(filter)
+	matched := orch.EvaluateGroup(filter)
 	reveal := c.QueryBool("reveal", false)
 	nodes := matched
 	if !reveal {
@@ -2678,10 +3163,12 @@ func (s *APIServer) handleSaveCustomGroup(c *fiber.Ctx) error {
 	}
 
 	syncNow := c.QueryBool("sync", true)
-	if syncNow && s.orchestrator != nil {
-		_ = s.orchestrator.SyncAllCustomGroups(c.Context())
-		if s.snapshotMgr != nil {
-			s.snapshotMgr.TriggerAsyncWarmup(append([]string{def.Name}, defaultSnapshotFiles...))
+	if syncNow {
+		if orch := s.getOrchestrator(); orch != nil {
+			_ = orch.SyncAllCustomGroups(c.Context())
+			if s.snapshotMgr != nil {
+				s.snapshotMgr.TriggerAsyncWarmup(append([]string{def.Name}, defaultSnapshotFiles...))
+			}
 		}
 	}
 
@@ -2725,10 +3212,11 @@ func (s *APIServer) handleDeleteCustomGroup(c *fiber.Ctx) error {
 
 // handleSyncCustomGroups 手动触发全部自定义分组同步至 Sub-Store
 func (s *APIServer) handleSyncCustomGroups(c *fiber.Ctx) error {
-	if s.orchestrator == nil {
+	orch := s.getOrchestrator()
+	if orch == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "orchestrator not initialized"})
 	}
-	if err := s.orchestrator.SyncAllCustomGroups(c.Context()); err != nil {
+	if err := orch.SyncAllCustomGroups(c.Context()); err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(fiber.Map{
@@ -2741,6 +3229,12 @@ func (s *APIServer) handleSyncCustomGroups(c *fiber.Ctx) error {
 func (s *APIServer) handleRebuildChains(c *fiber.Ctx) error {
 	if s.scheduler == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "scheduler not initialized"})
+	}
+	if !s.isSubStoreEnabled() {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error":   "substore_disabled",
+			"message": "SubStore integration is disabled in configuration",
+		})
 	}
 	if err := s.scheduler.SyncFiveGroupsNow(c.Context()); err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
@@ -2758,6 +3252,12 @@ func (s *APIServer) handleRebuildChains(c *fiber.Ctx) error {
 func (s *APIServer) handleSyncFiveGroups(c *fiber.Ctx) error {
 	if s.scheduler == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "scheduler not initialized"})
+	}
+	if !s.isSubStoreEnabled() {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error":   "substore_disabled",
+			"message": "SubStore integration is disabled in configuration",
+		})
 	}
 	if err := s.scheduler.SyncFiveGroupsNow(c.Context()); err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
@@ -2783,7 +3283,8 @@ func (s *APIServer) handleGetCustomChains(c *fiber.Ctx) error {
 
 // handleBindCustomChain 显式指定让某台线路机拉某台家宽 (满足用户“API让线路机拉家宽”需求)
 func (s *APIServer) handleBindCustomChain(c *fiber.Ctx) error {
-	if s.orchestrator == nil {
+	orch := s.getOrchestrator()
+	if orch == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "orchestrator not initialized"})
 	}
 	var req struct {
@@ -2797,20 +3298,18 @@ func (s *APIServer) handleBindCustomChain(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "both 'transit' and 'residential' node names are required"})
 	}
 
-	bind, err := s.orchestrator.BindExplicitChain(req.TransitNode, req.ResidentialNode)
+	bind, err := orch.BindExplicitChain(req.TransitNode, req.ResidentialNode)
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
 
 	if s.scheduler != nil {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
+		s.launchBackground(2*time.Minute, func(ctx context.Context) {
 			_ = s.scheduler.SyncFiveGroupsNow(ctx)
-			if s.snapshotMgr != nil {
+			if ctx.Err() == nil && s.snapshotMgr != nil {
 				s.snapshotMgr.TriggerAsyncWarmup(append([]string{"ashan-master", "ashan-纯净"}, defaultSnapshotFiles...))
 			}
-		}()
+		})
 	}
 
 	return c.JSON(fiber.Map{
@@ -2822,7 +3321,8 @@ func (s *APIServer) handleBindCustomChain(c *fiber.Ctx) error {
 
 // handleUnbindCustomChain 移除显式中继绑定 (满足“成功后删除旧家宽/旧中继”需求)
 func (s *APIServer) handleUnbindCustomChain(c *fiber.Ctx) error {
-	if s.orchestrator == nil {
+	orch := s.getOrchestrator()
+	if orch == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "orchestrator not initialized"})
 	}
 	var req struct {
@@ -2840,19 +3340,17 @@ func (s *APIServer) handleUnbindCustomChain(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "'target' (chain id, chain name or residential name) is required"})
 	}
 
-	if err := s.orchestrator.UnbindExplicitChain(target); err != nil {
+	if err := orch.UnbindExplicitChain(target); err != nil {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": err.Error()})
 	}
 
 	if s.scheduler != nil {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
+		s.launchBackground(2*time.Minute, func(ctx context.Context) {
 			_ = s.scheduler.SyncFiveGroupsNow(ctx)
-			if s.snapshotMgr != nil {
+			if ctx.Err() == nil && s.snapshotMgr != nil {
 				s.snapshotMgr.TriggerAsyncWarmup(append([]string{"ashan-master", "ashan-纯净"}, defaultSnapshotFiles...))
 			}
-		}()
+		})
 	}
 
 	return c.JSON(fiber.Map{

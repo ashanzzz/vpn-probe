@@ -272,3 +272,148 @@ func TestEvaluateOfflineRatesWritesFromGroup(t *testing.T) {
 		t.Fatalf("from_state empty: %+v", latest)
 	}
 }
+
+func TestComputeOfflineRateJitterAcrossSlotBoundary(t *testing.T) {
+	now := time.Now().Truncate(time.Minute)
+	p := testParams()
+	p.MinSlots = 6
+	p.MinCoverage = 0.4
+	// 6 次周期性巡检间隔 2m，但第 2、3 次稍微跨过槽边界（同在槽1区间），旧实现会吞并成 5 个有效槽从而掉入 insufficient_data
+	start := now.Add(-12 * time.Minute)
+	offsets := []time.Duration{
+		30 * time.Second,
+		2*time.Minute + 5*time.Second,
+		3*time.Minute + 58*time.Second, // 仅距上一条 1m53s，但跨不过固定 4m 边，旧逻辑与上一个落同槽
+		6*time.Minute + 2*time.Second,
+		8*time.Minute + 4*time.Second,
+		10*time.Minute + 6*time.Second,
+	}
+	var samples []*model.NodeProbeResult
+	for i, off := range offsets {
+		samples = append(samples, &model.NodeProbeResult{
+			ID: fmt.Sprintf("jit-%d", i), NodeID: "node-j", Name: "node-j", IsSelf: true,
+			Online: i != 0, LatencyMs: 80, TestedAt: start.Add(off), ProbeKind: model.ProbeKindHealth,
+		})
+	}
+	snap := ComputeOfflineRate(samples, now, p)
+	if !snap.Sufficient || snap.SlotsValid != 6 {
+		t.Fatalf("expected 6 valid slots despite boundary jitter, got %+v", snap)
+	}
+}
+
+func TestRateMachineInsufficientPreservesCooldown(t *testing.T) {
+	now := time.Now()
+	p := testParams()
+	m := newRateMachine(model.RuleStateRemoved, false, 4, 0, &now)
+	changed, _ := m.Evaluate(model.OfflineRateSnapshot{Sufficient: false}, p, now.Add(2*time.Minute))
+	if !changed || m.State != model.RuleStateInsufficientData {
+		t.Fatalf("expected insufficient_data, got %s", m.State)
+	}
+	if m.SlotsInState != 4 {
+		t.Fatalf("insufficient_data must preserve SlotsInState=4, got %d", m.SlotsInState)
+	}
+	// 恢复采样且连续在线>=2，由于 SlotsInState 保留且已满 5 槽，应立即进入 RECOVERING
+	changed, _ = m.Evaluate(model.OfflineRateSnapshot{Sufficient: true, OfflineRate: 0.2, LastOnline: true, ConsecutiveOnline: 2}, p, now.Add(4*time.Minute))
+	if !changed || m.State != model.RuleStateRecovering {
+		t.Fatalf("expected immediate transition to recovering once sufficient again, got %s", m.State)
+	}
+}
+
+func TestSchedulerMultiNATIsolationAndOfflineRate(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Monitor.OfflineRate = config.DefaultOfflineRateConfig()
+	cfg.Monitor.HealthCheckInterval = "2m"
+	cfg.Monitor.ResidentialSource.CachePath = filepath.Join(t.TempDir(), "resi-cache.json")
+	st, err := store.NewStore(filepath.Join(t.TempDir(), "nat.db"))
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer st.Close()
+	s := NewScheduler(cfg, nil, st, nil)
+
+	n1 := config.MonitoredNode{
+		Name:        "HK-HKG3-NAT",
+		URL:         "vless://u1@216.236.60.76:25562#HK-HKG3-NAT",
+		IsSelf:      true,
+		VPSID:       "10674",
+		PublicPort:  25562,
+		PrivatePort: 40001,
+	}
+	n2 := config.MonitoredNode{
+		Name:        "HK-HKG3-NAT-919",
+		URL:         "vless://u2@216.236.60.76:58640#HK-HKG3-NAT-919",
+		IsSelf:      true,
+		VPSID:       "10919",
+		PublicPort:  58640,
+		PrivatePort: 40002,
+	}
+	s.UpsertTransitNode(n1)
+	s.UpsertTransitNode(n2)
+
+	status := s.GetStatus()
+	if len(status) != 2 {
+		t.Fatalf("expected 2 isolated NAT instances on same IP, got %d", len(status))
+	}
+	st1 := status["HK-HKG3-NAT"]
+	st2 := status["HK-HKG3-NAT-919"]
+	if st1 == nil || st2 == nil || st1.LastResult == nil || st2.LastResult == nil {
+		t.Fatalf("missing node states: st1=%v st2=%v", st1, st2)
+	}
+	id1 := model.StableNodeID(st1.LastResult)
+	id2 := model.StableNodeID(st2.LastResult)
+	if id1 == id2 {
+		t.Fatalf("expected distinct StableNodeIDs for multi-NAT instances, both=%s", id1)
+	}
+
+	// 同节点名冲突（第二个无后缀同名节点）也不覆盖前一个
+	n3 := config.MonitoredNode{
+		Name:        "HK-HKG3-NAT",
+		URL:         "vless://u3@216.236.60.76:59999#HK-HKG3-NAT",
+		IsSelf:      true,
+		VPSID:       "10920",
+		PublicPort:  59999,
+		PrivatePort: 40003,
+	}
+	s.UpsertTransitNode(n3)
+	if len(s.GetStatus()) != 3 {
+		t.Fatalf("expected 3 nodes even with duplicate display name on different VPSID, got %d", len(s.GetStatus()))
+	}
+
+	// 仅让 10674 离线率超标剔除，10919 保持正常；验证五组编排不会按同 IP/前缀误剔除 10919
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+	start := now.Add(-18 * time.Minute)
+	for i := 0; i < 8; i++ {
+		ts := start.Add(time.Duration(i)*2*time.Minute + time.Minute)
+		_ = st.SaveResult(ctx, &model.NodeProbeResult{
+			ID: fmt.Sprintf("n1-%d", i), NodeID: id1, VPSID: "10674", PrivatePort: 40001,
+			Name: n1.Name, OriginalURL: n1.URL, Protocol: "vless", NodeType: "transit", IsSelf: true,
+			Online: false, LatencyMs: 0, ProbeKind: model.ProbeKindHealth, TestedAt: ts,
+		})
+		_ = st.SaveResult(ctx, &model.NodeProbeResult{
+			ID: fmt.Sprintf("n2-%d", i), NodeID: id2, VPSID: "10919", PrivatePort: 40002,
+			Name: n2.Name, OriginalURL: n2.URL, Protocol: "vless", NodeType: "transit", IsSelf: true,
+			Online: true, LatencyMs: 45, ProbeKind: model.ProbeKindHealth, TestedAt: ts,
+		})
+	}
+	s.evaluateOfflineRates(ctx, "run-nat", true)
+	if !s.IsNodeRemoved(id1, n1.Name, n1.URL) {
+		t.Fatalf("expected 10674 to be removed")
+	}
+	if s.IsNodeRemoved(id2, n2.Name, n2.URL) {
+		t.Fatalf("10919 on same host IP must NOT be removed")
+	}
+	removedIDs, removedURLs, removedNames, removedChains := s.currentRemovedSets()
+	r1 := &model.NodeProbeResult{NodeID: id1, VPSID: "10674", PrivatePort: 40001, Name: n1.Name, OriginalURL: n1.URL, Online: true, IsSelf: true}
+	r2 := &model.NodeProbeResult{NodeID: id2, VPSID: "10919", PrivatePort: 40002, Name: n2.Name, OriginalURL: n2.URL, Online: true, IsSelf: true}
+	r3 := &model.NodeProbeResult{NodeID: model.StableNodeID(&model.NodeProbeResult{VPSID: "10920", PrivatePort: 40003, OriginalURL: n3.URL}), VPSID: "10920", PrivatePort: 40003, Name: n3.Name, OriginalURL: n3.URL, Online: true, IsSelf: true}
+	payload := ClassifyIntoFiveGroupsWithPolicy([]*model.NodeProbeResult{r1, r2, r3}, nil, nil, FiveGroupPolicy{
+		RemovedIDs:      removedIDs,
+		RemovedURLs:     removedURLs,
+		RemovedNames:    removedNames,
+		RemovedChainIDs: removedChains,
+	})
+	if len(payload.TransitNodes) != 2 {
+		t.Fatalf("expected 10919 and duplicate-named 10920 to stay published while 10674 removed, got %v", payload.TransitNodes)
+	}
+}

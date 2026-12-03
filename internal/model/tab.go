@@ -13,7 +13,7 @@ type NodeTab struct {
 	ID          string   `json:"id"`                     // 唯一标识 (如 "transit", "residential", "group_transit", "group_self_all")
 	Name        string   `json:"name"`                   // 选项卡名称 (如 "线路机", "家宽", "自建-线路机", "自建-全部")
 	Type        TabType  `json:"type"`                   // atomic | composite
-	Icon        string   `json:"icon,omitempty"`         // 图标 (如 "🚀", "🏠", "☁️", "⚡", "🛡️")
+	Icon        string   `json:"icon,omitempty"`         // 图标语义键 (如 "transit", "residential", "external", "us", "jp")
 	Description string   `json:"description,omitempty"`  // 详细说明
 	Keywords    []string `json:"keywords,omitempty"`     // 匹配关键字/符号 (如 ["线路机", "4837", "IIJ", "SoftBank"], ["家宽", "美宽", "日宽"])
 	IncludeTabs []string `json:"include_tabs,omitempty"` // 包含/引用的其他选项卡 ID 列表 (节点组内嵌套选项卡)
@@ -29,7 +29,7 @@ type SubscriptionProfile struct {
 	Name            string   `json:"name"`                      // 订阅标识: "ashan", "Ashan", "Q", "q"
 	DisplayName     string   `json:"display_name"`              // 界面展示名: "Ashan 全量全家桶", "Q 高速骨干轻量组"
 	SelectedTabs    []string `json:"selected_tabs"`             // 多选包含的选项卡 ID 列表
-	IncludeExternal bool     `json:"include_external"`          // 是否包含外部商业机场连接 (蜂窝云)
+	IncludeExternal bool     `json:"include_external"`          // 是否包含外部商业机场连接
 	TargetFormat    string   `json:"target_format,omitempty"`   // 目标格式 (默认 mihomoConfig)
 	UpdatedAt       string   `json:"updated_at"`
 }

@@ -142,8 +142,8 @@ func (s *APIServer) handleSubscriptionInspect(c *fiber.Ctx) error {
 	// 4. Gather atoms from orchestrator to annotate proxy nodes
 	var atomMap = make(map[string]model.AtomNode)
 	var atoms []model.AtomNode
-	if s.orchestrator != nil {
-		atoms = s.orchestrator.CollectAtoms()
+	if orch := s.getOrchestrator(); orch != nil {
+		atoms = orch.CollectAtoms()
 		for _, a := range atoms {
 			atomMap[a.Name] = a
 		}
@@ -268,10 +268,19 @@ func (s *APIServer) handleSubscriptionInspect(c *fiber.Ctx) error {
 			}
 		} else {
 			// External groups
+			isExtSourceGroup := false
+			if s.substoreClient != nil {
+				for _, src := range s.substoreClient.GetExternalSources() {
+					if src != "" && (strings.EqualFold(gName, src) || strings.Contains(gName, src)) {
+						isExtSourceGroup = true
+						break
+					}
+				}
+			}
 			if strings.Contains(gName, "选择代理") || strings.Contains(gName, "手动选择") {
 				category = "entry_selector"
 				tags = append(tags, "全局入口")
-			} else if strings.Contains(gName, "节点") || strings.Contains(gName, "外部") || strings.Contains(gName, "蜂窝云") {
+			} else if isExtSourceGroup || strings.Contains(gName, "节点") || strings.Contains(gName, "外部") || strings.Contains(gName, "机场") {
 				category = "external_airport"
 				tags = append(tags, "外部机场")
 			} else {
@@ -337,7 +346,7 @@ func (s *APIServer) handleSubscriptionInspect(c *fiber.Ctx) error {
 						psum.Kind = "residential"
 						psum.IsSelfHosted = true
 						psum.Online = false
-					} else if upperName := strings.ToUpper(pName); strings.Contains(upperName, "IIJ") || strings.Contains(pName, "软银") || strings.Contains(upperName, "SOFTBANK") || strings.Contains(upperName, "4837") || strings.Contains(upperName, "LAX") || strings.Contains(pName, "洛杉矶") || strings.Contains(pName, "美西") || strings.Contains(upperName, "ACCK") || strings.Contains(upperName, "-SB") || strings.Contains(upperName, "SB-") || strings.Contains(pName, "自建") || strings.Contains(pName, "骨干") || strings.Contains(upperName, "TRANSIT") || strings.Contains(upperName, "AKILE") {
+					} else if upperName := strings.ToUpper(pName); strings.Contains(upperName, "IIJ") || strings.Contains(pName, "软银") || strings.Contains(upperName, "SOFTBANK") || strings.Contains(upperName, "4837") || strings.Contains(upperName, "LAX") || strings.Contains(pName, "洛杉矶") || strings.Contains(pName, "美西") || strings.Contains(upperName, "-SB") || strings.Contains(upperName, "SB-") || strings.Contains(pName, "自建") || strings.Contains(pName, "骨干") || strings.Contains(upperName, "TRANSIT") {
 						psum.Kind = "transit"
 						psum.IsSelfHosted = true
 						psum.Online = false

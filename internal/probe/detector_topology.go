@@ -1,11 +1,15 @@
 package probe
 
 import (
+	"context"
 	"fmt"
+	"net"
+	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"vpn-probe/internal/model"
@@ -73,8 +77,14 @@ func BuildNodeHopTrace(result *model.NodeProbeResult, parsed *ParsedNode, rawURL
 		})
 	}
 
-	// 3. Hop 3: 懒猫云 / 外部 NAT 中转宿主机与端口
-	natRegion := DetectNATRegion(serverHost, landingTag)
+	// 3. Hop 3: 外部 NAT 中转宿主机与端口
+	natRegion := ""
+	if result != nil && result.ExitCountry != "" && result.ExitCountry != "OTHER" {
+		natRegion = result.ExitCountry
+	}
+	if natRegion == "" {
+		natRegion = DetectNATRegion(serverHost, landingTag)
+	}
 	natTitle := fmt.Sprintf("NAT 中转机 (%s:%d)", serverHost, serverPort)
 	if serverPort == 0 {
 		natTitle = fmt.Sprintf("NAT 中转宿主 (%s)", serverHost)
@@ -133,22 +143,54 @@ func DetectRegionFromName(name, fallback string) string {
 	return fallback
 }
 
-// DetectNATRegion 识别 NAT 宿主所在区域 (支持 JP / US / HK / SG 等动态区域切换)
+var (
+	natGeoLookupMu      sync.Mutex
+	natGeoHTTPClient    = &http.Client{Timeout: 2 * time.Second}
+	natGeoLookupTimeout = 2 * time.Second
+	natGeoLookupFn      = func(host string) string {
+		ip := strings.TrimSpace(host)
+		if ip == "" || ip == "unknown-nat" {
+			return ""
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), natGeoLookupTimeout)
+		defer cancel()
+		if net.ParseIP(ip) == nil {
+			ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", ip)
+			if err != nil || len(ips) == 0 {
+				return ""
+			}
+			ip = ips[0].String()
+		}
+		geo := LookupGeo(ctx, natGeoHTTPClient, ip, "")
+		cc := strings.ToUpper(strings.TrimSpace(geo.CountryCode))
+		if cc == "GB" {
+			cc = "UK"
+		}
+		if cc == "" || cc == "OTHER" {
+			return ""
+		}
+		return cc
+	}
+)
+
+// DetectNATRegion 识别 NAT 宿主所在区域 (仅通过节点标签与 GeoIP 动态解析，绝不硬编码特定 IP 段或默认地区)
 func DetectNATRegion(host, tag string) string {
 	if reg := DetectRegionFromName(tag, ""); reg != "" {
 		return reg
 	}
-	// 懒猫云常见中转机 IP 启发式判定
-	if strings.HasPrefix(host, "167.104.") || strings.HasPrefix(host, "156.231.") {
-		return "JP"
+	trimmedHost := strings.TrimSpace(host)
+	if trimmedHost == "" || trimmedHost == "unknown-nat" {
+		return "OTHER"
 	}
-	if strings.HasPrefix(host, "45.192.") || strings.HasPrefix(host, "47.141.") {
-		return "US"
+	natGeoLookupMu.Lock()
+	fn := natGeoLookupFn
+	natGeoLookupMu.Unlock()
+	if fn != nil {
+		if reg := strings.ToUpper(strings.TrimSpace(fn(trimmedHost))); reg != "" && reg != "OTHER" {
+			return reg
+		}
 	}
-	if strings.HasPrefix(host, "216.236.") {
-		return "HK"
-	}
-	return "JP" // 默认中转区
+	return "OTHER"
 }
 
 // BuildTopologyOverview 将全量探测结果与节点清单聚合成四阶拓扑视图模型
@@ -186,6 +228,10 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 		}
 
 		rawTag := res.Name
+		proto := strings.ToLower(strings.TrimSpace(res.Protocol))
+		if proto == "" && u != nil {
+			proto = strings.ToLower(strings.TrimSpace(u.Scheme))
+		}
 		isChain := res.NodeType == "chain" || strings.Contains(rawTag, "➔") || strings.Contains(rawTag, "链式") || (u != nil && (u.Query().Get("dialerProxy") != "" || u.Query().Get("dialer-proxy") != ""))
 
 		// Stage 2 直连专线线路机：仅注册为 Stage 2，绝不混入 Stage 3 (NAT) 或 Stage 4 (家宽)
@@ -221,6 +267,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 					TargetID:  "transit-" + tName,
 					StageFrom: 1,
 					StageTo:   2,
+					Proto:     proto,
 					LatencyMs: res.LatencyMs,
 					Status:    linkStatus,
 				}
@@ -250,7 +297,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 					ID:        "transit-" + transitName,
 					Name:      transitName,
 					Host:      transitName,
-					Country:   DetectRegionFromName(transitName, "US"),
+					Country:   DetectRegionFromName(transitName, "OTHER"),
 					Online:    res.Online,
 					LatencyMs: res.LatencyMs / 3,
 				}
@@ -265,9 +312,12 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 		if natKey == "" {
 			natKey = "unknown-nat"
 		}
-		portRegion := DetectNATRegion(natKey, landingTag)
+		portRegion := DetectRegionFromName(landingTag, "")
 		if res.ExitCountry != "" && res.ExitCountry != "OTHER" {
 			portRegion = res.ExitCountry
+		}
+		if portRegion == "" || portRegion == "OTHER" {
+			portRegion = DetectNATRegion(natKey, landingTag)
 		}
 		if natRegions[natKey] == nil {
 			natRegions[natKey] = make(map[string]bool)
@@ -280,7 +330,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 		if !exists {
 			natRelay = &model.TopologyNATRelayNode{
 				ID:       "nat-" + natKey,
-				Name:     fmt.Sprintf("懒猫云 NAT 中转 (%s)", portRegion),
+				Name:     fmt.Sprintf("NAT 中转 (%s)", portRegion),
 				Region:   portRegion,
 				PublicIP: natKey,
 				Online:   res.Online,
@@ -304,17 +354,22 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 				portItem = &model.TopologyNATPortItem{
 					Port:        serverPort,
 					Region:      portRegion,
-					TargetProto: res.Protocol,
+					TargetProto: proto,
 					TargetNode:  landingTag,
 					Online:      res.Online,
 					LatencyMs:   res.LatencyMs,
 				}
 				natRelay.Ports = append(natRelay.Ports, portItem)
 				summary.TotalPorts++
-			} else if res.Online {
-				portItem.Online = true
-				if portItem.LatencyMs == 0 || (res.LatencyMs > 0 && res.LatencyMs < portItem.LatencyMs) {
-					portItem.LatencyMs = res.LatencyMs
+			} else {
+				if portItem.TargetProto == "" && proto != "" {
+					portItem.TargetProto = proto
+				}
+				if res.Online {
+					portItem.Online = true
+					if portItem.LatencyMs == 0 || (res.LatencyMs > 0 && res.LatencyMs < portItem.LatencyMs) {
+						portItem.LatencyMs = res.LatencyMs
+					}
 				}
 			}
 		}
@@ -387,7 +442,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 
 			// Link: Transit (2) -> NAT (3)
 			t2nID := fmt.Sprintf("link-transit-%s-nat-%s-%d", transitName, natKey, serverPort)
-			edgeProto := res.Protocol
+			edgeProto := proto
 			if edgeProto == "" {
 				edgeProto = "vless"
 			}
@@ -413,7 +468,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 					StageFrom: 1,
 					StageTo:   3,
 					Port:      serverPort,
-					Proto:     res.Protocol,
+					Proto:     proto,
 					LatencyMs: res.LatencyMs,
 					Status:    linkStatus,
 				}
@@ -430,7 +485,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 				StageFrom: 3,
 				StageTo:   4,
 				Port:      serverPort,
-				Proto:     res.Protocol,
+				Proto:     proto,
 				LatencyMs: res.LatencyMs,
 				Status:    linkStatus,
 			}
@@ -441,7 +496,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 	for natKey, natRelay := range natMap {
 		if regs := natRegions[natKey]; len(regs) > 1 {
 			natRelay.Region = "MULTI"
-			natRelay.Name = fmt.Sprintf("懒猫云多区 NAT 中转 (%d区)", len(regs))
+			natRelay.Name = fmt.Sprintf("多区 NAT 中转 (%d区)", len(regs))
 		}
 	}
 

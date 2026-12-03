@@ -366,6 +366,8 @@ func TestExecutePortHeal_Xray_PortReplacementAndRollback(t *testing.T) {
 
 func TestAutoHealer_UpdateLocalConfigYAML_AtomicAndBackup(t *testing.T) {
 	tmpDir := t.TempDir()
+	backupDir := filepath.Join(tmpDir, "config-backups")
+	t.Setenv("VPN_PROBE_CONFIG_BACKUP_DIR", backupDir)
 	confPath := filepath.Join(tmpDir, "config.yaml")
 
 	initialYAML := `server:
@@ -396,13 +398,20 @@ monitor:
 		t.Errorf("config.yaml not updated properly: %s", string(data))
 	}
 
-	// 验证 .bak 备份已生成且包含 oldURL
-	bakData, err := os.ReadFile(confPath + ".bak")
-	if err != nil {
-		t.Fatalf("backup file not created: %v", err)
+	// 禁止在配置文件旁留下 .bak；备份必须落在 VPN_PROBE_CONFIG_BACKUP_DIR 且包含 oldURL
+	if _, err := os.Stat(confPath + ".bak"); !os.IsNotExist(err) {
+		t.Errorf("must not create sidecar .bak beside config.yaml")
 	}
-	if !strings.Contains(string(bakData), oldURL) {
-		t.Errorf("backup file does not contain oldURL: %s", string(bakData))
+	entries, err := os.ReadDir(backupDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 backup file in %s, got %d (err=%v)", backupDir, len(entries), err)
+	}
+	bakData, err := os.ReadFile(filepath.Join(backupDir, entries[0].Name()))
+	if err != nil {
+		t.Fatalf("read backup file: %v", err)
+	}
+	if !strings.Contains(string(bakData), oldURL) || strings.Contains(string(bakData), newURL) {
+		t.Errorf("backup file must hold oldURL, got: %s", string(bakData))
 	}
 }
 
@@ -552,6 +561,61 @@ func TestAutoHealer_RemoveNodeFromSubStore_PreciseHostMatch(t *testing.T) {
 	if !strings.Contains(final, "9.9.9.9:443#Relay-1.2.3.4") {
 		t.Errorf("Relay with tag was mistakenly removed! Content: %s", final)
 	}
+
+	t.Run("ambiguous IP refuses blanket deletion across multi-NAT", func(t *testing.T) {
+		natServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == "GET" && r.URL.Path == "/api/subs" {
+				content := "vless://u@216.236.60.76:25562#HK-HKG3-NAT\nvless://u@216.236.60.76:58640#HK-HKG3-NAT-919"
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(fmt.Sprintf(`{"status":"success","data":[{"name":"ashan-transit","content":%q}]}`, content)))
+				return
+			}
+			t.Fatalf("unexpected write %s %s when IP is ambiguous", r.Method, r.URL.Path)
+		}))
+		defer natServer.Close()
+
+		sc := substore.NewClient(&config.SubStoreConfig{Enabled: true, URL: natServer.URL})
+		h := &AutoHealer{substoreClient: sc}
+		if _, err := h.RemoveNodeFromSubStore(context.Background(), "216.236.60.76"); err == nil {
+			t.Fatalf("expected error for ambiguous IP with multiple NAT instances")
+		}
+	})
+
+	t.Run("exact host:port removes only target NAT instance", func(t *testing.T) {
+		var saved string
+		natServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == "GET" && r.URL.Path == "/api/subs" {
+				content := "vless://u@216.236.60.76:25562#HK-HKG3-NAT\nvless://u@216.236.60.76:58640#HK-HKG3-NAT-919"
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(fmt.Sprintf(`{"status":"success","data":[{"name":"ashan-transit","content":%q}]}`, content)))
+				return
+			}
+			if r.Method == "PATCH" && r.URL.Path == "/api/sub/ashan-transit" {
+				var body struct {
+					Content string `json:"content"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				saved = body.Content
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`{"status":"success"}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer natServer.Close()
+
+		sc := substore.NewClient(&config.SubStoreConfig{Enabled: true, URL: natServer.URL})
+		h := &AutoHealer{substoreClient: sc}
+		removed, err := h.RemoveNodeFromSubStore(context.Background(), "216.236.60.76:25562")
+		if err != nil || removed != 1 {
+			t.Fatalf("expected removed=1 err=nil, got %d %v", removed, err)
+		}
+		if strings.Contains(saved, "25562") || !strings.Contains(saved, "216.236.60.76:58640#HK-HKG3-NAT-919") {
+			t.Fatalf("expected only :25562 removed and :58640 preserved, got: %s", saved)
+		}
+	})
 }
 
 func TestAutoHealer_AddNodeToSubStore_PreventGhostSubCreation(t *testing.T) {

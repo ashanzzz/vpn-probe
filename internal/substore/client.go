@@ -18,16 +18,42 @@ import (
 	"vpn-probe/internal/model"
 )
 
+// SocksLivenessChecker 验证 socks/socks5 节点是否真实存活。
+// 返回 alive=true 表示节点存活应保留；仅当 err == nil && !alive 时才判定为死节点予以清理。
+type SocksLivenessChecker func(ctx context.Context, link string) (alive bool, err error)
+
 // Client SubStore REST API 客户端
 type Client struct {
-	mu         sync.RWMutex
-	cfg        *config.SubStoreConfig
-	httpClient *http.Client
+	mu           sync.RWMutex
+	cfg          *config.SubStoreConfig
+	httpClient   *http.Client
+	socksChecker SocksLivenessChecker
+}
+
+func cloneSubStoreConfig(cfg *config.SubStoreConfig) *config.SubStoreConfig {
+	if cfg == nil {
+		return nil
+	}
+	cp := *cfg
+	if cfg.ExternalSources != nil {
+		cp.ExternalSources = append([]string(nil), cfg.ExternalSources...)
+	}
+	if cfg.Domains != nil {
+		cp.Domains = append([]string(nil), cfg.Domains...)
+	}
+	if cfg.ShareDomains != nil {
+		cp.ShareDomains = append([]string(nil), cfg.ShareDomains...)
+	}
+	return &cp
 }
 
 func NewClient(cfg *config.SubStoreConfig) *Client {
+	cloned := cloneSubStoreConfig(cfg)
+	if cloned != nil && len(cloned.ShareDomains) > 0 {
+		SetShareDomains(cloned.ShareDomains)
+	}
 	return &Client{
-		cfg: cfg,
+		cfg: cloned,
 		httpClient: &http.Client{
 			Timeout: 90 * time.Second,
 		},
@@ -39,6 +65,19 @@ func (c *Client) SetHTTPClient(client *http.Client) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.httpClient = client
+}
+
+// SetSocksLivenessChecker 注入用于 CleanupDeadSocks 的节点存活校验回调。
+func (c *Client) SetSocksLivenessChecker(fn SocksLivenessChecker) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.socksChecker = fn
+}
+
+func (c *Client) getSocksLivenessChecker() SocksLivenessChecker {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.socksChecker
 }
 
 // getHTTPClient 获取当前生效的 HTTP 客户端 (并发读安全)
@@ -89,16 +128,31 @@ func ResolveFallbackURL(cfg *config.SubStoreConfig) string {
 
 // UpdateConfig 动态热更新 SubStore 连接参数 (并发写安全，支持无需重启进程切换地址或账密)
 func (c *Client) UpdateConfig(newCfg *config.SubStoreConfig) {
+	cloned := cloneSubStoreConfig(newCfg)
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.cfg = newCfg
+	c.cfg = cloned
+	c.mu.Unlock()
+	if cloned != nil && len(cloned.ShareDomains) > 0 {
+		SetShareDomains(cloned.ShareDomains)
+	}
 }
 
-// GetConfig 获取当前生效的 SubStore 配置 (并发读安全)
+// GetConfig 获取当前生效的 SubStore 配置副本 (并发读写安全，避免指针别名竞态)
 func (c *Client) GetConfig() *config.SubStoreConfig {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.cfg
+	return cloneSubStoreConfig(c.cfg)
+}
+
+// ResolveSelfSubName 返回配置的主自建订阅名称（优先 SelfSubName，默认回退 DefaultSelfSubscriptions[0]）。
+func (c *Client) ResolveSelfSubName() string {
+	if cfg := c.GetConfig(); cfg != nil && strings.TrimSpace(cfg.SelfSubName) != "" {
+		return strings.TrimSpace(cfg.SelfSubName)
+	}
+	if len(DefaultSelfSubscriptions) > 0 && DefaultSelfSubscriptions[0] != "" {
+		return DefaultSelfSubscriptions[0]
+	}
+	return "ashan-transit"
 }
 
 // GroupUpdateMap 按类别分组的节点链接集合
@@ -143,7 +197,7 @@ func (c *Client) SyncGroups(ctx context.Context, groups GroupUpdateMap) error {
 		_ = links
 		subName := c.getSubscriptionNameForCategory(cat)
 		if subName == "" {
-			logger.Warnf("[SUBSTORE] ⚠️ Subscription group for category '%s' is not configured; skipping to avoid polluting other groups", cat)
+			logger.Warnf("[SUBSTORE] Subscription group for category '%s' is not configured; skipping to avoid polluting other groups", cat)
 			continue
 		}
 		targetSubLinks[subName] = append(targetSubLinks[subName], links...)
@@ -458,7 +512,7 @@ func (c *Client) SyncFiveGroups(ctx context.Context, payload model.FiveGroupPayl
 		return fmt.Errorf("substore is not enabled")
 	}
 
-	logger.Sync("[SUBSTORE] 🚀 Starting 5-group subscription sync (Plan B)...")
+	logger.Sync("[SUBSTORE] Starting 5-group subscription sync (Plan B)...")
 
 	groups := []struct {
 		SubName     string
@@ -482,15 +536,12 @@ func (c *Client) SyncFiveGroups(ctx context.Context, payload model.FiveGroupPayl
 			errs = append(errs, fmt.Sprintf("update %s: %v", g.SubName, err))
 			logger.Warnf("[SUBSTORE] Update %s (%s): %v", g.SubName, g.DisplayName, err)
 		} else {
-			logger.Sync("[SUBSTORE] ✅ '%s' (%s) updated with %d nodes", g.SubName, g.DisplayName, len(g.Nodes))
+			logger.Sync("[SUBSTORE] '%s' (%s) updated with %d nodes", g.SubName, g.DisplayName, len(g.Nodes))
 		}
 	}
 
-	masterSubs := []string{"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other", "ashan-china-leak"}
+	masterSubs := append([]string(nil), DefaultSelfSubscriptions...)
 	extSources := c.GetExternalSources()
-	if len(extSources) == 0 {
-		extSources = []string{"蜂窝云"}
-	}
 	masterSubs = deduplicate(append(masterSubs, extSources...))
 
 	// 1. 同步更新 ashan-master 总合集
@@ -563,7 +614,7 @@ func (c *Client) SyncThreeTier(ctx context.Context, payload ThreeTierPayload) er
 		errs = append(errs, fmt.Sprintf("update ashan-transit-direct: %v", err))
 		logger.Warnf("[SUBSTORE] Update ashan-transit-direct: %v", err)
 	} else {
-		logger.Sync("[SUBSTORE] ✅ 'ashan-transit-direct' updated with %d transit nodes", len(payload.TransitDirectNodes))
+		logger.Sync("[SUBSTORE] 'ashan-transit-direct' updated with %d transit nodes", len(payload.TransitDirectNodes))
 	}
 
 	// 2. 同步 家宽机-直连 (ashan-resi-direct)
@@ -575,7 +626,7 @@ func (c *Client) SyncThreeTier(ctx context.Context, payload ThreeTierPayload) er
 		errs = append(errs, fmt.Sprintf("update ashan-resi-direct: %v", err))
 		logger.Warnf("[SUBSTORE] Update ashan-resi-direct: %v", err)
 	} else {
-		logger.Sync("[SUBSTORE] ✅ 'ashan-resi-direct' updated with %d residential nodes", len(payload.ResidentialNodes))
+		logger.Sync("[SUBSTORE] 'ashan-resi-direct' updated with %d residential nodes", len(payload.ResidentialNodes))
 	}
 
 	// 3. 同步 线路➔家宽链式代理 (ashan-chain)
@@ -587,15 +638,12 @@ func (c *Client) SyncThreeTier(ctx context.Context, payload ThreeTierPayload) er
 		errs = append(errs, fmt.Sprintf("update ashan-chain: %v", err))
 		logger.Warnf("[SUBSTORE] Update ashan-chain: %v", err)
 	} else {
-		logger.Sync("[SUBSTORE] ✅ 'ashan-chain' updated with %d chain nodes", len(payload.ChainNodes))
+		logger.Sync("[SUBSTORE] 'ashan-chain' updated with %d chain nodes", len(payload.ChainNodes))
 	}
 
-	// 4. 确保总集合 ashan-master 存在并包含自建分组与外部机场
-	masterSubs := []string{"ashan-transit", "ashan-us-resi", "ashan-jp-resi", "ashan-other", "ashan-china-leak"}
+	// 4. 确保总集合 ashan-master 存在并包含自建分组与已配置的外部机场
+	masterSubs := append([]string(nil), DefaultSelfSubscriptions...)
 	extSources := c.GetExternalSources()
-	if len(extSources) == 0 {
-		extSources = []string{"蜂窝云"}
-	}
 	masterSubs = deduplicate(append(masterSubs, extSources...))
 	masterPayload := map[string]any{
 		"name":                  "ashan-master",
@@ -652,7 +700,7 @@ func (c *Client) CreateOrUpdateRemoteSub(ctx context.Context, subName, displayNa
 	if err == nil {
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			resp.Body.Close()
-			logger.Sync("[SUBSTORE] ✅ Remote subscription '%s' patched successfully", subName)
+			logger.Sync("[SUBSTORE] Remote subscription '%s' patched successfully", subName)
 			return nil
 		}
 		resp.Body.Close()
@@ -680,7 +728,7 @@ func (c *Client) CreateOrUpdateRemoteSub(ctx context.Context, subName, displayNa
 		return fmt.Errorf("create remote sub failed with status %d: %s", postResp.StatusCode, string(respBody))
 	}
 
-	logger.Sync("[SUBSTORE] ✅ Remote subscription '%s' created successfully in SubStore", subName)
+	logger.Sync("[SUBSTORE] Remote subscription '%s' created successfully in SubStore", subName)
 	return nil
 }
 
@@ -728,13 +776,13 @@ func (c *Client) DeleteSubscription(ctx context.Context, subName string) error {
 	if resp.StatusCode >= 400 {
 		respBody, _ := io.ReadAll(resp.Body)
 		if isSubStoreNotFound(resp.StatusCode, respBody) {
-			logger.Sync("[SUBSTORE] 🗑️ Subscription '%s' already absent from SubStore (idempotent)", subName)
+			logger.Sync("[SUBSTORE] Subscription '%s' already absent from SubStore (idempotent)", subName)
 			return nil
 		}
 		return fmt.Errorf("delete subscription failed with status %d: %s", resp.StatusCode, string(respBody))
 	}
 
-	logger.Sync("[SUBSTORE] 🗑️ Subscription '%s' deleted from SubStore", subName)
+	logger.Sync("[SUBSTORE] Subscription '%s' deleted from SubStore", subName)
 	return nil
 }
 
@@ -763,7 +811,7 @@ func (c *Client) PurgeLegacyThreeTierSubs(ctx context.Context) (int, error) {
 			lastErr = err
 		} else {
 			purgedCount++
-			logger.Sync("[SUBSTORE] 🗑️ Legacy subscription '%s' purged or confirmed absent from SubStore", name)
+			logger.Sync("[SUBSTORE] Legacy subscription '%s' purged or confirmed absent from SubStore", name)
 		}
 	}
 	return purgedCount, lastErr

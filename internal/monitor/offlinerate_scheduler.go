@@ -14,7 +14,7 @@ import (
 
 // RateRuleParams 返回下发给前端的离线率规则参数。
 func (s *Scheduler) RateRuleParams() model.OfflineRateRuleParams {
-	return resolveRateParams(s.cfg).toModelParams()
+	return resolveRateParams(s.getConfig()).toModelParams()
 }
 
 // GetRateSnapshot 返回某节点的最近一次离线率快照。
@@ -36,43 +36,49 @@ func (s *Scheduler) GetRateSnapshots() map[string]model.OfflineRateSnapshot {
 	return out
 }
 
-// IsNodeRemoved 判断节点当前是否被离线率规则剔除发布（按 node_id/名称/URL 任一匹配）。
+// IsNodeRemoved 判断节点当前是否被离线率规则剔除发布（优先精确匹配 node_id，其次匹配 URL/端点；不再把名称当全局唯一键）。
 func (s *Scheduler) IsNodeRemoved(nodeID, name, rawURL string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if nodeID != "" && s.removedNodeIDs[nodeID] {
 		return true
 	}
-	if name != "" && s.removedNodeIDs[name] {
+	if rawURL != "" && s.removedNodeURLs != nil && s.removedNodeURLs[rawURL] {
 		return true
 	}
-	if rawURL != "" && s.removedNodeIDs[rawURL] {
+	if ep := model.NodeEndpointKey(rawURL); ep != "" && s.removedNodeURLs != nil && s.removedNodeURLs[ep] {
+		return true
+	}
+	if nodeID == "" && rawURL == "" && name != "" && s.removedNodeIDs[name] {
 		return true
 	}
 	return false
 }
 
-func (s *Scheduler) currentRemovedSets() (urls, names, chainURLs map[string]bool) {
+func (s *Scheduler) currentRemovedSets() (ids, urls, names, chainURLs map[string]bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	ids = map[string]bool{}
 	urls = map[string]bool{}
 	names = map[string]bool{}
 	chainURLs = map[string]bool{}
 	for k := range s.removedNodeIDs {
-		names[k] = true
+		ids[k] = true
+	}
+	for k := range s.removedNodeURLs {
 		urls[k] = true
 	}
 	for k := range s.removedChainIDs {
 		chainURLs[k] = true
 	}
-	return urls, names, chainURLs
+	return ids, urls, names, chainURLs
 }
 
 // evaluateOfflineRates 每轮健康巡检后运行离线率状态机（节点 + 链），
 // 持久化状态、写分组变更日志，并刷新内存中的剔除集合。
 // engineHealthy 为假时全局冻结：不推进任何状态机，只沿用已有剔除集合。
 func (s *Scheduler) evaluateOfflineRates(ctx context.Context, runID string, engineHealthy bool) {
-	p := resolveRateParams(s.cfg)
+	p := resolveRateParams(s.getConfig())
 	if !p.Enabled || s.store == nil {
 		return
 	}
@@ -103,13 +109,16 @@ func (s *Scheduler) evaluateOfflineRates(ctx context.Context, runID string, engi
 	}
 	s.mu.RLock()
 	var nodes []nodeInfo
-	for _, st := range s.nodeStates {
+	for key, st := range s.nodeStates {
 		if st == nil || !EligibleForRateRule(st.Config.IsSelf) {
 			continue
 		}
-		ni := nodeInfo{nodeID: st.Config.Name, name: st.Config.Name, url: st.Config.URL, isSelf: true}
+		nodeID := s.canonicalNodeIDFor(st.Config, key)
+		ni := nodeInfo{nodeID: nodeID, name: st.Config.Name, url: st.Config.URL, isSelf: true}
 		if st.LastResult != nil {
-			ni.nodeID = model.StableNodeID(st.LastResult)
+			if st.LastResult.NodeID != "" {
+				ni.nodeID = st.LastResult.NodeID
+			}
 			ni.nodeType = st.LastResult.NodeType
 			ni.online = st.LastResult.Online
 			ni.chinaExit = st.LastResult.ChinaExit
@@ -120,10 +129,30 @@ func (s *Scheduler) evaluateOfflineRates(ctx context.Context, runID string, engi
 	s.mu.RUnlock()
 
 	removedIDs := map[string]bool{}
+	removedURLs := map[string]bool{}
 	snapshots := map[string]model.OfflineRateSnapshot{}
 
 	for _, ni := range nodes {
-		snap := ComputeOfflineRate(byNode[ni.nodeID], now, p)
+		nodeSamples := byNode[ni.nodeID]
+		// 兼容旧历史行仅以裸名称写入 node_id 的场景（前提：未同时存在显式不同 node_id 串台）
+		if len(nodeSamples) == 0 && ni.name != "" && ni.name != ni.nodeID {
+			if legacy, err := s.store.GetNodeSamples(ctx, ni.name, from, now, []string{model.ProbeKindHealth}); err == nil && len(legacy) > 0 {
+				var filtered []*model.NodeProbeResult
+				nh, np, _ := model.ParseNodeEndpoint(ni.url)
+				for _, ls := range legacy {
+					lh, lp, _ := model.ParseNodeEndpoint(ls.OriginalURL)
+					if ls.NodeID != "" && ls.NodeID != ni.name && ls.NodeID != ni.nodeID {
+						continue
+					}
+					if nh != "" && np > 0 && lh != "" && lp > 0 && (lh != nh || lp != np) {
+						continue
+					}
+					filtered = append(filtered, ls)
+				}
+				nodeSamples = filtered
+			}
+		}
+		snap := ComputeOfflineRate(nodeSamples, now, p)
 		if snap.NodeID == "" {
 			snap.NodeID = ni.nodeID
 			snap.Name = ni.name
@@ -131,6 +160,11 @@ func (s *Scheduler) evaluateOfflineRates(ctx context.Context, runID string, engi
 			snap.NodeType = ni.nodeType
 		}
 		row, _ := s.store.GetOfflineRateState(ctx, ni.nodeID)
+		if row == nil && ni.name != "" && ni.name != ni.nodeID {
+			if legacyRow, _ := s.store.GetOfflineRateState(ctx, ni.name); legacyRow != nil {
+				row = legacyRow
+			}
+		}
 		var machine *rateMachine
 		var prevState model.GroupRuleState
 		var stateSince time.Time
@@ -148,9 +182,11 @@ func (s *Scheduler) evaluateOfflineRates(ctx context.Context, runID string, engi
 		snapshots[ni.nodeID] = snap
 		if !machine.Published {
 			removedIDs[ni.nodeID] = true
-			removedIDs[ni.name] = true
 			if ni.url != "" {
-				removedIDs[ni.url] = true
+				removedURLs[ni.url] = true
+				if ep := model.NodeEndpointKey(ni.url); ep != "" {
+					removedURLs[ep] = true
+				}
 			}
 		}
 		if changed {
@@ -241,7 +277,7 @@ func (s *Scheduler) evaluateOfflineRates(ctx context.Context, runID string, engi
 				}
 				landingRegion := ""
 				s.mu.RLock()
-				if st, ok := s.nodeStates[meta.LandingName]; ok && st != nil && st.LastResult != nil {
+				if _, st := s.findStateByQueryLocked(meta.LandingName); st != nil && st.LastResult != nil {
 					landingRegion = model.ResolveCountry(st.LastResult.ExitCountry, st.LastResult.Name)
 				}
 				s.mu.RUnlock()
@@ -279,6 +315,7 @@ func (s *Scheduler) evaluateOfflineRates(ctx context.Context, runID string, engi
 		s.rateSnapshots[k] = v
 	}
 	s.removedNodeIDs = removedIDs
+	s.removedNodeURLs = removedURLs
 	s.removedChainIDs = removedChains
 	s.mu.Unlock()
 }
@@ -288,7 +325,11 @@ func (s *Scheduler) runRetentionCleanup(ctx context.Context) {
 	if s.store == nil {
 		return
 	}
-	oc := s.cfg.Monitor.OfflineRate
+	cfg := s.getConfig()
+	if cfg == nil {
+		return
+	}
+	oc := cfg.Monitor.OfflineRate
 	parse := func(v string, def time.Duration) time.Duration {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			return d
@@ -358,9 +399,13 @@ func (s *Scheduler) recordNodeEvents(ctx context.Context, old, newRes *model.Nod
 	}
 }
 
+// ChainResultFreshness 链实测结果新鲜度上限（同时用于五组发布与 Atom 状态对齐，禁超期/缺失回退合成在线）。
+const ChainResultFreshness = 10 * time.Minute
+
 // FiveGroupPolicy 五组编排的发布资格策略（链实测 + 离线率剔除）。
 type FiveGroupPolicy struct {
 	ChainResults    map[string]*model.NodeProbeResult // nil 表示不校验链实测（兼容旧调用）
+	RemovedIDs      map[string]bool
 	RemovedURLs     map[string]bool
 	RemovedNames    map[string]bool
 	RemovedChainIDs map[string]bool // 按链 URL/名称/chain_id 任一匹配
@@ -372,7 +417,13 @@ func (pol FiveGroupPolicy) nodeRemoved(r *model.NodeProbeResult) bool {
 	if r == nil {
 		return false
 	}
+	if pol.RemovedIDs != nil && pol.RemovedIDs[model.StableNodeID(r)] {
+		return true
+	}
 	if pol.RemovedURLs != nil && pol.RemovedURLs[r.OriginalURL] {
+		return true
+	}
+	if ep := model.NodeEndpointKey(r.OriginalURL); ep != "" && pol.RemovedURLs != nil && pol.RemovedURLs[ep] {
 		return true
 	}
 	if pol.RemovedNames != nil && pol.RemovedNames[r.Name] {
@@ -494,8 +545,11 @@ func ClassifyIntoFiveGroupsWithPolicy(transits []*model.NodeProbeResult, resis [
 			payload.ChinaLeakNodes = append(payload.ChinaLeakNodes, ch)
 			continue
 		}
-		// 落地家宽隧道离线/机器宕机/中转宕机时链不可用，不发布（原子池仍可见，发布在此拦截；
+		// 落地家宽隧道离线/机器宕机/中转宕机或前置中转已离线时链不可用，不发布（原子池仍可见，发布在此拦截；
 		// 直连受阻 DirectBlocked 的家宽链式中继保留发布）
+		if transitPart != "" && transitRes != nil && !transitRes.Online {
+			continue
+		}
 		if landingRes != nil && !landingRes.Online && landingRes.Diagnostic != nil &&
 			(landingRes.Diagnostic.FaultType == model.FaultResidentialTunnelOffline ||
 				landingRes.Diagnostic.FaultType == model.FaultMachineDown ||
@@ -518,7 +572,7 @@ func ClassifyIntoFiveGroupsWithPolicy(transits []*model.NodeProbeResult, resis [
 			if probed == nil {
 				continue
 			}
-			if pol.ChainFreshness > 0 && !pol.Now.IsZero() && pol.Now.Sub(probed.TestedAt) > pol.ChainFreshness {
+			if pol.ChainFreshness > 0 && !pol.Now.IsZero() && (probed.TestedAt.IsZero() || pol.Now.Sub(probed.TestedAt) > pol.ChainFreshness) {
 				continue
 			}
 			if !probed.Online {

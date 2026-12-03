@@ -2,14 +2,69 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  /* === 主品牌色：纯黑主导 + 蓝色点缀 === */
+  --ashan-brand-black: #0f172a;
+  --ashan-brand-black-hover: #1e293b;
+  --ashan-brand-black-active: #020617;
+  --ashan-brand-blue: #2563eb;
+  --ashan-brand-blue-hover: #1d4ed8;
+  --ashan-brand-blue-soft: #eff6ff;
+
+  /* === 语义状态色 === */
+  --ashan-semantic-success: #15803d;
+  --ashan-semantic-warning: #b45309;
+  --ashan-semantic-danger: #dc2626;
+  --ashan-semantic-info: #2563eb;
+
+  /* === 中性灰阶 === */
+  --ashan-neutral-950: #0f172a;
+  --ashan-neutral-700: #334155;
+  --ashan-neutral-500: #64748b;
+  --ashan-neutral-300: #cbd5e1;
+  --ashan-neutral-200: #e2e8f0;
+  --ashan-neutral-100: #f1f5f9;
+  --ashan-neutral-50: #f8fafc;
+  --ashan-neutral-0: #ffffff;
+  --ashan-table-footer-bg: #f8fafc;
+
+  /* === 几何密度系统 === */
+  --ashan-header-h: 48px;
+  --ashan-toolbar-h: 44px;
+  --ashan-metric-h: 40px;
+  --ashan-row-h: 38px;
+  --ashan-row-h-dense: 36px;
+  --ashan-control-h: 32px;
+  --ashan-footer-h: 36px;
+  --ashan-radius-sm: 4px;
+  --ashan-radius-md: 6px;
+  --ashan-radius-pill: 999px;
+
+  /* === 排版系统 === */
+  --ashan-font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --ashan-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --ashan-fs-page-title: 18px;
+  --ashan-fs-section-title: 14px;
+  --ashan-fs-control: 12.5px;
+  --ashan-fs-table-body: 13px;
+  --ashan-fs-metric-val: 16px;
+  --ashan-fs-metric-label: 11px;
+  --ashan-fs-badge: 11px;
+  --ashan-fs-meta: 11px;
+}
+
 @layer base {
   body {
-    @apply bg-[#f6f8fa] text-slate-800 antialiased font-sans min-h-screen;
+    background-color: var(--ashan-neutral-50);
+    color: var(--ashan-neutral-950);
+    font-family: var(--ashan-font-ui);
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
     margin: 0;
   }
 }
 
-/* Custom scrollbar matching GitHub/DevTools */
+/* Custom slim industrial scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -18,14 +73,329 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #d0d7de;
+  background: #cbd5e1;
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #afb8c1;
+  background: #94a3b8;
 }
 
-/* Code & monospace blocks */
-pre, code {
-  font-family: 'JetBrains Mono', Consolas, Monaco, monospace;
+pre, code, .font-mono {
+  font-family: var(--ashan-font-mono);
+}
+
+@layer components {
+  /* === Ashan Unified Component System === */
+  .ashan-card {
+    background-color: var(--ashan-neutral-0);
+    border: 1px solid var(--ashan-neutral-200);
+    border-radius: var(--ashan-radius-md);
+  }
+
+  .ashan-toolbar {
+    min-height: var(--ashan-toolbar-h);
+    background-color: var(--ashan-neutral-0);
+    border: 1px solid var(--ashan-neutral-200);
+    border-radius: var(--ashan-radius-md);
+    padding: 6px 12px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .ashan-metric-strip {
+    min-height: var(--ashan-metric-h);
+    background-color: var(--ashan-neutral-0);
+    border: 1px solid var(--ashan-neutral-200);
+    border-radius: var(--ashan-radius-md);
+    padding: 6px 12px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 16px;
+  }
+
+  .ashan-table-wrap {
+    overflow: auto;
+    background-color: var(--ashan-neutral-0);
+    border: 1px solid var(--ashan-neutral-200);
+    border-radius: var(--ashan-radius-md);
+  }
+
+  .ashan-table {
+    border-collapse: separate;
+    border-spacing: 0;
+    table-layout: auto;
+    min-width: max-content;
+    width: 100%;
+    font-size: var(--ashan-fs-table-body);
+    text-align: left;
+    color: var(--ashan-neutral-950);
+  }
+
+  .ashan-table thead th {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    background-color: var(--ashan-neutral-50);
+    color: var(--ashan-neutral-700);
+    font-size: var(--ashan-fs-control);
+    font-weight: 600;
+    padding: 8px 12px;
+    min-height: 36px;
+    line-height: 1.35;
+    border-bottom: 1px solid var(--ashan-neutral-200);
+    white-space: nowrap;
+  }
+
+  .ashan-table tbody td {
+    padding: 6px 12px;
+    height: var(--ashan-row-h);
+    min-height: var(--ashan-row-h);
+    line-height: 1.4;
+    vertical-align: middle;
+    border-bottom: 1px solid var(--ashan-neutral-100);
+    background-color: var(--ashan-neutral-0);
+  }
+
+  .ashan-table.ashan-table-dense tbody td {
+    height: var(--ashan-row-h-dense);
+    min-height: var(--ashan-row-h-dense);
+    padding: 4px 10px;
+  }
+
+  .ashan-table tbody tr:hover td {
+    background-color: var(--ashan-neutral-50);
+  }
+
+  .ashan-table tfoot {
+    position: sticky;
+    bottom: 0;
+    z-index: 20;
+  }
+
+  .ashan-table tfoot td {
+    background-color: var(--ashan-table-footer-bg);
+    border-top: 1px solid var(--ashan-neutral-300);
+    padding: 6px 12px;
+    height: var(--ashan-footer-h);
+    font-size: var(--ashan-fs-control);
+    font-weight: 600;
+    color: var(--ashan-neutral-950);
+    white-space: nowrap;
+  }
+
+  .ashan-col-sticky-right {
+    position: sticky;
+    right: 0;
+    z-index: 5;
+    background-color: var(--ashan-neutral-0);
+    border-left: 1px solid var(--ashan-neutral-200);
+  }
+
+  .ashan-table thead th.ashan-col-sticky-right {
+    z-index: 15;
+    background-color: var(--ashan-neutral-50);
+  }
+
+  .ashan-table tbody td.ashan-col-sticky-right {
+    background-color: var(--ashan-neutral-0);
+  }
+
+  .ashan-table tbody tr:hover td.ashan-col-sticky-right {
+    background-color: var(--ashan-neutral-50);
+  }
+
+  .ashan-table tfoot td.ashan-col-sticky-right {
+    z-index: 25;
+    background-color: var(--ashan-table-footer-bg);
+  }
+
+  .ashan-num {
+    text-align: right;
+    font-family: var(--ashan-font-mono);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  .ashan-cell-truncate {
+    max-width: 260px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ashan-badge {
+    display: inline-flex;
+    align-items: center;
+    vertical-align: middle;
+    gap: 4px;
+    height: 20px;
+    padding: 0 8px;
+    line-height: 1.35;
+    border-radius: var(--ashan-radius-pill);
+    font-size: var(--ashan-fs-badge);
+    font-weight: 600;
+    border-width: 1px;
+    border-style: solid;
+    white-space: nowrap;
+  }
+
+  .badge-official { background-color: #f0fdf4; color: #15803d; border-color: #86efac; }
+  .badge-draft    { background-color: #fffbeb; color: #b45309; border-color: #fcd34d; }
+  .badge-void     { background-color: #f1f5f9; color: #475569; border-color: #cbd5e1; }
+  .badge-pending  { background-color: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
+  .badge-danger   { background-color: #fef2f2; color: #b91c1c; border-color: #fca5a5; }
+
+  .ashan-input {
+    width: 100%;
+    height: var(--ashan-control-h);
+    padding: 0 10px;
+    background-color: var(--ashan-neutral-0);
+    border: 1px solid var(--ashan-neutral-300);
+    border-radius: var(--ashan-radius-md);
+    font-size: var(--ashan-fs-control);
+    color: var(--ashan-neutral-950);
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .ashan-input::placeholder {
+    color: #94a3b8;
+  }
+
+  .ashan-input:focus {
+    outline: none;
+    border-color: var(--ashan-brand-blue);
+    box-shadow: 0 0 0 1px var(--ashan-brand-blue);
+  }
+
+  .ashan-input:disabled {
+    background-color: var(--ashan-neutral-100);
+    color: var(--ashan-neutral-500);
+    cursor: not-allowed;
+  }
+
+  .ashan-select {
+    width: 100%;
+    height: var(--ashan-control-h);
+    padding: 0 28px 0 10px;
+    background-color: var(--ashan-neutral-0);
+    border: 1px solid var(--ashan-neutral-300);
+    border-radius: var(--ashan-radius-md);
+    font-size: var(--ashan-fs-control);
+    color: var(--ashan-neutral-950);
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .ashan-select:focus {
+    outline: none;
+    border-color: var(--ashan-brand-blue);
+    box-shadow: 0 0 0 1px var(--ashan-brand-blue);
+  }
+
+  .ashan-select:disabled {
+    background-color: var(--ashan-neutral-100);
+    color: var(--ashan-neutral-500);
+    cursor: not-allowed;
+  }
+
+  .ashan-btn {
+    height: var(--ashan-control-h);
+    padding: 0 12px;
+    border-radius: var(--ashan-radius-md);
+    font-size: var(--ashan-fs-control);
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+    border-width: 1px;
+    border-style: solid;
+  }
+
+  .ashan-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .ashan-btn-primary {
+    background-color: var(--ashan-brand-black);
+    border-color: var(--ashan-brand-black);
+    color: #ffffff;
+  }
+  .ashan-btn-primary:hover:not(:disabled) {
+    background-color: var(--ashan-brand-black-hover);
+  }
+
+  .ashan-btn-secondary {
+    background-color: var(--ashan-neutral-0);
+    border-color: var(--ashan-neutral-300);
+    color: var(--ashan-neutral-700);
+  }
+  .ashan-btn-secondary:hover:not(:disabled) {
+    background-color: var(--ashan-neutral-100);
+    color: var(--ashan-neutral-950);
+  }
+
+  .ashan-btn-danger {
+    background-color: var(--ashan-semantic-danger);
+    border-color: var(--ashan-semantic-danger);
+    color: #ffffff;
+  }
+  .ashan-btn-danger:hover:not(:disabled) {
+    background-color: #b91c1c;
+  }
+
+  .ashan-btn-ghost {
+    background-color: transparent;
+    border-color: transparent;
+    color: var(--ashan-brand-blue);
+  }
+  .ashan-btn-ghost:hover:not(:disabled) {
+    background-color: var(--ashan-brand-blue-soft);
+  }
+
+  .ashan-segmented {
+    display: inline-flex;
+    align-items: center;
+    height: var(--ashan-control-h);
+    background-color: var(--ashan-neutral-100);
+    border: 1px solid var(--ashan-neutral-300);
+    border-radius: var(--ashan-radius-md);
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .ashan-seg-option {
+    height: 100%;
+    padding: 0 10px;
+    border-radius: var(--ashan-radius-sm);
+    font-size: var(--ashan-fs-control);
+    font-weight: 500;
+    color: var(--ashan-neutral-700);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1px solid transparent;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+  }
+
+  .ashan-seg-option:hover {
+    color: var(--ashan-neutral-950);
+  }
+
+  .ashan-seg-option.is-active {
+    background-color: var(--ashan-neutral-0);
+    color: var(--ashan-brand-black);
+    border-color: #94a3b8;
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  }
 }

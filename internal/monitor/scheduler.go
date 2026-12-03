@@ -29,7 +29,18 @@ type NodeState struct {
 	LastChecked time.Time              `json:"last_checked"`
 }
 
+// Clone 返回 NodeState 的深拷贝。
+func (ns *NodeState) Clone() *NodeState {
+	if ns == nil {
+		return nil
+	}
+	cp := *ns
+	cp.LastResult = ns.LastResult.Clone()
+	return &cp
+}
+
 type Scheduler struct {
+	cfgMu                 sync.RWMutex
 	cfg                   *config.Config
 	engine                *probe.Engine
 	store                 *store.Store
@@ -50,10 +61,58 @@ type Scheduler struct {
 	chainResults          map[string]*model.NodeProbeResult
 	rateSnapshots         map[string]model.OfflineRateSnapshot
 	removedNodeIDs        map[string]bool
+	removedNodeURLs       map[string]bool
 	removedChainIDs       map[string]bool
 	residentialNodes      []config.MonitoredNode
 	residentialSyncStatus ResidentialSyncStatus
 	cancel                context.CancelFunc
+}
+
+func (s *Scheduler) getConfig() *config.Config {
+	if s == nil {
+		return nil
+	}
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg.Clone()
+}
+
+func (s *Scheduler) isSubStoreEnabled() bool {
+	if s == nil {
+		return false
+	}
+	if s.substoreClient != nil {
+		if scCfg := s.substoreClient.GetConfig(); scCfg != nil {
+			return scCfg.Enabled
+		}
+	}
+	cfg := s.getConfig()
+	return cfg != nil && cfg.SubStore.Enabled
+}
+
+// SetSubStoreConfig 同步热更新后的 SubStore 配置至调度器快照。
+func (s *Scheduler) SetSubStoreConfig(subCfg config.SubStoreConfig) {
+	if s == nil {
+		return
+	}
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	if s.cfg == nil {
+		s.cfg = &config.Config{}
+	}
+	s.cfg.SubStore = subCfg
+}
+
+// ReloadConfig 在 /api/config/reload 后原子替换调度器配置快照并热同步节点列表。
+func (s *Scheduler) ReloadConfig(newCfg *config.Config) {
+	if s == nil || newCfg == nil {
+		return
+	}
+	cloned := newCfg.Clone()
+	s.cfgMu.Lock()
+	s.cfg = cloned
+	s.cfgMu.Unlock()
+	s.ReloadMonitoredNodes(cloned.Monitor.Nodes)
 }
 
 func (s *Scheduler) SetVPSManager(m *vpsmgr.Manager) {
@@ -115,17 +174,21 @@ func NewScheduler(
 
 	for _, n := range cfg.Monitor.Nodes {
 		if n.IsSelf {
-			nodeName := n.Name
-			if parsed, err := probe.ParseLink(n.URL); err == nil && parsed.Tag != "" {
-				nodeName = parsed.Tag
-			}
-			s.nodeStates[nodeName] = &NodeState{
+			nodeName := resolveNodeDisplayName(n)
+			n.Name = nodeName
+			stateKey := s.uniqueStateKeyLocked(n, "")
+			nodeID := s.canonicalNodeIDFor(n, stateKey)
+			s.nodeStates[stateKey] = &NodeState{
 				Config: n,
 				LastResult: &model.NodeProbeResult{
-					ID:          nodeName,
+					ID:          nodeID,
+					NodeID:      nodeID,
+					VPSID:       n.VPSID,
+					PrivatePort: n.PrivatePort,
 					Name:        nodeName,
 					OriginalURL: n.URL,
 					NodeType:    "transit",
+					IsSelf:      true,
 					Online:      false,
 					StatusText:  "待巡检",
 					ExitCountry: model.ResolveCountry("", nodeName),
@@ -160,16 +223,18 @@ func NewScheduler(
 		r := resiNodes[i]
 		if r.IsSelf || r.Name != "" || r.URL != "" {
 			r.IsSelf = true
-			nodeName := r.Name
-			if parsed, err := probe.ParseLink(r.URL); err == nil && parsed.Tag != "" {
-				nodeName = parsed.Tag
-			}
+			nodeName := resolveNodeDisplayName(r)
 			r.Name = nodeName
 			resiNodes[i] = r
-			s.nodeStates[nodeName] = &NodeState{
+			stateKey := s.uniqueStateKeyLocked(r, "")
+			nodeID := s.canonicalNodeIDFor(r, stateKey)
+			s.nodeStates[stateKey] = &NodeState{
 				Config: r,
 				LastResult: &model.NodeProbeResult{
-					ID:          nodeName,
+					ID:          nodeID,
+					NodeID:      nodeID,
+					VPSID:       r.VPSID,
+					PrivatePort: r.PrivatePort,
 					Name:        nodeName,
 					OriginalURL: r.URL,
 					NodeType:    "residential",
@@ -194,9 +259,302 @@ func NewScheduler(
 	return s
 }
 
+// monitoredNodeSameIdentity 判定两条节点配置是否指向同一物理/协议实体。
+// 优先级：1) 双方都有 VPSID 时必须同 VPSID 且主机/协议/私网端口不冲突；
+// 2) 否则按 (host, port, scheme) 复合网络端点精确匹配（禁止裸 IP 碰撞同 IP 多 NAT）；
+// 3) 仅在端点不冲突时才允许名称兜底。
+func monitoredNodeSameIdentity(a, b config.MonitoredNode) bool {
+	ah, ap, as := parseEndpoint(a.URL)
+	bh, bp, bs := parseEndpoint(b.URL)
+	va := strings.TrimSpace(a.VPSID)
+	vb := strings.TrimSpace(b.VPSID)
+
+	if va != "" && vb != "" {
+		if va != vb {
+			return false
+		}
+		if a.PrivatePort > 0 && b.PrivatePort > 0 && a.PrivatePort != b.PrivatePort {
+			return false
+		}
+		if ah != "" && bh != "" && ah != bh {
+			return false
+		}
+		if as != "" && bs != "" && as != bs {
+			return false
+		}
+		return true
+	}
+
+	if ah != "" && ap > 0 && bh != "" && bp > 0 {
+		return ah == bh && ap == bp && (as == "" || bs == "" || as == bs)
+	}
+
+	if a.URL != "" && b.URL != "" && a.URL == b.URL {
+		return true
+	}
+
+	an := strings.TrimSpace(a.Name)
+	bn := strings.TrimSpace(b.Name)
+	if an != "" && an == bn {
+		if ah == "" || bh == "" || ap == 0 || bp == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveNodeDisplayName(n config.MonitoredNode) string {
+	name := strings.TrimSpace(n.Name)
+	if name == "" && strings.TrimSpace(n.URL) != "" {
+		if parsed, err := probe.ParseLink(n.URL); err == nil && strings.TrimSpace(parsed.Tag) != "" {
+			name = strings.TrimSpace(parsed.Tag)
+		}
+	}
+	if name == "" {
+		name = strings.TrimSpace(n.URL)
+	}
+	return name
+}
+
+func (s *Scheduler) findMatchingStateLocked(n config.MonitoredNode) (string, *NodeState) {
+	va := strings.TrimSpace(n.VPSID)
+	nh, np, ns := parseEndpoint(n.URL)
+
+	// 1. 优先匹配同 VPSID + 同主机/协议/私网端口
+	if va != "" {
+		for key, st := range s.nodeStates {
+			if st == nil || strings.TrimSpace(st.Config.VPSID) != va {
+				continue
+			}
+			if monitoredNodeSameIdentity(st.Config, n) {
+				return key, st
+			}
+		}
+	}
+
+	// 2. 精确匹配 (host, port, scheme) 复合网络端点（排除不同 VPSID 冲突）
+	if nh != "" && np > 0 {
+		for key, st := range s.nodeStates {
+			if st == nil {
+				continue
+			}
+			sv := strings.TrimSpace(st.Config.VPSID)
+			if va != "" && sv != "" && va != sv {
+				continue
+			}
+			sh, sp, ss := parseEndpoint(st.Config.URL)
+			if sh == nh && sp == np && (ns == "" || ss == "" || ns == ss) {
+				return key, st
+			}
+		}
+	}
+
+	// 3. 名称匹配：
+	// - 若双方都没有 VPSID（或至少一方没有 VPSID）且同名称命中：先检查是否同 host 或可归并的端口变更（家宽动态换端口），
+	//   只有当同 IP 上已有多个同名称候选或不同 VPSID 冲突时才拒绝合并。
+	name := resolveNodeDisplayName(n)
+	if name != "" {
+		var nameCandidates []string
+		for key, st := range s.nodeStates {
+			if st == nil {
+				continue
+			}
+			sv := strings.TrimSpace(st.Config.VPSID)
+			if va != "" && sv != "" && va != sv {
+				continue
+			}
+			if key == name || st.Config.Name == name {
+				sh, sp, ss := parseEndpoint(st.Config.URL)
+				if nh != "" && sh != "" && nh == sh && np > 0 && sp > 0 && np != sp && (va == "" || sv == "") && (ns == "" || ss == "" || ns == ss) {
+					nameCandidates = append(nameCandidates, key)
+					continue
+				}
+				if monitoredNodeSameIdentity(st.Config, n) {
+					return key, st
+				}
+			}
+		}
+		if len(nameCandidates) == 1 {
+			key := nameCandidates[0]
+			return key, s.nodeStates[key]
+		}
+	}
+	return "", nil
+}
+
+func (s *Scheduler) uniqueStateKeyLocked(n config.MonitoredNode, currentKey string) string {
+	base := resolveNodeDisplayName(n)
+	if base == "" {
+		base = model.NodeEndpointKey(n.URL)
+	}
+	if base == currentKey {
+		return base
+	}
+	if existing, ok := s.nodeStates[base]; !ok || existing == nil || monitoredNodeSameIdentity(existing.Config, n) {
+		return base
+	}
+	// 同显示名已存在且属另一节点时，保留未冲突的原 key 或按 VPSID/端点追加后缀区分
+	if currentKey != "" {
+		if existing, ok := s.nodeStates[currentKey]; ok && existing != nil {
+			va := strings.TrimSpace(n.VPSID)
+			sv := strings.TrimSpace(existing.Config.VPSID)
+			if va == "" || sv == "" || va == sv {
+				return currentKey
+			}
+		}
+	}
+	ep := model.NodeEndpointKey(n.URL)
+	if vpsID := strings.TrimSpace(n.VPSID); vpsID != "" {
+		cand := base + "#vps:" + vpsID
+		if existing, ok := s.nodeStates[cand]; !ok || existing == nil || cand == currentKey || monitoredNodeSameIdentity(existing.Config, n) {
+			return cand
+		}
+		if ep != "" {
+			return cand + ":" + ep
+		}
+		return cand
+	}
+	if ep != "" {
+		return base + "#" + ep
+	}
+	return base
+}
+
+func (s *Scheduler) canonicalNodeIDFor(n config.MonitoredNode, stateKey string) string {
+	tmp := &model.NodeProbeResult{
+		Name:        n.Name,
+		OriginalURL: n.URL,
+		VPSID:       n.VPSID,
+		PrivatePort: n.PrivatePort,
+	}
+	if strings.TrimSpace(n.VPSID) != "" {
+		return model.StableNodeID(tmp)
+	}
+	if stateKey != "" && n.Name != "" && stateKey != n.Name {
+		if ep := model.NodeEndpointKey(n.URL); ep != "" {
+			return n.Name + "|" + ep
+		}
+		return stateKey
+	}
+	return model.StableNodeID(tmp)
+}
+
+func (s *Scheduler) findStateByProbeResultLocked(res *model.NodeProbeResult) (string, *NodeState) {
+	if res == nil {
+		return "", nil
+	}
+	if res.NodeID != "" {
+		for key, st := range s.nodeStates {
+			if st != nil && st.LastResult != nil && st.LastResult.NodeID == res.NodeID {
+				return key, st
+			}
+		}
+	}
+	if res.OriginalURL != "" {
+		for key, st := range s.nodeStates {
+			if st != nil && st.Config.URL == res.OriginalURL {
+				return key, st
+			}
+		}
+		rh, rp, rs := parseEndpoint(res.OriginalURL)
+		if rh != "" && rp > 0 {
+			for key, st := range s.nodeStates {
+				if st == nil {
+					continue
+				}
+				sh, sp, ss := parseEndpoint(st.Config.URL)
+				if sh == rh && sp == rp && (rs == "" || ss == "" || rs == ss) {
+					return key, st
+				}
+			}
+		}
+	}
+	if res.Name != "" {
+		if st, ok := s.nodeStates[res.Name]; ok && st != nil {
+			rh, rp, _ := parseEndpoint(res.OriginalURL)
+			sh, sp, _ := parseEndpoint(st.Config.URL)
+			if rh == "" || sh == "" || rp == 0 || sp == 0 || (rh == sh && rp == sp) {
+				return res.Name, st
+			}
+		}
+	}
+	return "", nil
+}
+
+func (s *Scheduler) findStateByQueryLocked(target string) (string, *NodeState) {
+	key, st, _ := s.findStateByQueryDetailedLocked(target)
+	return key, st
+}
+
+func (s *Scheduler) findStateByQueryDetailedLocked(target string) (string, *NodeState, bool) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return "", nil, false
+	}
+	for key, st := range s.nodeStates {
+		if st == nil {
+			continue
+		}
+		if st.LastResult != nil && st.LastResult.NodeID == target {
+			return key, st, false
+		}
+	}
+	if st, ok := s.nodeStates[target]; ok && st != nil {
+		return target, st, false
+	}
+	epTarget := model.NodeEndpointKey(target)
+	for key, st := range s.nodeStates {
+		if st == nil {
+			continue
+		}
+		if st.Config.URL == target || (epTarget != "" && model.NodeEndpointKey(st.Config.URL) == epTarget) {
+			return key, st, false
+		}
+	}
+	var nameMatchKey string
+	var nameMatch *NodeState
+	nameCount := 0
+	for key, st := range s.nodeStates {
+		if st == nil {
+			continue
+		}
+		if st.Config.Name == target || (st.LastResult != nil && (st.LastResult.Name == target || st.LastResult.ID == target)) {
+			nameMatchKey = key
+			nameMatch = st
+			nameCount++
+		}
+	}
+	if nameCount == 1 {
+		return nameMatchKey, nameMatch, false
+	}
+	if nameCount > 1 {
+		return "", nil, true
+	}
+	var vpsMatchKey string
+	var vpsMatch *NodeState
+	vpsCount := 0
+	for key, st := range s.nodeStates {
+		if st != nil && st.Config.VPSID == target {
+			vpsMatchKey = key
+			vpsMatch = st
+			vpsCount++
+		}
+	}
+	if vpsCount == 1 {
+		return vpsMatchKey, vpsMatch, false
+	}
+	if vpsCount > 1 {
+		return "", nil, true
+	}
+	return "", nil, false
+}
+
 func (s *Scheduler) residentialCachePath() string {
-	if s != nil && s.cfg != nil && strings.TrimSpace(s.cfg.Monitor.ResidentialSource.CachePath) != "" {
-		return strings.TrimSpace(s.cfg.Monitor.ResidentialSource.CachePath)
+	if cfg := s.getConfig(); cfg != nil && strings.TrimSpace(cfg.Monitor.ResidentialSource.CachePath) != "" {
+		return strings.TrimSpace(cfg.Monitor.ResidentialSource.CachePath)
+	}
+	if p := strings.TrimSpace(os.Getenv("VPN_PROBE_RESIDENTIAL_CACHE")); p != "" {
+		return p
 	}
 	return defaultResidentialCachePath
 }
@@ -233,14 +591,14 @@ func (s *Scheduler) GetResidentialNodes() []config.MonitoredNode {
 func (s *Scheduler) GetMonitoredNodeURL(target string) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if st, ok := s.nodeStates[target]; ok && st != nil && st.Config.URL != "" {
+	if _, st := s.findStateByQueryLocked(target); st != nil && st.Config.URL != "" {
 		return st.Config.URL, true
 	}
 	for _, st := range s.nodeStates {
 		if st == nil {
 			continue
 		}
-		if st.Config.Name == target || strings.Contains(st.Config.Name, target) || st.Config.URL == target {
+		if strings.Contains(st.Config.Name, target) {
 			return st.Config.URL, true
 		}
 	}
@@ -248,7 +606,8 @@ func (s *Scheduler) GetMonitoredNodeURL(target string) (string, bool) {
 }
 
 func (s *Scheduler) Start(ctx context.Context) {
-	if !s.cfg.Monitor.Enabled {
+	cfg := s.getConfig()
+	if cfg == nil || !cfg.Monitor.Enabled {
 		logger.Infof("Monitor scheduler is disabled in config")
 		return
 	}
@@ -257,7 +616,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	s.cancel = cancel
 
 	// 启动时自动对 SubStore 拓扑进行基线健康审计
-	if s.substoreClient != nil && s.cfg.SubStore.Enabled {
+	if s.substoreClient != nil && s.isSubStoreEnabled() {
 		go func() {
 			select {
 			case <-time.After(3 * time.Second):
@@ -268,37 +627,38 @@ func (s *Scheduler) Start(ctx context.Context) {
 			if err != nil {
 				logger.Warnf("[SUBSTORE] Initial topology audit warning: %v", err)
 			} else if !audit.Healthy {
-				logger.Warnf("[SUBSTORE] ⚠️ Topology discrepancies detected in SubStore (%d issues found). Use POST /api/substore/reconcile to auto-heal.", len(audit.Discrepancies))
+				logger.Warnf("[SUBSTORE] Topology discrepancies detected in SubStore (%d issues found). Use POST /api/substore/reconcile to auto-heal.", len(audit.Discrepancies))
 				for _, d := range audit.Discrepancies {
 					logger.Warnf("[SUBSTORE]   - %s", d)
 				}
 			} else {
-				logger.Sync("[SUBSTORE] ✅ SubStore topology is healthy and verified.")
+				logger.Sync("[SUBSTORE] SubStore topology is healthy and verified.")
 			}
 		}()
 	}
 
-	healthDur, _ := time.ParseDuration(s.cfg.Monitor.HealthCheckInterval)
+	healthDur, _ := time.ParseDuration(cfg.Monitor.HealthCheckInterval)
 	if healthDur <= 0 {
 		healthDur = 2 * time.Minute
 	}
 
-	gfwDur, _ := time.ParseDuration(s.cfg.Monitor.GFWCheckInterval)
+	gfwDur, _ := time.ParseDuration(cfg.Monitor.GFWCheckInterval)
 	if gfwDur <= 0 {
 		gfwDur = 15 * time.Minute
 	}
 
-	splitDur, _ := time.ParseDuration(s.cfg.Monitor.SplitCheckInterval)
+	splitDur, _ := time.ParseDuration(cfg.Monitor.SplitCheckInterval)
 	if splitDur <= 0 {
 		splitDur = 30 * time.Minute
 	}
 
-	logger.Infof("Monitor Scheduler started: %d nodes monitored", len(s.cfg.Monitor.Nodes))
+	logger.Infof("Monitor Scheduler started: %d nodes monitored", len(cfg.Monitor.Nodes))
 	logger.Infof("Intervals: Health/Latency=%s | GFW/送中=随健康巡检每轮执行 (gfw_check_interval=%s 仅保留兼容，不单独定时) | Split/分流=%s", healthDur, gfwDur, splitDur)
 
 	// 启动后立即拉取一次动态家宽源（若启用），再跑第一轮巡检
 	go func() {
-		if s.cfg.Monitor.ResidentialSource.Enabled && strings.TrimSpace(s.cfg.Monitor.ResidentialSource.URL) != "" {
+		curCfg := s.getConfig()
+		if curCfg != nil && curCfg.Monitor.ResidentialSource.Enabled && strings.TrimSpace(curCfg.Monitor.ResidentialSource.URL) != "" {
 			initCtx, cancel := context.WithTimeout(runCtx, 20*time.Second)
 			_, _ = s.RefreshResidentialNodes(initCtx)
 			cancel()
@@ -307,8 +667,8 @@ func (s *Scheduler) Start(ctx context.Context) {
 	}()
 
 	// 定时器 5: 周期性从 personal-vps-monitor 拉取懒猫云动态家宽出口订阅 (变更后原子更新缓存并触发巡检，失败则保留本地缓存)
-	if s.cfg.Monitor.ResidentialSource.Enabled && strings.TrimSpace(s.cfg.Monitor.ResidentialSource.URL) != "" {
-		resiDur, _ := time.ParseDuration(s.cfg.Monitor.ResidentialSource.RefreshInterval)
+	if cfg.Monitor.ResidentialSource.Enabled && strings.TrimSpace(cfg.Monitor.ResidentialSource.URL) != "" {
+		resiDur, _ := time.ParseDuration(cfg.Monitor.ResidentialSource.RefreshInterval)
 		if resiDur <= 0 {
 			resiDur = 5 * time.Minute
 		}
@@ -372,7 +732,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				if s.substoreClient != nil && s.cfg.SubStore.Enabled {
+				if s.substoreClient != nil && s.isSubStoreEnabled() {
 					logger.Sync("[SCHEDULE] Triggering 15-min periodic SubStore topology reconcile & node refresh...")
 					_, _ = s.substoreClient.ReconcileTopology(runCtx)
 					_ = s.RefreshNodesFromSubStore(runCtx)
@@ -426,7 +786,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	}()
 
 	// 启动 3 秒后尝试从 SubStore 动态扩展节点列表
-	if s.substoreClient != nil && s.cfg.SubStore.Enabled {
+	if s.substoreClient != nil && s.isSubStoreEnabled() {
 		go func() {
 			select {
 			case <-time.After(3 * time.Second):
@@ -442,7 +802,8 @@ func (s *Scheduler) Start(ctx context.Context) {
 // compares against the cached list, atomically updates residential_nodes.json & nodeStates on change,
 // skips when unchanged, and preserves local cache on upstream failure.
 func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
-	if s == nil || s.cfg == nil || !s.cfg.Monitor.ResidentialSource.Enabled || strings.TrimSpace(s.cfg.Monitor.ResidentialSource.URL) == "" {
+	cfg := s.getConfig()
+	if cfg == nil || !cfg.Monitor.ResidentialSource.Enabled || strings.TrimSpace(cfg.Monitor.ResidentialSource.URL) == "" {
 		return false, nil
 	}
 
@@ -450,7 +811,7 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 	defer s.residentialMu.Unlock()
 
 	cachePath := s.residentialCachePath()
-	fetched, err := FetchResidentialNodes(ctx, s.cfg.Monitor.ResidentialSource)
+	fetched, err := FetchResidentialNodes(ctx, cfg.Monitor.ResidentialSource)
 	now := time.Now()
 	if err != nil {
 		s.mu.Lock()
@@ -460,7 +821,7 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 		s.residentialSyncStatus.NodeCount = len(s.residentialNodes)
 		cachedCount := len(s.residentialNodes)
 		s.mu.Unlock()
-		logger.Warnf("[RESIDENTIAL-SYNC] ⚠️ Pull failed (%v); preserving local cache (%d nodes at %s)", err, cachedCount, cachePath)
+		logger.Warnf("[RESIDENTIAL-SYNC] Pull failed (%v); preserving local cache (%d nodes at %s)", err, cachedCount, cachePath)
 		return false, err
 	}
 
@@ -468,8 +829,8 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 	prevNodes := append([]config.MonitoredNode(nil), s.residentialNodes...)
 	statesInSync := true
 	for _, n := range fetched {
-		st, ok := s.nodeStates[n.Name]
-		if !ok || st == nil || st.Config.URL != n.URL || !st.Config.IsSelf {
+		_, st := s.findMatchingStateLocked(n)
+		if st == nil || st.Config.URL != n.URL || st.Config.Name != resolveNodeDisplayName(n) || !st.Config.IsSelf {
 			statesInSync = false
 			break
 		}
@@ -493,71 +854,56 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 	}
 
 	if err := saveResidentialCacheAtomic(cachePath, fetched); err != nil {
-		logger.Warnf("[RESIDENTIAL-SYNC] ⚠️ Failed to write atomic cache %s: %v", cachePath, err)
+		logger.Warnf("[RESIDENTIAL-SYNC] Failed to write atomic cache %s: %v", cachePath, err)
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	getEndpoint := func(rawURL string) string {
-		h, p, sch := parseEndpoint(rawURL)
-		if h != "" {
-			return fmt.Sprintf("%s:%d:%s", h, p, sch)
-		}
-		return rawURL
-	}
-
-	prevResiNames := make(map[string]bool, len(s.residentialNodes))
+	prevResiKeys := make(map[string]bool, len(s.residentialNodes))
 	for _, r := range s.residentialNodes {
-		if r.Name != "" {
-			prevResiNames[r.Name] = true
+		if key, _ := s.findMatchingStateLocked(r); key != "" {
+			prevResiKeys[key] = true
 		}
 	}
-	staticResiSet := make(map[string]bool, len(s.cfg.Monitor.ResidentialNodes))
-	for _, r := range s.cfg.Monitor.ResidentialNodes {
-		if r.Name != "" {
-			staticResiSet[r.Name] = true
+	staticResiKeys := make(map[string]bool, len(cfg.Monitor.ResidentialNodes))
+	for _, r := range cfg.Monitor.ResidentialNodes {
+		if key, _ := s.findMatchingStateLocked(r); key != "" {
+			staticResiKeys[key] = true
 		}
 	}
-	staticTransitSet := make(map[string]bool, len(s.cfg.Monitor.Nodes))
-	for _, n := range s.cfg.Monitor.Nodes {
-		if n.Name != "" {
-			staticTransitSet[n.Name] = true
+	staticTransitKeys := make(map[string]bool, len(cfg.Monitor.Nodes))
+	for _, n := range cfg.Monitor.Nodes {
+		if key, _ := s.findMatchingStateLocked(n); key != "" {
+			staticTransitKeys[key] = true
 		}
 	}
 
-	fetchedNames := make(map[string]bool, len(fetched))
-	for _, n := range fetched {
-		fetchedNames[n.Name] = true
-		ep := getEndpoint(n.URL)
+	fetchedKeys := make(map[string]bool, len(fetched))
+	for i := range fetched {
+		n := fetched[i]
+		n.IsSelf = true
+		n.Name = resolveNodeDisplayName(n)
+		fetched[i] = n
 
-		matchedKey := ""
-		if st, ok := s.nodeStates[n.Name]; ok && st != nil {
-			matchedKey = n.Name
-		} else {
-			for key, st := range s.nodeStates {
-				if st == nil {
-					continue
-				}
-				isResiState := (st.LastResult != nil && st.LastResult.NodeType == "residential") || prevResiNames[key] || model.IsResidentialNode(key, st.Config.URL, "")
-				if isResiState && getEndpoint(st.Config.URL) == ep {
-					matchedKey = key
-					break
-				}
-			}
-		}
-
-		if matchedKey != "" {
-			st := s.nodeStates[matchedKey]
-			if matchedKey != n.Name {
+		matchedKey, st := s.findMatchingStateLocked(n)
+		if matchedKey != "" && st != nil {
+			targetKey := s.uniqueStateKeyLocked(n, matchedKey)
+			if matchedKey != targetKey {
 				delete(s.nodeStates, matchedKey)
-				s.nodeStates[n.Name] = st
+				s.nodeStates[targetKey] = st
+				matchedKey = targetKey
 			}
+			fetchedKeys[matchedKey] = true
 			urlChanged := st.Config.URL != n.URL
 			st.Config = n
+			nodeID := s.canonicalNodeIDFor(n, matchedKey)
 			if st.LastResult == nil {
 				st.LastResult = &model.NodeProbeResult{
-					ID:          n.Name,
+					ID:          nodeID,
+					NodeID:      nodeID,
+					VPSID:       n.VPSID,
+					PrivatePort: n.PrivatePort,
 					Name:        n.Name,
 					OriginalURL: n.URL,
 					NodeType:    "residential",
@@ -567,7 +913,10 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 					ExitCountry: model.ResolveCountry("", n.Name),
 				}
 			} else {
-				st.LastResult.ID = n.Name
+				st.LastResult.ID = nodeID
+				st.LastResult.NodeID = nodeID
+				st.LastResult.VPSID = n.VPSID
+				st.LastResult.PrivatePort = n.PrivatePort
 				st.LastResult.Name = n.Name
 				st.LastResult.OriginalURL = n.URL
 				st.LastResult.NodeType = "residential"
@@ -579,10 +928,16 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 				}
 			}
 		} else {
-			s.nodeStates[n.Name] = &NodeState{
+			stateKey := s.uniqueStateKeyLocked(n, "")
+			nodeID := s.canonicalNodeIDFor(n, stateKey)
+			fetchedKeys[stateKey] = true
+			s.nodeStates[stateKey] = &NodeState{
 				Config: n,
 				LastResult: &model.NodeProbeResult{
-					ID:          n.Name,
+					ID:          nodeID,
+					NodeID:      nodeID,
+					VPSID:       n.VPSID,
+					PrivatePort: n.PrivatePort,
 					Name:        n.Name,
 					OriginalURL: n.URL,
 					NodeType:    "residential",
@@ -596,41 +951,45 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 	}
 
 	pruned := 0
-	for name, st := range s.nodeStates {
+	for key, st := range s.nodeStates {
 		if st == nil {
-			delete(s.nodeStates, name)
+			delete(s.nodeStates, key)
 			continue
 		}
-		if fetchedNames[name] || staticResiSet[name] || staticTransitSet[name] {
+		if fetchedKeys[key] || staticResiKeys[key] || staticTransitKeys[key] {
 			continue
 		}
-		isResiState := (st.LastResult != nil && st.LastResult.NodeType == "residential") || prevResiNames[name] || model.IsResidentialNode(name, st.Config.URL, "")
+		isResiState := (st.LastResult != nil && st.LastResult.NodeType == "residential") || prevResiKeys[key] || model.IsResidentialNode(st.Config.Name, st.Config.URL, "")
 		if isResiState {
-			delete(s.nodeStates, name)
+			delete(s.nodeStates, key)
 			pruned++
 		}
 	}
 
 	s.residentialNodes = append([]config.MonitoredNode(nil), fetched...)
 	s.residentialSyncStatus.Enabled = true
-	s.residentialSyncStatus.SourceURL = s.cfg.Monitor.ResidentialSource.URL
+	s.residentialSyncStatus.SourceURL = cfg.Monitor.ResidentialSource.URL
 	s.residentialSyncStatus.CachePath = cachePath
-	s.residentialSyncStatus.RefreshInterval = s.cfg.Monitor.ResidentialSource.RefreshInterval
-	s.residentialSyncStatus.NodeCount = len(fetched)
+	s.residentialSyncStatus.RefreshInterval = cfg.Monitor.ResidentialSource.RefreshInterval
 	s.residentialSyncStatus.UsingCacheFallback = false
+	s.residentialSyncStatus.NodeCount = len(fetched)
 	s.residentialSyncStatus.LastSyncAt = now
 	s.residentialSyncStatus.LastSuccessAt = now
 	s.residentialSyncStatus.LastChangedAt = now
 	s.residentialSyncStatus.LastError = ""
 
-	logger.Sync("[RESIDENTIAL-SYNC] ✅ Atomically updated %d dynamic residential nodes (pruned=%d, cache=%s)", len(fetched), pruned, cachePath)
+	logger.Sync("[RESIDENTIAL-SYNC] Atomically updated %d dynamic residential nodes (pruned=%d, cache=%s)", len(fetched), pruned, cachePath)
 	return true, nil
 }
 
 // RefreshNodesFromSubStore 从 SubStore 动态同步待监控的自建节点 (核心原则：外部连接绝不检测，仅检测自有服务)
 func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
-	if s.substoreClient == nil || !s.cfg.SubStore.Enabled {
+	if s.substoreClient == nil || !s.isSubStoreEnabled() {
 		return nil
+	}
+	cfg := s.getConfig()
+	if cfg == nil {
+		cfg = &config.Config{}
 	}
 
 	subs, err := s.substoreClient.GetSubscriptions(ctx)
@@ -744,7 +1103,7 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 
 	dynamicResiByName := make(map[string]bool, len(s.residentialNodes))
 	dynamicResiByEndpoint := make(map[string]bool, len(s.residentialNodes))
-	if s.cfg.Monitor.ResidentialSource.Enabled {
+	if cfg.Monitor.ResidentialSource.Enabled {
 		for _, r := range s.residentialNodes {
 			if r.Name != "" {
 				dynamicResiByName[r.Name] = true
@@ -757,22 +1116,13 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 
 	validSelfSet := make(map[string]bool)
 	for _, n := range dynamicNodes {
+		n.Name = resolveNodeDisplayName(n)
 		ep := getEndpoint(n.URL)
-		if s.cfg.Monitor.ResidentialSource.Enabled && (dynamicResiByName[n.Name] || dynamicResiByEndpoint[ep]) {
+		if cfg.Monitor.ResidentialSource.Enabled && (dynamicResiByName[n.Name] || dynamicResiByEndpoint[ep]) {
 			// 动态家宽源启用时，以 personal-vps-monitor 同步结果为准，不被 SubStore 旧副本覆盖
 			continue
 		}
-		matchedKey := ""
-		if _, ok := s.nodeStates[n.Name]; ok {
-			matchedKey = n.Name
-		} else {
-			for key, state := range s.nodeStates {
-				if getEndpoint(state.Config.URL) == ep {
-					matchedKey = key
-					break
-				}
-			}
-		}
+		matchedKey, st := s.findMatchingStateLocked(n)
 
 		isResi := model.IsResidentialNode(n.Name, n.URL, "") || s.isKnownResidentialLocked(n.Name, n.URL)
 		nodeType := "transit"
@@ -780,30 +1130,44 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 			nodeType = "residential"
 		}
 
-		if matchedKey != "" {
-			st := s.nodeStates[matchedKey]
-			if matchedKey != n.Name {
+		if matchedKey != "" && st != nil {
+			targetKey := s.uniqueStateKeyLocked(n, matchedKey)
+			if matchedKey != targetKey {
 				delete(s.nodeStates, matchedKey)
-				s.nodeStates[n.Name] = st
-				matchedKey = n.Name
+				s.nodeStates[targetKey] = st
+				matchedKey = targetKey
 			}
 			validSelfSet[matchedKey] = true
+			// 保留已配置的 VPSID / PublicPort / PrivatePort，避免 SubStore 纯文本链接冲掉实例元数据
+			n.VPSID = st.Config.VPSID
+			n.PublicPort = st.Config.PublicPort
+			n.PrivatePort = st.Config.PrivatePort
 			st.Config.URL = n.URL
 			st.Config.Name = n.Name
 			st.Config.IsSelf = true
+			nodeID := s.canonicalNodeIDFor(st.Config, matchedKey)
 			if st.LastResult != nil {
+				st.LastResult.ID = nodeID
+				st.LastResult.NodeID = nodeID
+				st.LastResult.VPSID = st.Config.VPSID
+				st.LastResult.PrivatePort = st.Config.PrivatePort
 				st.LastResult.Name = n.Name
 				st.LastResult.OriginalURL = n.URL
 				st.LastResult.NodeType = nodeType
 			}
 		} else {
-			validSelfSet[n.Name] = true
-			s.nodeStates[n.Name] = &NodeState{
+			stateKey := s.uniqueStateKeyLocked(n, "")
+			nodeID := s.canonicalNodeIDFor(n, stateKey)
+			validSelfSet[stateKey] = true
+			s.nodeStates[stateKey] = &NodeState{
 				Config: n,
 				LastResult: &model.NodeProbeResult{
+					ID:          nodeID,
+					NodeID:      nodeID,
 					Name:        n.Name,
 					OriginalURL: n.URL,
 					NodeType:    nodeType,
+					IsSelf:      true,
 					Online:      true,
 					ExitCountry: model.ResolveCountry("", n.Name),
 				},
@@ -812,27 +1176,39 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 	}
 
 	// 静态配置文件中显式标记为 is_self 的也保留 (含线路机与家宽机)
-	for _, n := range s.cfg.Monitor.Nodes {
+	for _, n := range cfg.Monitor.Nodes {
 		if n.IsSelf {
-			validSelfSet[n.Name] = true
+			if key, _ := s.findMatchingStateLocked(n); key != "" {
+				validSelfSet[key] = true
+			} else if n.Name != "" {
+				validSelfSet[n.Name] = true
+			}
 		}
 	}
-	for _, n := range s.cfg.Monitor.ResidentialNodes {
+	for _, n := range cfg.Monitor.ResidentialNodes {
 		if n.IsSelf {
-			validSelfSet[n.Name] = true
+			if key, _ := s.findMatchingStateLocked(n); key != "" {
+				validSelfSet[key] = true
+			} else if n.Name != "" {
+				validSelfSet[n.Name] = true
+			}
 		}
 	}
 	for _, n := range s.residentialNodes {
-		if n.IsSelf && n.Name != "" {
-			validSelfSet[n.Name] = true
+		if n.IsSelf && (n.Name != "" || n.URL != "") {
+			if key, _ := s.findMatchingStateLocked(n); key != "" {
+				validSelfSet[key] = true
+			} else if n.Name != "" {
+				validSelfSet[n.Name] = true
+			}
 		}
 	}
 
 	// 彻底清理掉非自建的外部节点 (外部连接不检测)
 	removedCount := 0
-	for name, state := range s.nodeStates {
-		if !validSelfSet[name] || !state.Config.IsSelf {
-			delete(s.nodeStates, name)
+	for key, state := range s.nodeStates {
+		if !validSelfSet[key] || !state.Config.IsSelf {
+			delete(s.nodeStates, key)
 			removedCount++
 		}
 	}
@@ -841,7 +1217,7 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 		logger.Infof("[MONITOR] Pruned %d external/non-self nodes from monitor. Only self-hosted nodes remain.", removedCount)
 	}
 
-	logger.Sync("[MONITOR] ✅ Dynamically synchronized %d self-hosted monitor nodes (total monitored: %d)", len(dynamicNodes), len(s.nodeStates))
+	logger.Sync("[MONITOR] Dynamically synchronized %d self-hosted monitor nodes (total monitored: %d)", len(dynamicNodes), len(s.nodeStates))
 	return nil
 }
 
@@ -886,12 +1262,17 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 		return nil
 	}
 
+	cfg := s.getConfig()
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+
 	req := &model.BatchProbeRequest{
 		Links:              links,
 		IsSelf:             true,
-		SyncSubStore:       s.cfg.Monitor.AutoSyncSubStore,
+		SyncSubStore:       cfg.Monitor.AutoSyncSubStore,
 		CheckDetailedSplit: checkSplit,
-		TimeoutSeconds:     s.cfg.Probe.DefaultTimeout,
+		TimeoutSeconds:     cfg.Probe.DefaultTimeout,
 	}
 
 	resp := s.engine.ProbeBatch(ctx, req)
@@ -984,24 +1365,25 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 	}
 	chainLinks = mergeCustomChains(chainLinks)
 
-	// 4. 更新状态与持久化 (支持以 Node.Name 或 OriginalURL 精准匹配，保留已有测速结果不被普通巡检覆盖)
+	// 4. 更新状态与持久化 (优先按 NodeID -> OriginalURL -> (host,port,scheme) 精准匹配，保留实例身份元数据与既有测速结果)
 	var events [][2]*model.NodeProbeResult
 	s.mu.Lock()
 	for _, res := range resp.Results {
-		var matched *NodeState
-		if state, ok := s.nodeStates[res.Name]; ok {
-			matched = state
-		} else {
-			for _, state := range s.nodeStates {
-				if state.Config.URL == res.OriginalURL {
-					matched = state
-					break
-				}
-			}
-		}
+		_, matched := s.findStateByProbeResultLocked(res)
 		if matched != nil {
+			res.VPSID = matched.Config.VPSID
+			res.PrivatePort = matched.Config.PrivatePort
+			if res.Name == "" {
+				res.Name = matched.Config.Name
+			}
+			if matched.LastResult != nil && matched.LastResult.NodeID != "" {
+				res.NodeID = matched.LastResult.NodeID
+			} else {
+				res.EnsureNodeID()
+			}
+			res.ID = res.NodeID
 			if res.Speed == nil && matched.LastResult != nil && matched.LastResult.Speed != nil {
-				res.Speed = matched.LastResult.Speed
+				res.Speed = matched.LastResult.Speed.Clone()
 				res.Score = speedtest.CalculateScore(res.Speed, res.LatencyMs, res.Online)
 			}
 			// 送中判定不确定时保持上一轮结论，不默认不送中污染干净组
@@ -1009,12 +1391,14 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 				res.ChinaExit = matched.LastResult.ChinaExit
 				res.Category = classifier.Classify(res.IsSelf, res.Online, res.ChinaExit)
 			}
-			prevResult := matched.LastResult
-			matched.LastResult = res
+			prevResult := matched.LastResult.Clone()
+			matched.LastResult = res.Clone()
 			matched.LastChecked = time.Now()
 			if prevResult != nil {
-				events = append(events, [2]*model.NodeProbeResult{prevResult, res})
+				events = append(events, [2]*model.NodeProbeResult{prevResult, matched.LastResult.Clone()})
 			}
+		} else {
+			res.EnsureNodeID()
 		}
 	}
 	s.mu.Unlock()
@@ -1050,7 +1434,7 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 	}
 
 	// 5. 三层独立订阅与总集合原子推送至 Sub-Store (带开关控制与引擎故障熔断保护)
-	if s.substoreClient != nil && s.cfg.SubStore.Enabled && s.cfg.Monitor.AutoSyncSubStore {
+	if s.substoreClient != nil && s.isSubStoreEnabled() && cfg.Monitor.AutoSyncSubStore {
 		if !engineHealthy {
 			ratio := float64(resp.EngineErrors) / float64(total)
 			logger.Event(logger.LevelWarn, "substore", "sync_skipped",
@@ -1058,14 +1442,15 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 					ratio, total, resp.EngineErrors))
 		} else {
 			// 方案B：五维智能策略组分类 (线路机、美区全家桶、日区全家桶、其他、送中隔离)
-			removedURLs, removedNames, removedChains := s.currentRemovedSets()
+			removedIDs, removedURLs, removedNames, removedChains := s.currentRemovedSets()
 			fiveGroups := ClassifyIntoFiveGroupsWithPolicy(rankedTransits, uniqueResis, chainLinks, FiveGroupPolicy{
 				ChainResults:    s.GetChainResultMap(),
+				RemovedIDs:      removedIDs,
 				RemovedURLs:     removedURLs,
 				RemovedNames:    removedNames,
 				RemovedChainIDs: removedChains,
 				Now:             time.Now(),
-				ChainFreshness:  10 * time.Minute,
+				ChainFreshness:  ChainResultFreshness,
 			})
 			s.syncMu.Lock()
 			err := s.substoreClient.SyncFiveGroups(ctx, fiveGroups)
@@ -1093,27 +1478,51 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 
 // RunSpeedTestOne 仅对指定的单个节点执行测速，避免全局重测浪费带宽与配额
 func (s *Scheduler) RunSpeedTestOne(ctx context.Context, nodeName string, isStream bool, durationSec int) (*model.NodeProbeResult, error) {
-	s.speedMu.Lock()
-	defer s.speedMu.Unlock()
-
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if s.engine == nil {
 		return nil, fmt.Errorf("probe engine is nil")
 	}
 
 	s.mu.RLock()
-	var targetKey, targetURL string
-	for k, state := range s.nodeStates {
-		if k == nodeName || (state.LastResult != nil && (state.LastResult.Name == nodeName || state.LastResult.ID == nodeName)) || state.Config.Name == nodeName {
-			targetKey = k
-			targetURL = state.Config.URL
-			if state.LastResult != nil && state.LastResult.OriginalURL != "" {
-				targetURL = state.LastResult.OriginalURL
-			}
-			break
+	preKey, preState, preAmbiguous := s.findStateByQueryDetailedLocked(nodeName)
+	preURL := ""
+	if preState != nil {
+		preURL = preState.Config.URL
+		if preState.LastResult != nil && preState.LastResult.OriginalURL != "" {
+			preURL = preState.LastResult.OriginalURL
+		}
+	}
+	s.mu.RUnlock()
+	if preAmbiguous {
+		return nil, fmt.Errorf("ambiguous node query '%s': multiple nodes matched; specify node_id, vps_id, or endpoint", nodeName)
+	}
+	if preKey == "" || preURL == "" {
+		return nil, fmt.Errorf("node '%s' not found", nodeName)
+	}
+
+	s.speedMu.Lock()
+	defer s.speedMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	s.mu.RLock()
+	targetKey, state, ambiguous := s.findStateByQueryDetailedLocked(nodeName)
+	var targetURL string
+	if state != nil {
+		targetURL = state.Config.URL
+		if state.LastResult != nil && state.LastResult.OriginalURL != "" {
+			targetURL = state.LastResult.OriginalURL
 		}
 	}
 	s.mu.RUnlock()
 
+	if ambiguous {
+		return nil, fmt.Errorf("ambiguous node query '%s': multiple nodes matched", nodeName)
+	}
 	if targetKey == "" || targetURL == "" {
 		return nil, fmt.Errorf("node '%s' not found", nodeName)
 	}
@@ -1124,23 +1533,76 @@ func (s *Scheduler) RunSpeedTestOne(ctx context.Context, nodeName string, isStre
 	}
 	s.incQuota(true, false)
 
+	now := time.Now()
 	var updated *model.NodeProbeResult
 	s.mu.Lock()
-	if state, ok := s.nodeStates[targetKey]; ok {
-		base := &model.NodeProbeResult{
-			ID:          targetKey,
-			Name:        targetKey,
-			OriginalURL: targetURL,
-			IsSelf:      true,
+	if state, ok := s.nodeStates[targetKey]; ok && state != nil {
+		displayName := resolveNodeDisplayName(state.Config)
+		if displayName == "" {
+			displayName = targetKey
 		}
+		nodeID := s.canonicalNodeIDFor(state.Config, targetKey)
+		nodeType := "transit"
+		if model.IsResidentialNode(displayName, targetURL, "") {
+			nodeType = "residential"
+		}
+		var base *model.NodeProbeResult
+		wasOnline := false
 		if state.LastResult != nil {
-			cloned := *state.LastResult
-			base = &cloned
+			base = state.LastResult.Clone()
+			wasOnline = base.Online
+			if base.ID == "" {
+				base.ID = nodeID
+			}
+			if base.NodeID == "" {
+				base.NodeID = nodeID
+			}
+			if base.Name == "" {
+				base.Name = displayName
+			}
+			if base.VPSID == "" {
+				base.VPSID = state.Config.VPSID
+			}
+			if base.PrivatePort == 0 {
+				base.PrivatePort = state.Config.PrivatePort
+			}
+			if base.NodeType == "" {
+				base.NodeType = nodeType
+			}
+			if base.OriginalURL == "" {
+				base.OriginalURL = targetURL
+			}
+			if base.ExitCountry == "" {
+				base.ExitCountry = model.ResolveCountry("", base.Name)
+			}
+		} else {
+			base = &model.NodeProbeResult{
+				ID:          nodeID,
+				NodeID:      nodeID,
+				VPSID:       state.Config.VPSID,
+				PrivatePort: state.Config.PrivatePort,
+				Name:        displayName,
+				OriginalURL: targetURL,
+				NodeType:    nodeType,
+				IsSelf:      state.Config.IsSelf,
+				ExitCountry: model.ResolveCountry("", displayName),
+			}
 		}
-		base.Speed = res
-		base.Score = res.Score
+		base.Online = true
+		base.TestedAt = now
+		if base.StatusText == "" || base.StatusText == "待巡检" || !wasOnline {
+			base.StatusText = "测速在线"
+		}
+		base.Category = classifier.Classify(base.IsSelf, base.Online, base.ChinaExit)
+		base.Speed = res.Clone()
+		if base.LatencyMs > 0 {
+			base.Score = speedtest.CalculateScore(base.Speed, base.LatencyMs, true)
+		} else {
+			base.Score = res.Score
+		}
 		state.LastResult = base
-		updated = base
+		state.LastChecked = now
+		updated = base.Clone()
 	}
 	s.mu.Unlock()
 
@@ -1194,11 +1656,11 @@ func (s *Scheduler) RunSpeedTestAll(ctx context.Context, isStream bool, duration
 			var toSave *model.NodeProbeResult
 			s.mu.Lock()
 			if state, ok := s.nodeStates[t.key]; ok && state.LastResult != nil {
-				cloned := *state.LastResult
-				cloned.Speed = res
+				cloned := state.LastResult.Clone()
+				cloned.Speed = res.Clone()
 				cloned.Score = res.Score
-				state.LastResult = &cloned
-				toSave = &cloned
+				state.LastResult = cloned
+				toSave = cloned.Clone()
 			}
 			s.mu.Unlock()
 			if toSave != nil && s.store != nil {
@@ -1224,11 +1686,12 @@ func (s *Scheduler) RunSpeedTestAll(ctx context.Context, isStream bool, duration
 	var allResis []*model.NodeProbeResult
 	s.mu.RLock()
 	for _, state := range s.nodeStates {
-		if state.LastResult != nil {
-			if state.LastResult.NodeType == "transit" {
-				allTransits = append(allTransits, state.LastResult)
+		if state != nil && state.LastResult != nil {
+			cloned := state.LastResult.Clone()
+			if cloned.NodeType == "transit" {
+				allTransits = append(allTransits, cloned)
 			} else {
-				allResis = append(allResis, state.LastResult)
+				allResis = append(allResis, cloned)
 			}
 		}
 	}
@@ -1238,20 +1701,21 @@ func (s *Scheduler) RunSpeedTestAll(ctx context.Context, isStream bool, duration
 	uniqueResis := deduplicateNodeResults(allResis)
 	chains := s.healer.BuildSmartChains(ranked, uniqueResis)
 
-	if s.substoreClient != nil && s.cfg.SubStore.Enabled {
+	if s.substoreClient != nil && s.isSubStoreEnabled() {
 		fullMeshChains := s.healer.BuildFullMeshRegionalChains(ranked, uniqueResis)
 		if len(fullMeshChains) == 0 {
 			fullMeshChains = chains
 		}
 		fullMeshChains = mergeCustomChains(fullMeshChains)
-		removedURLs, removedNames, removedChains := s.currentRemovedSets()
+		removedIDs, removedURLs, removedNames, removedChains := s.currentRemovedSets()
 		fiveGroups := ClassifyIntoFiveGroupsWithPolicy(ranked, uniqueResis, fullMeshChains, FiveGroupPolicy{
 			ChainResults:    s.GetChainResultMap(),
+			RemovedIDs:      removedIDs,
 			RemovedURLs:     removedURLs,
 			RemovedNames:    removedNames,
 			RemovedChainIDs: removedChains,
 			Now:             time.Now(),
-			ChainFreshness:  10 * time.Minute,
+			ChainFreshness:  ChainResultFreshness,
 		})
 		s.syncMu.Lock()
 		err := s.substoreClient.SyncFiveGroups(ctx, fiveGroups)
@@ -1266,7 +1730,7 @@ func (s *Scheduler) RunSpeedTestAll(ctx context.Context, isStream bool, duration
 
 // SyncThreeTierNow 已废弃旧三层架构，自动平滑重定向至方案B五维策略组全量同步 (防旧订阅死灰复燃)
 func (s *Scheduler) SyncThreeTierNow(ctx context.Context) error {
-	logger.Sync("[SCHEDULER] 🔄 SyncThreeTierNow invoked; redirecting to SyncFiveGroupsNow to ensure Plan B 5-group integrity")
+	logger.Sync("[SCHEDULER] SyncThreeTierNow invoked; redirecting to SyncFiveGroupsNow to ensure Plan B 5-group integrity")
 	return s.SyncFiveGroupsNow(ctx)
 }
 
@@ -1275,7 +1739,7 @@ func (s *Scheduler) SyncFiveGroupsNow(ctx context.Context) error {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 
-	if s.substoreClient == nil || !s.cfg.SubStore.Enabled {
+	if s.substoreClient == nil || !s.isSubStoreEnabled() {
 		return fmt.Errorf("substore integration is not enabled")
 	}
 
@@ -1283,11 +1747,12 @@ func (s *Scheduler) SyncFiveGroupsNow(ctx context.Context) error {
 	var allResis []*model.NodeProbeResult
 	s.mu.RLock()
 	for _, state := range s.nodeStates {
-		if state.LastResult != nil {
-			if state.LastResult.NodeType == "transit" {
-				allTransits = append(allTransits, state.LastResult)
+		if state != nil && state.LastResult != nil {
+			cloned := state.LastResult.Clone()
+			if cloned.NodeType == "transit" {
+				allTransits = append(allTransits, cloned)
 			} else {
-				allResis = append(allResis, state.LastResult)
+				allResis = append(allResis, cloned)
 			}
 		}
 	}
@@ -1298,14 +1763,15 @@ func (s *Scheduler) SyncFiveGroupsNow(ctx context.Context) error {
 	fullMeshChains := s.healer.BuildFullMeshRegionalChains(ranked, uniqueResis)
 	fullMeshChains = mergeCustomChains(fullMeshChains)
 
-	removedURLs, removedNames, removedChains := s.currentRemovedSets()
+	removedIDs, removedURLs, removedNames, removedChains := s.currentRemovedSets()
 	fiveGroups := ClassifyIntoFiveGroupsWithPolicy(ranked, uniqueResis, fullMeshChains, FiveGroupPolicy{
 		ChainResults:    s.GetChainResultMap(),
+		RemovedIDs:      removedIDs,
 		RemovedURLs:     removedURLs,
 		RemovedNames:    removedNames,
 		RemovedChainIDs: removedChains,
 		Now:             time.Now(),
-		ChainFreshness:  10 * time.Minute,
+		ChainFreshness:  ChainResultFreshness,
 	})
 	return s.substoreClient.SyncFiveGroups(ctx, fiveGroups)
 }
@@ -1369,10 +1835,28 @@ func filterActiveTransitNodes(transits []*model.NodeProbeResult) []string {
 		RescueNodes []*model.NodeProbeResult
 	}
 	groups := make(map[string]*HostGroup)
+	hostToGroup := make(map[string]string)
 	var groupOrder []string
 
 	for _, t := range uniqueTransits {
 		gid := getHostGroupKey(t)
+		host, _, _ := parseEndpoint(t.OriginalURL)
+		if host == "" && t.Diagnostic != nil {
+			host = t.Diagnostic.TargetIP
+		}
+		// 若同直连宿主机未指定冲突 VPSID 且已有分组，按直连 host 归并同机多协议节点；
+		// 若节点通过 query/label 显式归属同一 host_group，同时反补 hostToGroup 供救活节点复用
+		if isCFRescueNode(t) {
+			if existingGID, ok := hostToGroup[gid]; ok && existingGID != "" {
+				gid = existingGID
+			}
+		} else if strings.TrimSpace(t.VPSID) == "" && host != "" {
+			if existingGID, ok := hostToGroup[host]; ok {
+				gid = existingGID
+			} else {
+				hostToGroup[host] = gid
+			}
+		}
 		if _, ok := groups[gid]; !ok {
 			groups[gid] = &HostGroup{HostID: gid}
 			groupOrder = append(groupOrder, gid)
@@ -1398,16 +1882,16 @@ func filterActiveTransitNodes(transits []*model.NodeProbeResult) []string {
 		if hasDirectOnline {
 			// 主力直连节点健康！CF 救活节点保持在待命池 (Standby)，从活跃推送订阅中剔除
 			for _, r := range grp.RescueNodes {
-				logger.Sync("[RESCUE-STANDBY] 🛡️ VPS主机 [%s] 主力直连节点健康在线，CF救活应急节点 [%s] 保持待命 (已从活跃订阅隐藏)", gid, r.Name)
+				logger.Sync("[RESCUE-STANDBY] VPS主机 [%s] 主力直连节点健康在线，CF救活应急节点 [%s] 保持待命 (已从活跃订阅隐藏)", gid, r.Name)
 			}
 		} else {
-			// 🚨 主力直连节点全部离线/被墙！自动激活/提升 CF 救活节点塞入订阅
+			// 主力直连节点全部离线/被墙！自动激活/提升 CF 救活节点塞入订阅
 			promoted := 0
 			for _, r := range grp.RescueNodes {
 				if r.Online {
 					activeTransitLinks = append(activeTransitLinks, r.OriginalURL)
 					promoted++
-					logger.Sync("[RESCUE-ACTIVE] 🚨 VPS主机 [%s] 直连全部离线！自动激活并提升 CF救活应急节点 [%s] 进入活跃订阅！", gid, r.Name)
+					logger.Sync("[RESCUE-ACTIVE] VPS主机 [%s] 直连全部离线！自动激活并提升 CF救活应急节点 [%s] 进入活跃订阅！", gid, r.Name)
 				}
 			}
 			if promoted == 0 {
@@ -1425,9 +1909,9 @@ func filterActiveTransitNodes(transits []*model.NodeProbeResult) []string {
 				}
 
 				if len(grp.RescueNodes) == 0 {
-					logger.Warnf("[TRANSIT-OFFLINE] ⚠️ VPS主机 [%s] 主力直连节点离线且未配置CF救活备用节点！", gid)
+					logger.Warnf("[TRANSIT-OFFLINE] VPS主机 [%s] 主力直连节点离线且未配置CF救活备用节点！", gid)
 				} else {
-					logger.Warnf("[RESCUE-FAILED] ⚠️ VPS主机 [%s] 直连与CF救活节点均不可用！", gid)
+					logger.Warnf("[RESCUE-FAILED] VPS主机 [%s] 直连与CF救活节点均不可用！", gid)
 				}
 			}
 		}
@@ -1480,51 +1964,162 @@ func isCFRescueNode(res *model.NodeProbeResult) bool {
 		return false
 	}
 	name := strings.ToLower(res.Name)
-	url := strings.ToLower(res.OriginalURL)
-	return strings.Contains(name, "cf救活") ||
+	rawURL := strings.ToLower(res.OriginalURL)
+	if strings.Contains(name, "cf救活") ||
 		strings.Contains(name, "救活") ||
 		strings.Contains(name, "cf-ws") ||
 		strings.Contains(name, "cf/openresty") ||
-		strings.Contains(url, "-free.1992004.xyz") ||
-		strings.Contains(url, "cf-vless") ||
-		strings.Contains(url, "%2fcf-")
+		strings.Contains(name, "cf-rescue") ||
+		strings.Contains(rawURL, "cf-vless") ||
+		strings.Contains(rawURL, "%2fcf-") {
+		return true
+	}
+	if u, err := url.Parse(res.OriginalURL); err == nil {
+		q := u.Query()
+		netType := strings.ToLower(q.Get("type"))
+		wsPath := strings.ToLower(q.Get("path"))
+		if netType == "ws" && (strings.Contains(wsPath, "/cf") || strings.Contains(strings.ToLower(u.Fragment), "cf-ws")) {
+			return true
+		}
+	}
+	return false
 }
 
-// getHostGroupKey 根据节点配置、Tag 或出口域名/IP归属 VPS 主机分组
+// normalizeHostStem 从节点显示名中剥离协议、传输方式、救活与描述后缀，提取通用逻辑主机标识。
+// second bool 返回是否识别到结构化后缀/集群标签，用于决定是优先按逻辑名合并（如 LAX-Reality + LAX-CF-WS）
+// 还是回退到节点真实 host 地址。
+func normalizeHostStem(name string) (string, bool) {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return "", false
+	}
+	structured := false
+	for _, sep := range []string{"—", "-- ", "（", "("} {
+		if idx := strings.Index(s, sep); idx > 0 {
+			s = strings.TrimSpace(s[:idx])
+			structured = true
+		}
+	}
+	s = strings.Trim(s, " -_")
+	suffixes := []string{
+		"-cf-ws", "-cf-rescue", "-cf", "-rescue", "-standby",
+		"-reality-vision", "-reality", "-vision",
+		"-ss2022", "-ss", "-vless", "-trojan", "-hysteria2", "-hy2", "-tuic",
+		"-ws", "-grpc", "-tls", "-direct", "-duplicate", "-dup", "-nat",
+	}
+	for {
+		lower := strings.ToLower(s)
+		trimmed := false
+		for _, suf := range suffixes {
+			if strings.HasSuffix(lower, suf) && len(s) > len(suf) {
+				s = strings.TrimSpace(s[:len(s)-len(suf)])
+				s = strings.TrimRight(s, " -_")
+				structured = true
+				trimmed = true
+				break
+			}
+		}
+		if !trimmed {
+			break
+		}
+	}
+	// 3. 识别以国家/渠道开头且带显式集群代号的节点名（如 HK-HKG3-NAT / HK-HKG-3-NAT / 香港-HKG3-NAT）
+	//    若前缀包含已知厂商标识也仅作通用模式切分；同时兼容独立 cluster code（如 HKG3 -> HKG-3）
+	for _, prefix := range []string{"hk-", "jp-", "us-", "sg-", "tw-", "kr-", "de-", "uk-", "香港-", "日本-", "美国-", "新加坡-", "台湾-"} {
+		lower := strings.ToLower(s)
+		if strings.HasPrefix(lower, prefix) && len(s) > len(prefix) {
+			candidate := strings.TrimSpace(s[len(prefix):])
+			if cluster, ok := normalizeClusterCode(candidate); ok {
+				return cluster, true
+			}
+		}
+	}
+	if cluster, ok := normalizeClusterCode(s); ok {
+		return cluster, true
+	}
+	return s, structured
+}
+
+// normalizeClusterCode 将标准机房/节点集群编号（如 HKG3 / HKG-3）统一格式化为 ABC-N。
+func normalizeClusterCode(raw string) (string, bool) {
+	raw = strings.TrimSpace(strings.ToUpper(raw))
+	if raw == "" {
+		return "", false
+	}
+	compact := strings.ReplaceAll(raw, "-", "")
+	if len(compact) < 3 || len(compact) > 6 {
+		return "", false
+	}
+	splitIdx := -1
+	for i, r := range compact {
+		if r >= '0' && r <= '9' {
+			splitIdx = i
+			break
+		}
+		if r < 'A' || r > 'Z' {
+			return "", false
+		}
+	}
+	if splitIdx < 2 || splitIdx >= len(compact) {
+		return "", false
+	}
+	letters := compact[:splitIdx]
+	digits := compact[splitIdx:]
+	if len(digits) > 2 {
+		return "", false
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	return letters + "-" + digits, true
+}
+
+// getHostGroupKey 根据节点标签、VPSID、URL 查询 group 参数与连接端点动态归属主机分组（零硬编码 IP/域名）。
 func getHostGroupKey(res *model.NodeProbeResult) string {
 	if res == nil {
 		return "unknown"
 	}
-	name := res.Name
 	host, _, _ := parseEndpoint(res.OriginalURL)
 	if host == "" && res.Diagnostic != nil {
 		host = res.Diagnostic.TargetIP
 	}
-
-	// 1. 美西 LAX / ACCK-4837 主机 (38.175.222.44 / lax-free.1992004.xyz)
-	if strings.Contains(host, "lax-free") || strings.Contains(name, "US-ACCK-4837") || strings.Contains(name, "US-LAX") || strings.Contains(name, "洛杉矶") || strings.Contains(name, "美西") || host == "38.175.222.44" {
-		return "US-ACCK-4837"
+	if u, err := url.Parse(res.OriginalURL); err == nil {
+		q := u.Query()
+		if g := strings.TrimSpace(q.Get("host_group")); g != "" {
+			return g
+		}
+		if g := strings.TrimSpace(q.Get("group")); g != "" {
+			return g
+		}
 	}
-	// 2. 东京 IIJ / AKILE-IIJ 主机 (156.231.113.91 / tokyo-free.1992004.xyz)
-	if strings.Contains(host, "tokyo-free") || strings.Contains(name, "JP-AKILE-IIJ") || strings.Contains(name, "JP-Tokyo-IIJ") || strings.Contains(name, "东京 IIJ") || strings.Contains(name, "东京IIJ") || host == "156.231.113.91" {
-		return "JP-AKILE-IIJ"
+	if strings.TrimSpace(res.VPSID) != "" {
+		return "vps:" + strings.TrimSpace(res.VPSID)
 	}
-	// 2.5 香港 HKG-3 主机 (216.236.60.76) —— 懒猫云固定出口线路机
-	if host == "216.236.60.76" || strings.Contains(host, "216.236.") || strings.Contains(strings.ToUpper(name), "HKG-3") || strings.Contains(strings.ToUpper(name), "HKG3") {
-		return "HKG-3"
+	if model.IsResidentialNode(res.Name, res.OriginalURL, res.Protocol) {
+		if host != "" {
+			return host
+		}
+		if res.Name != "" {
+			return res.Name
+		}
+		return "unknown"
 	}
-	// 3. 东京软银 / ACCK-SB 主机 (45.192.242.72)
-	if strings.Contains(name, "JP-ACCK-SB") || strings.Contains(name, "JP-Tokyo-Softbank") || strings.Contains(name, "JP--ACCK-SB") || strings.Contains(name, "ACCK-SB") || strings.Contains(name, "东京软银") || host == "45.192.242.72" {
-		return "JP-ACCK-SB"
+	stem, structured := normalizeHostStem(res.Name)
+	if (structured || isCFRescueNode(res)) && stem != "" {
+		return stem
 	}
-
 	if host != "" {
 		return host
 	}
-	return name
+	if stem != "" {
+		return stem
+	}
+	return res.Name
 }
 
-// GetStatus 返回当前所有监控节点的实时健康度与分组 (返回结构体浅拷贝，防止并发读写冲突)
+// GetStatus 返回当前所有监控节点的实时健康度与分组 (返回深拷贝，彻底隔离并发读写冲突)
 func (s *Scheduler) GetStatus() map[string]*NodeState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1534,57 +2129,107 @@ func (s *Scheduler) GetStatus() map[string]*NodeState {
 		if v == nil {
 			continue
 		}
-		st := *v
-		copyMap[k] = &st
+		copyMap[k] = v.Clone()
 	}
 	return copyMap
 }
 
-// GetChainResults 返回最近一次真实两跳探测的所有链式链路结果副本
+// GetChainResults 返回最近一次真实两跳探测的所有链式链路结果深拷贝副本
 func (s *Scheduler) GetChainResults() []*model.NodeProbeResult {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]*model.NodeProbeResult, 0, len(s.chainResults))
 	for _, r := range s.chainResults {
 		if r != nil {
-			cp := *r
-			out = append(out, &cp)
+			out = append(out, r.Clone())
 		}
 	}
 	return out
 }
 
-// GetChainResultMap 返回按 URL 和 Name 索引的真实链式探测结果副本
+// GetChainResultMap 返回按 URL 和 Name 索引的真实链式探测结果深拷贝副本
 func (s *Scheduler) GetChainResultMap() map[string]*model.NodeProbeResult {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.chainResultMapLocked()
+}
+
+func (s *Scheduler) chainResultMapLocked() map[string]*model.NodeProbeResult {
 	out := make(map[string]*model.NodeProbeResult, len(s.chainResults)*2)
 	for _, r := range s.chainResults {
 		if r != nil {
-			cp := *r
+			cp := r.Clone()
 			if cp.OriginalURL != "" {
-				out[cp.OriginalURL] = &cp
+				out[cp.OriginalURL] = cp
 			}
 			if cp.Name != "" {
-				out[cp.Name] = &cp
+				out[cp.Name] = cp
 			}
 		}
 	}
 	return out
+}
+
+// OrchestratorSnapshot 供编排器无锁消费的原子状态深拷贝快照，杜绝持锁重入与跨 goroutine 竞态。
+type OrchestratorSnapshot struct {
+	AllTransits    []*model.NodeProbeResult
+	ActiveTransits []*model.NodeProbeResult
+	Resis          []*model.NodeProbeResult
+	ChainProbedMap map[string]*model.NodeProbeResult
+	RateSnapshots  map[string]model.OfflineRateSnapshot
+}
+
+// SnapshotForOrchestrator 在单次读锁内完成节点结果、链式探测结果与离线率快照的完整深拷贝。
+func (s *Scheduler) SnapshotForOrchestrator() OrchestratorSnapshot {
+	snap := OrchestratorSnapshot{}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for _, state := range s.nodeStates {
+		if state == nil || state.LastResult == nil {
+			continue
+		}
+		res := state.LastResult.Clone()
+		if res.NodeType == "residential" {
+			if res.Diagnostic != nil && res.Diagnostic.FaultType == model.FaultMachineDown {
+				continue
+			}
+			snap.Resis = append(snap.Resis, res)
+		} else {
+			snap.AllTransits = append(snap.AllTransits, res)
+			if res.Online {
+				snap.ActiveTransits = append(snap.ActiveTransits, res)
+			}
+		}
+	}
+
+	snap.ChainProbedMap = s.chainResultMapLocked()
+	if len(s.rateSnapshots) > 0 {
+		snap.RateSnapshots = make(map[string]model.OfflineRateSnapshot, len(s.rateSnapshots))
+		for k, v := range s.rateSnapshots {
+			snap.RateSnapshots[k] = v
+		}
+	}
+	return snap
 }
 
 func (s *Scheduler) probeChains(ctx context.Context, chainLinks []string, transits []*model.NodeProbeResult, resis []*model.NodeProbeResult) []*model.NodeProbeResult {
 	if s.engine == nil || len(chainLinks) == 0 {
 		return nil
 	}
-	concurrency := s.cfg.Probe.MaxConcurrency
+	cfg := s.getConfig()
+	concurrency := 0
+	timeoutSec := 0
+	if cfg != nil {
+		concurrency = cfg.Probe.MaxConcurrency
+		timeoutSec = cfg.Probe.DefaultTimeout
+	}
 	if concurrency <= 0 {
 		concurrency = 6
 	}
 	if concurrency > 10 {
 		concurrency = 10
 	}
-	timeoutSec := s.cfg.Probe.DefaultTimeout
 	if timeoutSec <= 0 {
 		timeoutSec = 8
 	}
@@ -1708,7 +2353,7 @@ func (s *Scheduler) SetHealerForTest(h *healer.Healer) {
 	s.healer = h
 }
 
-// InjectNodeStateForTest 测试注入节点状态钩子
+// InjectNodeStateForTest 测试注入节点状态钩子（存入深拷贝，隔离外部并发写）。
 func (s *Scheduler) InjectNodeStateForTest(key string, res *model.NodeProbeResult) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1720,35 +2365,57 @@ func (s *Scheduler) InjectNodeStateForTest(key string, res *model.NodeProbeResul
 	}
 	s.nodeStates[key] = &NodeState{
 		Config:     config.MonitoredNode{Name: key, URL: origURL, IsSelf: isSelf},
-		LastResult: res,
+		LastResult: res.Clone(),
 	}
 }
 
+// InjectChainResultForTest 测试注入两跳链式实测结果钩子（存入深拷贝，隔离外部并发写）。
+func (s *Scheduler) InjectChainResultForTest(res *model.NodeProbeResult) {
+	if res == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.chainResults == nil {
+		s.chainResults = make(map[string]*model.NodeProbeResult)
+	}
+	key := res.OriginalURL
+	if key == "" {
+		key = res.Name
+	}
+	if key == "" {
+		return
+	}
+	s.chainResults[key] = res.Clone()
+}
+
 // UpsertTransitNode 运行时热注册或更新自建线路机监控节点（并同步内存配置列表）。
+// 按 VPSID / (host, port, scheme) 复合键识别实体，杜绝同 IP 多 NAT 实例（如 #10674 与 #10919）互相覆盖或误删。
 func (s *Scheduler) UpsertTransitNode(node config.MonitoredNode) {
 	if strings.TrimSpace(node.URL) == "" {
 		return
 	}
 	node.IsSelf = true
-	nodeName := strings.TrimSpace(node.Name)
-	if parsed, err := probe.ParseLink(node.URL); err == nil && parsed.Tag != "" {
-		nodeName = parsed.Tag
-	}
-	if nodeName == "" {
-		nodeName = node.URL
-	}
-	node.Name = nodeName
-	newHost, _, _ := parseEndpoint(node.URL)
+	node.Name = resolveNodeDisplayName(node)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.cfgMu.Lock()
+	if s.cfg == nil {
+		s.cfg = &config.Config{}
+	}
 	replacedCfg := false
 	for idx, n := range s.cfg.Monitor.Nodes {
-		h, _, _ := parseEndpoint(n.URL)
-		if n.Name == nodeName || (newHost != "" && h == newHost) {
-			if n.Name != nodeName {
-				delete(s.nodeStates, n.Name)
+		if monitoredNodeSameIdentity(n, node) {
+			if node.VPSID == "" {
+				node.VPSID = n.VPSID
+			}
+			if node.PublicPort == 0 {
+				node.PublicPort = n.PublicPort
+			}
+			if node.PrivatePort == 0 {
+				node.PrivatePort = n.PrivatePort
 			}
 			s.cfg.Monitor.Nodes[idx] = node
 			replacedCfg = true
@@ -1758,28 +2425,55 @@ func (s *Scheduler) UpsertTransitNode(node config.MonitoredNode) {
 	if !replacedCfg {
 		s.cfg.Monitor.Nodes = append(s.cfg.Monitor.Nodes, node)
 	}
+	s.cfgMu.Unlock()
 
-	if st, ok := s.nodeStates[nodeName]; ok && st != nil {
+	matchedKey, st := s.findMatchingStateLocked(node)
+	if matchedKey != "" && st != nil {
+		if node.VPSID == "" {
+			node.VPSID = st.Config.VPSID
+		}
+		if node.PublicPort == 0 {
+			node.PublicPort = st.Config.PublicPort
+		}
+		if node.PrivatePort == 0 {
+			node.PrivatePort = st.Config.PrivatePort
+		}
+		targetKey := s.uniqueStateKeyLocked(node, matchedKey)
+		if matchedKey != targetKey {
+			delete(s.nodeStates, matchedKey)
+			s.nodeStates[targetKey] = st
+			matchedKey = targetKey
+		}
+		nodeID := s.canonicalNodeIDFor(node, matchedKey)
 		st.Config = node
 		if st.LastResult != nil {
-			st.LastResult.Name = nodeName
+			st.LastResult.ID = nodeID
+			st.LastResult.NodeID = nodeID
+			st.LastResult.VPSID = node.VPSID
+			st.LastResult.PrivatePort = node.PrivatePort
+			st.LastResult.Name = node.Name
 			st.LastResult.OriginalURL = node.URL
 			st.LastResult.NodeType = "transit"
 			st.LastResult.IsSelf = true
-			st.LastResult.ExitCountry = model.ResolveCountry(st.LastResult.ExitCountry, nodeName)
+			st.LastResult.ExitCountry = model.ResolveCountry(st.LastResult.ExitCountry, node.Name)
 		}
 	} else {
-		s.nodeStates[nodeName] = &NodeState{
+		stateKey := s.uniqueStateKeyLocked(node, "")
+		nodeID := s.canonicalNodeIDFor(node, stateKey)
+		s.nodeStates[stateKey] = &NodeState{
 			Config: node,
 			LastResult: &model.NodeProbeResult{
-				ID:          nodeName,
-				Name:        nodeName,
+				ID:          nodeID,
+				NodeID:      nodeID,
+				VPSID:       node.VPSID,
+				PrivatePort: node.PrivatePort,
+				Name:        node.Name,
 				OriginalURL: node.URL,
 				NodeType:    "transit",
 				IsSelf:      true,
 				Online:      false,
 				StatusText:  "待巡检",
-				ExitCountry: model.ResolveCountry("", nodeName),
+				ExitCountry: model.ResolveCountry("", node.Name),
 			},
 		}
 	}
@@ -1790,16 +2484,27 @@ func (s *Scheduler) UpdateNodeURL(oldURL, newURL string) {
 	if oldURL == "" || newURL == "" || oldURL == newURL {
 		return
 	}
+	_, newPort, _ := parseEndpoint(newURL)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for idx, n := range s.cfg.Monitor.Nodes {
-		if n.URL == oldURL {
-			s.cfg.Monitor.Nodes[idx].URL = newURL
+	s.cfgMu.Lock()
+	if s.cfg != nil {
+		for idx, n := range s.cfg.Monitor.Nodes {
+			if n.URL == oldURL {
+				s.cfg.Monitor.Nodes[idx].URL = newURL
+				if newPort > 0 {
+					s.cfg.Monitor.Nodes[idx].PublicPort = newPort
+				}
+			}
 		}
 	}
+	s.cfgMu.Unlock()
 	for _, st := range s.nodeStates {
 		if st != nil && st.Config.URL == oldURL {
 			st.Config.URL = newURL
+			if newPort > 0 {
+				st.Config.PublicPort = newPort
+			}
 			if st.LastResult != nil {
 				st.LastResult.OriginalURL = newURL
 			}
@@ -1812,39 +2517,54 @@ func (s *Scheduler) ReloadMonitoredNodes(nodes []config.MonitoredNode) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.cfgMu.Lock()
+	if s.cfg == nil {
+		s.cfg = &config.Config{}
+	}
 	s.cfg.Monitor.Nodes = append([]config.MonitoredNode(nil), nodes...)
+	s.cfgMu.Unlock()
 	for _, n := range nodes {
-		nodeName := strings.TrimSpace(n.Name)
-		if nodeName == "" {
-			if parsed, err := probe.ParseLink(n.URL); err == nil && parsed.Tag != "" {
-				nodeName = parsed.Tag
+		n.Name = resolveNodeDisplayName(n)
+		matchedKey, st := s.findMatchingStateLocked(n)
+		if matchedKey != "" && st != nil {
+			targetKey := s.uniqueStateKeyLocked(n, matchedKey)
+			if matchedKey != targetKey {
+				delete(s.nodeStates, matchedKey)
+				s.nodeStates[targetKey] = st
+				matchedKey = targetKey
 			}
-		}
-		if nodeName == "" {
-			nodeName = n.URL
-		}
-		if st, ok := s.nodeStates[nodeName]; ok && st != nil {
 			st.Config = n
+			nodeID := s.canonicalNodeIDFor(n, matchedKey)
 			if st.LastResult != nil && n.URL != "" {
+				st.LastResult.ID = nodeID
+				st.LastResult.NodeID = nodeID
+				st.LastResult.VPSID = n.VPSID
+				st.LastResult.PrivatePort = n.PrivatePort
+				st.LastResult.Name = n.Name
 				st.LastResult.OriginalURL = n.URL
 				st.LastResult.IsSelf = n.IsSelf
 			}
 		} else {
 			nodeType := "transit"
-			if model.IsResidentialNode(nodeName, n.URL, "") {
+			if model.IsResidentialNode(n.Name, n.URL, "") {
 				nodeType = "residential"
 			}
-			s.nodeStates[nodeName] = &NodeState{
+			stateKey := s.uniqueStateKeyLocked(n, "")
+			nodeID := s.canonicalNodeIDFor(n, stateKey)
+			s.nodeStates[stateKey] = &NodeState{
 				Config: n,
 				LastResult: &model.NodeProbeResult{
-					ID:          nodeName,
-					Name:        nodeName,
+					ID:          nodeID,
+					NodeID:      nodeID,
+					VPSID:       n.VPSID,
+					PrivatePort: n.PrivatePort,
+					Name:        n.Name,
 					OriginalURL: n.URL,
 					NodeType:    nodeType,
 					IsSelf:      n.IsSelf,
 					Online:      false,
 					StatusText:  "待巡检",
-					ExitCountry: model.ResolveCountry("", nodeName),
+					ExitCountry: model.ResolveCountry("", n.Name),
 				},
 			}
 		}

@@ -89,9 +89,11 @@ type SpeedResult struct {
 // NodeProbeResult 单个节点的探测结果
 type NodeProbeResult struct {
 	ID          string `json:"id"`
-	NodeID      string `json:"node_id,omitempty"`    // 稳定节点身份键（见 StableNodeID）
-	ProbeKind   string `json:"probe_kind,omitempty"` // health | split | manual | chain
-	RunID       string `json:"run_id,omitempty"`     // 探测轮次标识（同轮共享）
+	NodeID      string `json:"node_id,omitempty"`      // 稳定节点身份键（见 StableNodeID）
+	VPSID       string `json:"vps_id,omitempty"`       // 托管 VPS 实例 ID（区分同 IP 多 NAT 实例）
+	PrivatePort int    `json:"private_port,omitempty"` // 宿主侧 NAT 私网端口（不随公网重发布漂移）
+	ProbeKind   string `json:"probe_kind,omitempty"`   // health | split | manual | chain
+	RunID       string `json:"run_id,omitempty"`       // 探测轮次标识（同轮共享）
 	OriginalURL string `json:"original_url"`
 	Protocol    string `json:"protocol"`            // vmess, vless, ss, trojan, singbox, socks5
 	Name        string `json:"name"`                // 节点备注名
@@ -128,6 +130,7 @@ type NodeProbeResult struct {
 // BatchProbeRequest 批量探测请求
 type BatchProbeRequest struct {
 	Links              []string `json:"links"`
+	NodeNames          []string `json:"node_names,omitempty"`
 	IsSelf             bool     `json:"is_self"`
 	SyncSubStore       bool     `json:"sync_substore"`
 	CheckDetailedSplit bool     `json:"check_detailed_split"`
@@ -269,11 +272,6 @@ func IsResidentialNode(name, rawURL, proto string) bool {
 		return true
 	}
 
-	// 3. 懒猫云中转宿主机典型特征 (反向穿透落地机)
-	if strings.Contains(rawURL, "167.104.167.151") {
-		return true
-	}
-
 	return false
 }
 
@@ -289,4 +287,62 @@ type IPGeoRecord struct {
 	IPType      string    `json:"ip_type"` // "家宽" | "机房"
 	Source      string    `json:"source"`
 	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// Clone 返回 DiagnosticInfo 的深拷贝。
+func (d *DiagnosticInfo) Clone() *DiagnosticInfo {
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	return &cp
+}
+
+// Clone 返回 SplitInfo 的深拷贝。
+func (s *SplitInfo) Clone() *SplitInfo {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if s.Details != nil {
+		cp.Details = make(map[string]SplitTargetResult, len(s.Details))
+		for k, v := range s.Details {
+			cp.Details[k] = v
+		}
+	}
+	return &cp
+}
+
+// Clone 返回 SpeedResult 的深拷贝。
+func (s *SpeedResult) Clone() *SpeedResult {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	return &cp
+}
+
+// Clone 返回 NodeProbeResult 的完整深拷贝，消除跨 goroutine 共享嵌套指针/切片的数据竞争。
+func (r *NodeProbeResult) Clone() *NodeProbeResult {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if r.Segments != nil {
+		cp.Segments = make([]ChainSegmentResult, len(r.Segments))
+		copy(cp.Segments, r.Segments)
+	}
+	cp.Diagnostic = r.Diagnostic.Clone()
+	cp.Split = r.Split.Clone()
+	cp.Speed = r.Speed.Clone()
+	if r.TopologyTrace != nil {
+		cp.TopologyTrace = make([]*TopologyHopTrace, len(r.TopologyTrace))
+		for i, hop := range r.TopologyTrace {
+			if hop != nil {
+				hc := *hop
+				cp.TopologyTrace[i] = &hc
+			}
+		}
+	}
+	return &cp
 }

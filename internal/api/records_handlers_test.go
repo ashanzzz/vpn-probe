@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"vpn-probe/internal/model"
 	"vpn-probe/internal/monitor"
 	"vpn-probe/internal/store"
+	"vpn-probe/internal/substore"
 )
 
 func TestRecordsEndpoints(t *testing.T) {
@@ -318,5 +320,155 @@ func TestRecordsAcceptanceFixes(t *testing.T) {
 	}
 	if strings.Contains(bodyText, "resi-a") {
 		t.Fatalf("sub must exclude removed resi-a: %q", bodyText)
+	}
+}
+
+func TestResidentialRecords_PlaceholderOverriddenAndNoZeroTimestamp(t *testing.T) {
+	ResetAuthTracker()
+	cfg := &config.Config{Server: config.ServerConfig{AuthToken: "admin-token-123"}}
+	cfg.Monitor.OfflineRate = config.DefaultOfflineRateConfig()
+	cfg.Monitor.ResidentialSource.CachePath = filepath.Join(t.TempDir(), "resi-cache.json")
+	cfg.Monitor.ResidentialNodes = []config.MonitoredNode{
+		{Name: "US-RESI-REAL", URL: "socks5://u:p@203.0.113.10:1001#US-RESI-REAL", IsSelf: true},
+		{Name: "US-RESI-UNPROBED", URL: "socks5://u:p@203.0.113.11:1002#US-RESI-UNPROBED", IsSelf: true},
+	}
+
+	st, err := store.NewStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer st.Close()
+	sch := monitor.NewScheduler(cfg, nil, st, nil)
+
+	now := time.Now().Truncate(time.Second)
+	// 为 US-RESI-REAL 写入真实历史样本（在 24h 内为 12h 前，以测试 window=6h 的详情降级）
+	realTestedAt := now.Add(-12 * time.Hour)
+	realRec := &model.NodeProbeResult{
+		ID:          "real-1",
+		Name:        "US-RESI-REAL",
+		OriginalURL: "socks5://u:p@203.0.113.10:1001#US-RESI-REAL",
+		Protocol:    "socks5",
+		NodeType:    "residential",
+		IsSelf:      true,
+		Online:      true,
+		LatencyMs:   218,
+		ExitIP:      "203.0.113.10",
+		ExitCountry: "US",
+		ProbeKind:   model.ProbeKindHealth,
+		TestedAt:    realTestedAt,
+	}
+	realRec.EnsureNodeID()
+	if err := st.SaveResult(context.Background(), realRec); err != nil {
+		t.Fatalf("save real rec: %v", err)
+	}
+
+	// 新建 server（传入真实 substore.Client 以覆盖 SubStore 禁用态与快照路径），
+	// 此时调度器中节点 LastResult 均处于刚启动/待巡检状态（Online=false, LatencyMs=0, TestedAt=zero），
+	// 但 SQLite 中已经存在真实样本 US-RESI-REAL，且 US-RESI-UNPROBED 从未探测。
+	sc := substore.NewClient(&cfg.SubStore)
+	server := NewAPIServer(cfg, nil, st, sc, nil, sch, nil)
+	server.SetSnapshotManager(substore.NewSnapshotManager(sc, t.TempDir()))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/monitor/residential/records", nil)
+	req.Header.Set("Authorization", "Bearer admin-token-123")
+	resp, err := server.app.Test(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/monitor/residential/records -> %v %v", resp.StatusCode, err)
+	}
+	rawBytes, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(rawBytes), "0001-01-01") {
+		t.Fatalf("response must never expose zero time 0001-01-01: %s", string(rawBytes))
+	}
+
+	var listBody map[string]any
+	if err := json.Unmarshal(rawBytes, &listBody); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	nodes, _ := listBody["nodes"].([]any)
+	if len(nodes) != 2 {
+		t.Fatalf("expected 2 nodes, got %d: %s", len(nodes), string(rawBytes))
+	}
+	byName := map[string]map[string]any{}
+	for _, rawN := range nodes {
+		m, _ := rawN.(map[string]any)
+		if name, _ := m["name"].(string); name != "" {
+			byName[name] = m
+		}
+	}
+
+	realItem := byName["US-RESI-REAL"]
+	if realItem == nil {
+		t.Fatalf("missing US-RESI-REAL in %v", byName)
+	}
+	if realItem["online"] != true || realItem["latency_ms"] != float64(218) || realItem["exit_ip"] != "203.0.113.10" {
+		t.Fatalf("top-level summary must prefer latest real sample over placeholder: %+v", realItem)
+	}
+	if realItem["last_tested_at"] == nil {
+		t.Fatalf("expected non-nil last_tested_at for US-RESI-REAL: %+v", realItem)
+	}
+
+	unprobedItem := byName["US-RESI-UNPROBED"]
+	if unprobedItem == nil {
+		t.Fatalf("missing US-RESI-UNPROBED in %v", byName)
+	}
+	if unprobedItem["online"] != false || unprobedItem["protocol"] != "socks5" {
+		t.Fatalf("unprobed placeholder unexpected: %+v", unprobedItem)
+	}
+	if _, hasTested := unprobedItem["last_tested_at"]; hasTested && unprobedItem["last_tested_at"] != nil {
+		t.Fatalf("unprobed node must not have last_tested_at: %v", unprobedItem["last_tested_at"])
+	}
+
+	// 验证 window=6h 时虽然窗口内无样本，详情仍可从历史 probe_records 拿到最新真实状态
+	nodeID, _ := realItem["node_id"].(string)
+	dReq := httptest.NewRequest(http.MethodGet, "/api/monitor/residential/records/"+nodeID+"?window=6h", nil)
+	dReq.Header.Set("Authorization", "Bearer admin-token-123")
+	dResp, err := server.app.Test(dReq)
+	if err != nil || dResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET detail -> %v %v", dResp.StatusCode, err)
+	}
+	dBytes, _ := io.ReadAll(dResp.Body)
+	if strings.Contains(string(dBytes), "0001-01-01") {
+		t.Fatalf("detail response must never expose 0001-01-01: %s", string(dBytes))
+	}
+	var detailBody map[string]any
+	if err := json.Unmarshal(dBytes, &detailBody); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	rec, _ := detailBody["record"].(map[string]any)
+	if rec["online"] != true || rec["latency_ms"] != float64(218) || rec["exit_ip"] != "203.0.113.10" {
+		t.Fatalf("detail empty-window fallback failed: %+v", rec)
+	}
+
+	// 验证禁用 SubStore 时 shares 与 scripts 与 manifest 及 warmup 一致返回 503 substore_disabled
+	for _, ep := range []string{"/api/substore/manifest", "/api/substore/shares", "/api/substore/scripts"} {
+		sReq := httptest.NewRequest(http.MethodGet, ep, nil)
+		sReq.Header.Set("Authorization", "Bearer admin-token-123")
+		sResp, sErr := server.app.Test(sReq)
+		if sErr != nil {
+			t.Fatalf("GET %s error: %v", ep, sErr)
+		}
+		if sResp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("GET %s status = %d, want 503 when substore disabled", ep, sResp.StatusCode)
+		}
+	}
+	mReq := httptest.NewRequest(http.MethodGet, "/api/substore/mode", nil)
+	mReq.Header.Set("Authorization", "Bearer admin-token-123")
+	mResp, mErr := server.app.Test(mReq)
+	if mErr != nil || mResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/substore/mode -> %v %v", mResp, mErr)
+	}
+	var mBody map[string]any
+	if err := json.NewDecoder(mResp.Body).Decode(&mBody); err != nil {
+		t.Fatalf("decode mode: %v", err)
+	}
+	if mBody["enabled"] != false {
+		t.Fatalf("expected mode.enabled=false when substore disabled, got %+v", mBody)
+	}
+	wReq := httptest.NewRequest(http.MethodPost, "/api/sub/snapshot/warmup", strings.NewReader(`{"files":["Q"]}`))
+	wReq.Header.Set("Authorization", "Bearer admin-token-123")
+	wReq.Header.Set("Content-Type", "application/json")
+	wResp, wErr := server.app.Test(wReq)
+	if wErr != nil || wResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("POST /api/sub/snapshot/warmup -> %v %v, want 503", wResp, wErr)
 	}
 }

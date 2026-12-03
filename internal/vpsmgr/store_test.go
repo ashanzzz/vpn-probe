@@ -48,6 +48,7 @@ func TestInstanceStore_MissingFileIsEmpty(t *testing.T) {
 }
 
 func TestDefaultStorePath_PrefersVolumeDataDir(t *testing.T) {
+	t.Setenv("VPS_STORE_PATH", "")
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "data"), 0o755); err != nil {
 		t.Fatal(err)

@@ -128,13 +128,13 @@ func TestClient_SetAuth(t *testing.T) {
 		{
 			name: "Username with empty password falls back to URL path token",
 			cfg: &config.SubStoreConfig{
-				URL:      "https://free.1992004.xyz/Woo@@@204317",
-				Username: "ashan",
+				URL:      "https://sub.example.org/test-path-token",
+				Username: "demo-user",
 				Password: "",
 				Token:    "",
 			},
-			expectAuth: "Basic YXNoYW46V29vQEBAMjA0MzE3",
-			expectKey:  "Woo@@@204317",
+			expectAuth: "Basic ZGVtby11c2VyOnRlc3QtcGF0aC10b2tlbg==",
+			expectKey:  "test-path-token",
 		},
 	}
 
@@ -180,9 +180,9 @@ func TestIsLocalOrTestEndpoint(t *testing.T) {
 	}
 
 	remoteCases := []string{
-		"https://free.1992004.xyz",
-		"https://sub.ashanzzz.com/share",
-		"http://156.231.113.91:3001",
+		"https://sub.example.org",
+		"https://cdn.proxy-hub.test/share",
+		"http://203.0.113.10:3001",
 	}
 	for _, u := range remoteCases {
 		if isLocalOrTestEndpoint(u) {
@@ -613,5 +613,44 @@ func TestClient_SyncGroups_EmptyGroupClears(t *testing.T) {
 	}
 	if len(patches) != 3 {
 		t.Fatalf("expected exactly 3 PATCH requests (unconfigured categories skipped), got %d: %+v", len(patches), patches)
+	}
+}
+
+func TestClient_ConfigCopyIsolation(t *testing.T) {
+	orig := &config.SubStoreConfig{
+		Enabled:      true,
+		URL:          "http://initial.example.com",
+		ShareDomains: []string{"a.example.com"},
+	}
+	client := NewClient(orig)
+
+	// Mutating caller's struct or slice after NewClient must not alias internal state.
+	orig.Enabled = false
+	orig.ShareDomains[0] = "mutated.example.com"
+
+	got := client.GetConfig()
+	if !got.Enabled || got.URL != "http://initial.example.com" {
+		t.Fatalf("expected isolated copy after NewClient, got %+v", got)
+	}
+	if len(got.ShareDomains) != 1 || got.ShareDomains[0] != "a.example.com" {
+		t.Fatalf("expected ShareDomains slice isolation after NewClient, got %v", got.ShareDomains)
+	}
+
+	// Mutating GetConfig() return value must not mutate internal state.
+	got.Enabled = false
+	got.ShareDomains[0] = "tampered.example.com"
+	got2 := client.GetConfig()
+	if !got2.Enabled || got2.ShareDomains[0] != "a.example.com" {
+		t.Fatalf("expected GetConfig() return copy isolation, got %+v", got2)
+	}
+
+	// UpdateConfig also copies inputs.
+	upd := &config.SubStoreConfig{Enabled: true, URL: "http://next.example.com", Domains: []string{"d1"}}
+	client.UpdateConfig(upd)
+	upd.URL = "http://tampered.example.com"
+	upd.Domains[0] = "d2"
+	got3 := client.GetConfig()
+	if got3.URL != "http://next.example.com" || len(got3.Domains) != 1 || got3.Domains[0] != "d1" {
+		t.Fatalf("expected UpdateConfig isolation, got %+v", got3)
 	}
 }

@@ -35,7 +35,7 @@ type TopologyNATRelayNode struct {
 	ID       string                 `json:"id"`
 	Name     string                 `json:"name"`
 	Region   string                 `json:"region"`    // JP, US, HK, SG 等 (支持动态切换)
-	PublicIP string                 `json:"public_ip"` // NAT 宿主公网 IP (如 167.104.167.151)
+	PublicIP string                 `json:"public_ip"` // NAT 宿主公网 IP (如 203.0.113.10)
 	Online   bool                   `json:"online"`
 	Ports    []*TopologyNATPortItem `json:"ports"`     // 该宿主纳管的映射端口池
 }

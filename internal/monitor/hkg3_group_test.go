@@ -8,18 +8,20 @@ import (
 
 func TestGetHostGroupKey_HKG3(t *testing.T) {
 	cases := []struct {
-		name string
-		url  string
-		want string
+		name  string
+		url   string
+		vpsID string
+		want  string
 	}{
-		{"HK-HKG3-NAT", "vless://u@216.236.60.76:30021?security=reality#HK-HKG3-NAT", "HKG-3"},
-		{"香港-HKG3-NAT", "vless://u@216.236.60.76:30021#%E9%A6%99%E6%B8%AF-HKG3-NAT", "HKG-3"},
-		{"any-name", "vless://u@216.236.60.76:30021#any-name", "HKG-3"},
+		{"HK-HKG3-NAT", "vless://u@203.0.113.76:30021?security=reality#HK-HKG3-NAT", "", "HKG-3"},
+		{"香港-HKG3-NAT", "vless://u@203.0.113.76:30021#%E9%A6%99%E6%B8%AF-HKG3-NAT", "", "HKG-3"},
+		{"HK-HKG3-NAT", "vless://u@203.0.113.76:30021#HK-HKG3-NAT", "10919", "vps:10919"},
+		{"any-name", "vless://u@203.0.113.76:30021#any-name", "", "203.0.113.76"},
 	}
 	for _, tc := range cases {
-		res := &model.NodeProbeResult{Name: tc.name, OriginalURL: tc.url}
+		res := &model.NodeProbeResult{Name: tc.name, OriginalURL: tc.url, VPSID: tc.vpsID}
 		if got := getHostGroupKey(res); got != tc.want {
-			t.Errorf("getHostGroupKey(%q) = %q, want %q", tc.name, got, tc.want)
+			t.Errorf("getHostGroupKey(%q, vps=%q) = %q, want %q", tc.name, tc.vpsID, got, tc.want)
 		}
 	}
 }

@@ -268,14 +268,24 @@ func (l *Logger) Sync(format string, args ...any) {
 
 // Close 安全关闭底层日志与审计文件句柄
 func (l *Logger) Close() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
 	if l.file != nil {
 		_ = l.file.Close()
 		l.file = nil
 	}
+	l.out = os.Stdout
+	l.stdLogger = log.New(os.Stdout, "", 0)
+	l.mu.Unlock()
+
+	l.auditMu.Lock()
 	if l.auditFile != nil {
 		_ = l.auditFile.Close()
 		l.auditFile = nil
 	}
+	l.auditMu.Unlock()
 }
 
 // 全局便捷调用

@@ -31,8 +31,12 @@ func (s *APIServer) initPublisher() {
 }
 
 func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) error {
-	if s.orchestrator == nil || s.substoreClient == nil {
+	orch := s.getOrchestrator()
+	if orch == nil || s.substoreClient == nil {
 		return fmt.Errorf("orchestrator/substore unavailable")
+	}
+	if !s.isSubStoreEnabled() {
+		return fmt.Errorf("substore_disabled: SubStore integration is disabled")
 	}
 	groupsAshan, err := monitor.LoadCustomGroups("ashan")
 	if err != nil {
@@ -46,7 +50,7 @@ func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) er
 	if err != nil {
 		return err
 	}
-	if s.scheduler != nil && s.cfg != nil && s.cfg.SubStore.Enabled {
+	if s.scheduler != nil && s.isSubStoreEnabled() {
 		if step != nil {
 			step("syncing_substore_groups")
 		}
@@ -54,7 +58,22 @@ func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) er
 			logger.Warnf("[POLICY-PUBLISH] Pre-publish SyncFiveGroupsNow failed (continuing with existing Sub-Store collections): %v", syncErr)
 		}
 	}
-	atoms := s.orchestrator.CollectAtoms()
+	atoms := orch.CollectAtoms()
+
+	extSourceSet := make(map[string]bool)
+	for _, src := range s.substoreClient.GetExternalSources() {
+		if trimmed := strings.TrimSpace(src); trimmed != "" {
+			extSourceSet[trimmed] = true
+		}
+	}
+	businessAtoms := make([]model.AtomNode, 0, len(atoms))
+	businessAtomSet := make(map[string]bool, len(atoms))
+	for _, a := range atoms {
+		if a.Kind != "airport" && !extSourceSet[a.Name] {
+			businessAtoms = append(businessAtoms, a)
+			businessAtomSet[a.Name] = true
+		}
+	}
 
 	// Differentiated scripts: ashan (all), Q (strictly backbone), business (pure self-built, no airports)
 	scriptAshan, err := publish.CompileScript(groupsAshan, atoms, "ashan")
@@ -65,7 +84,7 @@ func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) er
 	if err != nil {
 		return err
 	}
-	scriptBusiness, err := publish.CompileScript(groupsBusiness, atoms, "business")
+	scriptBusiness, err := publish.CompileScript(groupsBusiness, businessAtoms, "business")
 	if err != nil {
 		return err
 	}
@@ -75,7 +94,7 @@ func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) er
 	for _, g := range groupsAshan {
 		if g.Enabled {
 			expectedAshan = append(expectedAshan, g.DisplayName)
-			matched := s.orchestrator.EvaluateGroupAtoms(g.Filter)
+			matched := orch.EvaluateGroupAtoms(g.Filter)
 			for _, a := range matched {
 				requiredAshan[g.DisplayName] = append(requiredAshan[g.DisplayName], a.Name)
 			}
@@ -87,7 +106,7 @@ func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) er
 	for _, g := range groupsQ {
 		if g.Enabled {
 			expectedQ = append(expectedQ, g.DisplayName)
-			matched := s.orchestrator.EvaluateGroupAtoms(g.Filter)
+			matched := orch.EvaluateGroupAtoms(g.Filter)
 			for _, a := range matched {
 				if a.Kind == "transit" && !strings.Contains(a.Name, "家宽") && !strings.Contains(strings.ToLower(a.Name), "resi") {
 					requiredQ[g.DisplayName] = append(requiredQ[g.DisplayName], a.Name)
@@ -101,9 +120,11 @@ func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) er
 	for _, g := range groupsBusiness {
 		if g.Enabled {
 			expectedBusiness = append(expectedBusiness, g.DisplayName)
-			matched := s.orchestrator.EvaluateGroupAtoms(g.Filter)
+			matched := orch.EvaluateGroupAtoms(g.Filter)
 			for _, a := range matched {
-				requiredBusiness[g.DisplayName] = append(requiredBusiness[g.DisplayName], a.Name)
+				if businessAtomSet[a.Name] {
+					requiredBusiness[g.DisplayName] = append(requiredBusiness[g.DisplayName], a.Name)
+				}
 			}
 		}
 	}
@@ -260,10 +281,11 @@ func (s *APIServer) handlePolicyGroupPreview(c *fiber.Ctx) error {
 	if err := c.BodyParser(&def); err != nil {
 		return c.Status(400).JSON(fiber.Map{"error": err.Error()})
 	}
-	if s.orchestrator == nil {
+	orch := s.getOrchestrator()
+	if orch == nil {
 		return c.Status(503).JSON(fiber.Map{"error": "orchestrator unavailable"})
 	}
-	atoms := s.orchestrator.CollectAtoms()
+	atoms := orch.CollectAtoms()
 	isQ := strings.EqualFold(profile, "q")
 	isBusiness := strings.EqualFold(profile, "business")
 	filter := def.Filter
@@ -290,9 +312,17 @@ func (s *APIServer) handlePolicyGroupPreview(c *fiber.Ctx) error {
 		}
 		matched = clean
 	} else if isBusiness {
+		extSourceSet := make(map[string]bool)
+		if s.substoreClient != nil {
+			for _, src := range s.substoreClient.GetExternalSources() {
+				if trimmed := strings.TrimSpace(src); trimmed != "" {
+					extSourceSet[trimmed] = true
+				}
+			}
+		}
 		clean := make([]model.AtomNode, 0, len(matched))
 		for _, a := range matched {
-			if a.Kind != "airport" && !strings.Contains(a.Name, "蜂窝云") {
+			if a.Kind != "airport" && !extSourceSet[a.Name] {
 				clean = append(clean, a)
 			}
 		}

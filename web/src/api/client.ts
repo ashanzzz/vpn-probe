@@ -123,9 +123,8 @@ export const api = {
       'Authorization': `Bearer ${token}`,
       'X-API-Key': token,
     });
-    // 走非 reveal 接口验 token：read/write/admin 均可登录（验收 M8），
-    // reveal=true 仅 admin 的语义保持不变（仅在显式 reveal 调用点使用）。
-    const resp = await fetch(`/api/version`, { headers });
+    // 走专用受鉴权保护端点验 token（/api/version 为免鉴权放行路由，不能用于验证 token 有效性）
+    const resp = await fetch(`/api/auth/verify`, { headers });
     return resp.ok;
   },
 
@@ -294,10 +293,14 @@ export const api = {
     return request(`/api/substore/nodes?name=${encodeURIComponent(name)}`);
   },
 
-  async updateSubStoreNodes(name: string = "ashan's vps", links: string[]): Promise<any> {
+  async updateSubStoreNodes(
+    name: string = "ashan's vps",
+    links: string[],
+    mode: 'replace' | 'append' = 'replace'
+  ): Promise<any> {
     return request('/api/substore/nodes', {
       method: 'POST',
-      body: JSON.stringify({ name, links }),
+      body: JSON.stringify({ name, links, mode }),
     });
   },
 
@@ -660,6 +663,24 @@ export const api = {
 
   async getSummary(): Promise<SummaryResponse> {
     return request<SummaryResponse>('/api/summary');
+  },
+
+  async downloadSnapshotYaml(name: string): Promise<string> {
+    const token = getStoredToken();
+    const headers = new Headers();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+      headers.set('X-API-Key', token);
+    }
+    const resp = await fetch(`/api/sub/file/${encodeURIComponent(name)}`, { headers });
+    if (resp.status === 401 || resp.status === 403) {
+      throw new Error('AUTH_FAILED: Token 无效或无权限');
+    }
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => '');
+      throw new Error(`HTTP ${resp.status}: ${body || resp.statusText}`);
+    }
+    return await resp.text();
   },
 };
 

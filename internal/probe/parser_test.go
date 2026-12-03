@@ -124,3 +124,33 @@ func TestParseLink_DialerProxyAndDetour(t *testing.T) {
 		t.Fatalf("expected landing outbound detour %q to match transit tag %q", detour, transitTag)
 	}
 }
+
+func TestParseVLESS_DefaultFingerprintIOS(t *testing.T) {
+	link := "vless://a1b2c3d4-e5f6-7890-abcd-ef1234567890@203.0.113.10:443?security=reality&sni=aws.amazon.com&pbk=fakekey#RealityNoFP"
+	parsed, err := ParseLink(link)
+	if err != nil {
+		t.Fatalf("ParseLink failed: %v", err)
+	}
+	tlsCfg, ok := parsed.RawOutbound["tls"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected tls config map")
+	}
+	utlsCfg, ok := tlsCfg["utls"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected utls config map when security=reality")
+	}
+	if fp, _ := utlsCfg["fingerprint"].(string); fp != "ios" {
+		t.Fatalf("expected default Reality utls fingerprint to be 'ios', got %q", fp)
+	}
+
+	// 显式指定 fp 时应尊重调用方传参
+	linkExplicit := "vless://a1b2c3d4-e5f6-7890-abcd-ef1234567890@203.0.113.10:443?security=reality&sni=aws.amazon.com&pbk=fakekey&fp=safari#RealityExplicitFP"
+	parsedExplicit, err := ParseLink(linkExplicit)
+	if err != nil {
+		t.Fatalf("ParseLink explicit fp failed: %v", err)
+	}
+	utlsExplicit := parsedExplicit.RawOutbound["tls"].(map[string]any)["utls"].(map[string]any)
+	if fp, _ := utlsExplicit["fingerprint"].(string); fp != "safari" {
+		t.Fatalf("expected explicit fp 'safari' to be preserved, got %q", fp)
+	}
+}

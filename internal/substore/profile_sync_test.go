@@ -59,14 +59,17 @@ func TestProfileSync_Q_And_Ashan(t *testing.T) {
 
 	cfg := &config.Config{
 		SubStore: config.SubStoreConfig{
-			Enabled: true,
-			URL:     server.URL,
-			Token:   "test-token",
+			Enabled:         true,
+			URL:             server.URL,
+			Token:           "test-token",
+			ExternalSources: []string{"TestAirport"},
 		},
 	}
 	client := NewClient(&cfg.SubStore)
 
 	tmpDir := t.TempDir()
+	restoreExt := SetExternalSourcesFileForTest(filepath.Join(tmpDir, "external_sources.json"))
+	defer restoreExt()
 	dbPath := filepath.Join(tmpDir, "test-profilesync.db")
 	st, err := store.NewStore(dbPath)
 	if err != nil {
@@ -262,7 +265,7 @@ func TestProfileSync_DynamicExternalSources(t *testing.T) {
 	}
 
 	for _, s := range qSubsNoExt {
-		if s == "airport_dynamic_1" || s == "airport_dynamic_2" || s == "蜂窝云" {
+		if s == "airport_dynamic_1" || s == "airport_dynamic_2" || s == "TestAirport" {
 			t.Errorf("col-q without external must not contain %s, got: %v", s, qSubsNoExt)
 		}
 	}

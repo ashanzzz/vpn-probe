@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -16,11 +17,37 @@ import (
 )
 
 type MCPServer struct {
+	mu             sync.RWMutex
 	server         *server.MCPServer
 	engine         *probe.Engine
 	store          *store.Store
 	substoreClient *substore.Client
 	cfg            *config.Config
+}
+
+// UpdateConfig 热更新 MCPServer 持有的配置快照。
+func (m *MCPServer) UpdateConfig(cfg *config.Config) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.cfg = cfg
+	m.mu.Unlock()
+}
+
+func (m *MCPServer) isSubStoreEnabled() bool {
+	if m == nil {
+		return false
+	}
+	if m.substoreClient != nil {
+		if scCfg := m.substoreClient.GetConfig(); scCfg != nil {
+			return scCfg.Enabled
+		}
+	}
+	m.mu.RLock()
+	cfg := m.cfg
+	m.mu.RUnlock()
+	return cfg != nil && cfg.SubStore.Enabled
 }
 
 func NewMCPServer(cfg *config.Config, engine *probe.Engine, st *store.Store, sc *substore.Client) *MCPServer {
@@ -144,7 +171,7 @@ func (m *MCPServer) handleProbeLinks(ctx context.Context, request mcp.CallToolRe
 	}
 
 	// 同步到 SubStore
-	if syncSubstore && m.substoreClient != nil && m.cfg.SubStore.Enabled {
+	if syncSubstore && m.substoreClient != nil && m.isSubStoreEnabled() {
 		// 显式包含全部已知分类（空分类传空切片），使 SyncGroups 空组清零可达（验收 G2）
 		groups := substore.NewFullGroupUpdateMap()
 		for _, res := range resp.Results {
@@ -184,7 +211,7 @@ func (m *MCPServer) handleGetHistory(ctx context.Context, request mcp.CallToolRe
 }
 
 func (m *MCPServer) handleSyncSubStore(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if !m.cfg.SubStore.Enabled {
+	if !m.isSubStoreEnabled() {
 		return mcp.NewToolResultError("substore is disabled in config"), nil
 	}
 
@@ -341,7 +368,7 @@ func (m *MCPServer) handleGetAISummary(ctx context.Context, request mcp.CallTool
 			case model.FaultResidentialTunnelOffline:
 				aiInstruction = fmt.Sprintf("【家宽隧道离线】中转机(%s)正常但家庭端隧道断开或连接被拒。严禁更换端口，请核查家庭光猫/穿透客户端或稍候自动恢复。", targetIP)
 			case model.FaultTransitRelayDown:
-				aiInstruction = fmt.Sprintf("【中转宿主机故障】中转跳板机(%s)网络中断或宕机。请排查懒猫云宿主机网络与容器运行状态。", targetIP)
+				aiInstruction = fmt.Sprintf("【中转宿主机故障】中转跳板机(%s)网络中断或宕机。请排查中转宿主机网络与容器运行状态。", targetIP)
 			case model.FaultResidentialDirectBlocked:
 				aiInstruction = "【家宽直连受阻】国内直连受阻但海外隧道正常。系统已自动合成全网状链式中继(ashan-chain)，无需换端口或人工干预。"
 			default:
@@ -452,7 +479,7 @@ func (m *MCPServer) handleSpeedtestNode(ctx context.Context, request mcp.CallToo
 }
 
 func (m *MCPServer) handleSyncFiveGroups(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if m.substoreClient == nil || !m.cfg.SubStore.Enabled {
+	if m.substoreClient == nil || !m.isSubStoreEnabled() {
 		return mcp.NewToolResultError("SubStore integration is disabled"), nil
 	}
 
@@ -467,7 +494,7 @@ func (m *MCPServer) handleSyncFiveGroups(ctx context.Context, request mcp.CallTo
 }
 
 func (m *MCPServer) handlePurgeLegacySubs(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if m.substoreClient == nil || !m.cfg.SubStore.Enabled {
+	if m.substoreClient == nil || !m.isSubStoreEnabled() {
 		return mcp.NewToolResultError("SubStore integration is disabled"), nil
 	}
 

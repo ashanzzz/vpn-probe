@@ -243,7 +243,7 @@ func LookupGeo(ctx context.Context, client *http.Client, ip, colo string) GeoRes
 	geoCacheLock.RLock()
 	cached, ok := geoCache[trimmedIP]
 	geoCacheLock.RUnlock()
-	if ok && cached.City != "" {
+	if ok && (cached.City != "" || cached.CountryCode != "") {
 		return cached
 	}
 
@@ -254,7 +254,7 @@ func LookupGeo(ctx context.Context, client *http.Client, ip, colo string) GeoRes
 
 	if st != nil && trimmedIP != "" {
 		// 先以 365天查询，如果查出是家宽且超过 180天则认为过期
-		if rec, err := st.GetCachedIPGeo(ctx, trimmedIP, 365*24*time.Hour); err == nil && rec != nil && rec.City != "" {
+		if rec, err := st.GetCachedIPGeo(ctx, trimmedIP, 365*24*time.Hour); err == nil && rec != nil && (rec.City != "" || rec.CountryCode != "") {
 			isExpired := false
 			if rec.IPType == "家宽" && time.Since(rec.UpdatedAt) > 180*24*time.Hour {
 				isExpired = true

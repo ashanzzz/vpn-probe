@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -114,6 +115,9 @@ func (m *Manager) SetInstancesForTest(insts []*VPSInstance) {
 func (m *Manager) SetDetectorForTest(det *Detector) {
 	m.detector = det
 	m.backupMgr = NewBackupManager(det)
+	if m.healer != nil {
+		m.healer.detector = det
+	}
 }
 
 func (m *Manager) getProbeFunc() NodeProbeFunc {
@@ -187,6 +191,7 @@ func NewManager(cfg *config.Config, sc *substore.Client, configPath string) *Man
 				SSHPort:     sshPort,
 				SSHUser:     sshUser,
 				SSHPassword: vc.SSHPassword,
+				SSHKey:      vc.SSHKey,
 				ProviderID:  vc.ProviderID,
 				Status:      vc.Status,
 				Region:      vc.Region,
@@ -353,8 +358,8 @@ func (m *Manager) refreshFromVPSHub() {
 			sshUser = "root"
 		}
 
-		// 按 ID 合并：懒猫云多个固定出口实例可共用同一公网 IP（HKG 10919 / 10674 都是
-		// 216.236.60.76），用 IP 当键会把兄弟实例互相覆盖。
+		// 按 ID 合并：多 NAT 固定出口实例可能共用同一个公网 IP，
+		// 用 IP 当键会把兄弟实例互相覆盖。
 		// IP 仅在历史条目（无 ID / 无来源）上兜底，用于把老的 config 条目迁移成 hub 条目。
 		idx := -1
 		if hi.ID != "" {
@@ -429,10 +434,8 @@ func (m *Manager) refreshFromVPSHub() {
 }
 
 // canMergeByIP 允许"同一台机器"的 IP 兜底合并，但只对尚未标记来源的历史/配置实例生效。
-// hub 来源的实例必须严格按 ID 匹配——懒猫云多个固定出口实例会共用同一个公网 IP
-// （HKG 10919 / 10674 都是 216.236.60.76），按 IP 合并会把兄弟实例互相覆盖。
-// hub 来源的实例必须严格按 ID 匹配——懒猫云多个固定出口实例会共用同一个公网 IP，
-// 按 IP 合并会把 HKG 10919 / 10674 互相覆盖。
+// hub 来源的实例必须严格按 ID 匹配——多个固定出口实例可能共用同一个公网 IP，
+// 按 IP 合并会把同宿主的兄弟实例互相覆盖。
 func canMergeByIP(inst *VPSInstance, ip string) bool {
 	if inst == nil || inst.IP == "" || inst.IP != ip {
 		return false
@@ -525,8 +528,8 @@ func (m *Manager) inspectAndCacheVPS(ctx context.Context) []*SoftwareInfo {
 
 	wg.Wait()
 
-	// 从 config.yaml monitor.nodes 按 IP 匹配回填 VLESS URL 与节点名
-	m.backfillVLESSURLs(results)
+	// 从 config.yaml monitor.nodes 回填节点名与配置链接，并将远端最新抽取的 VLESS 参数/端口回流至节点池与 Sub-Store
+	m.reconcileAndBackfillNodes(ctx, results)
 
 	m.vpsCacheMu.Lock()
 	m.vpsCache = cloneSoftwareInfos(results)
@@ -538,9 +541,13 @@ func (m *Manager) inspectAndCacheVPS(ctx context.Context) []*SoftwareInfo {
 	return results
 }
 
-// backfillVLESSURLs 从 config.yaml monitor.nodes 中按 IP 地址匹配，
-// 将 VLESS URL 和节点名回填到 SoftwareInfo（零 SSH 开销，仅读本地配置）。
 func (m *Manager) backfillVLESSURLs(infos []*SoftwareInfo) {
+	m.reconcileAndBackfillNodes(context.Background(), infos)
+}
+
+// reconcileAndBackfillNodes 从 config.yaml monitor.nodes 中按 vps_id > host:port > host 匹配节点名与 URL，
+// 同时当远端实时抽取到新的 VLESS 凭据（UUID / Reality pbk / sid / fp=ios / port）时回流更新配置与 Sub-Store。
+func (m *Manager) reconcileAndBackfillNodes(ctx context.Context, infos []*SoftwareInfo) {
 	if m.configPath == "" {
 		return
 	}
@@ -548,68 +555,271 @@ func (m *Manager) backfillVLESSURLs(infos []*SoftwareInfo) {
 	if err != nil || cfg == nil {
 		return
 	}
-	// 建立三套索引：vps_id（最权威）> host:port > host（仅当该主机只有一个节点时才用）。
-	// 懒猫云同一 IP 上可以有多台 NAT 实例（216.236.60.76 上的 #10674/#10919），
+	// 建立多级索引：vps_id（最权威）> host:port > host（仅当该主机只有一个节点时才用）。
+	// 懒猫云同一 IP 上可以有多台 NAT 实例（共用入口 IP 但端口不同），
 	// 只按 IP 匹配会让两台机器都显示同一个节点名与链接。
 	type nodeEntry struct {
-		name string
-		url  string
-		port int
+		name        string
+		url         string
+		vpsID       string
+		port        int
+		privatePort int
 	}
 	byVPSID := make(map[string]nodeEntry)
 	byHostPort := make(map[string]nodeEntry)
+	byHostPrivPort := make(map[string]nodeEntry)
 	byHost := make(map[string][]nodeEntry)
 	for _, n := range cfg.Monitor.Nodes {
-		if n.URL == "" {
-			continue
-		}
 		host, port, _ := parseHostPortFromURL(n.URL)
 		if host == "" {
 			host = extractHostFromVLESS(n.URL)
 		}
-		if host == "" {
+		if host == "" && n.VPSID == "" {
 			continue
 		}
-		entry := nodeEntry{name: n.Name, url: n.URL, port: n.PublicPort}
+		entry := nodeEntry{
+			name:        n.Name,
+			url:         n.URL,
+			vpsID:       n.VPSID,
+			port:        n.PublicPort,
+			privatePort: n.PrivatePort,
+		}
 		if entry.port == 0 {
 			entry.port = port
 		}
 		if n.VPSID != "" {
 			byVPSID[n.VPSID] = entry
 		}
-		if port > 0 {
-			byHostPort[fmt.Sprintf("%s:%d", host, port)] = entry
+		if host != "" {
+			if entry.port > 0 {
+				byHostPort[fmt.Sprintf("%s:%d", host, entry.port)] = entry
+			}
+			if port > 0 && port != entry.port {
+				byHostPort[fmt.Sprintf("%s:%d", host, port)] = entry
+			}
+			if n.PrivatePort > 0 {
+				byHostPrivPort[fmt.Sprintf("%s:%d", host, n.PrivatePort)] = entry
+			}
+			byHost[host] = append(byHost[host], entry)
 		}
-		byHost[host] = append(byHost[host], entry)
 	}
+
+	m.instancesMu.RLock()
+	instByID := make(map[string]*VPSInstance, len(m.instances))
+	for _, inst := range m.instances {
+		if inst != nil {
+			instByID[inst.ID] = inst
+		}
+	}
+	m.instancesMu.RUnlock()
 
 	for _, info := range infos {
 		if info == nil || info.IP == "" {
 			continue
 		}
+		var matched *nodeEntry
 		if entry, ok := byVPSID[info.InstanceID]; ok {
-			info.VLESSUrl = entry.url
-			info.NodeName = entry.name
-			continue
+			e := entry
+			matched = &e
 		}
-		matched := false
-		for _, p := range info.ActivePorts {
-			if entry, ok := byHostPort[fmt.Sprintf("%s:%d", info.IP, p)]; ok {
-				info.VLESSUrl = entry.url
-				info.NodeName = entry.name
-				matched = true
-				break
+		if matched == nil {
+			for _, px := range info.Proxies {
+				if px == nil {
+					continue
+				}
+				if px.PublicPort > 0 {
+					if entry, ok := byHostPort[fmt.Sprintf("%s:%d", info.IP, px.PublicPort)]; ok {
+						e := entry
+						matched = &e
+						break
+					}
+				}
+				if px.Port > 0 {
+					if entry, ok := byHostPort[fmt.Sprintf("%s:%d", info.IP, px.Port)]; ok {
+						e := entry
+						matched = &e
+						break
+					}
+					if entry, ok := byHostPrivPort[fmt.Sprintf("%s:%d", info.IP, px.Port)]; ok {
+						e := entry
+						matched = &e
+						break
+					}
+				}
 			}
 		}
-		if matched {
+		if matched == nil {
+			for _, p := range info.ActivePorts {
+				if entry, ok := byHostPort[fmt.Sprintf("%s:%d", info.IP, p)]; ok {
+					e := entry
+					matched = &e
+					break
+				}
+				if entry, ok := byHostPrivPort[fmt.Sprintf("%s:%d", info.IP, p)]; ok {
+					e := entry
+					matched = &e
+					break
+				}
+			}
+		}
+		if matched == nil {
+			// 兜底：只有该 IP 上确实只有一个节点时才回填，避免张冠李戴
+			if list := byHost[info.IP]; len(list) == 1 {
+				e := list[0]
+				matched = &e
+			}
+		}
+
+		if matched != nil {
+			info.NodeName = matched.name
+			liveURL := selectMatchingExtractedLink(info, matched.url, matched.port, matched.privatePort)
+			if liveURL != "" {
+				liveURL = normalizeVLESSFragment(liveURL, matched.name)
+				if shouldSyncExtractedURL(matched.url, liveURL) {
+					info.VLESSUrl = liveURL
+					if m.healer != nil {
+						_, oldPort, _ := parseHostPortFromURL(matched.url)
+						_, newPort, _ := parseHostPortFromURL(liveURL)
+						if matched.url != "" {
+							m.healer.SyncNodeURLUpdate(ctx, oldPort, newPort, matched.url, liveURL)
+						} else {
+							_ = m.healer.UpsertLocalConfigNode(matched.name, liveURL, info.InstanceID, newPort, matched.privatePort)
+							if m.substoreClient != nil {
+								_ = m.healer.AddNodeToSubStore(ctx, liveURL)
+							}
+						}
+					}
+					continue
+				}
+			}
+			if matched.url != "" {
+				info.VLESSUrl = matched.url
+			}
 			continue
 		}
-		// 兜底：只有该 IP 上确实只有一个节点时才回填，避免张冠李戴
-		if list := byHost[info.IP]; len(list) == 1 {
-			info.VLESSUrl = list[0].url
-			info.NodeName = list[0].name
+
+		// 配置中尚未登记但远端已抽取到可用 VLESS 节点：仅针对明确的非家宽托管线路机回流纳入节点池
+		if info.VLESSUrl != "" && m.healer != nil && !m.autoProvisionDisabled {
+			inst := instByID[info.InstanceID]
+			if inst != nil && inst.ProviderID == "lazycat" && IsLazyCatTransit(inst) {
+				nodeName := AutoTransitNodeName(inst)
+				liveURL := normalizeVLESSFragment(info.VLESSUrl, nodeName)
+				_, pubPort, _ := parseHostPortFromURL(liveURL)
+				privPort := 0
+				for _, px := range info.Proxies {
+					if px != nil && px.Link == info.VLESSUrl {
+						privPort = px.Port
+						if px.PublicPort > 0 {
+							pubPort = px.PublicPort
+						}
+						break
+					}
+				}
+				info.NodeName = nodeName
+				info.VLESSUrl = liveURL
+				m.onboardDeployedTransitNode(ctx, nodeName, &DeployVLESSResponse{
+					VPSID:      inst.ID,
+					IP:         inst.IP,
+					NodeName:   nodeName,
+					ListenPort: privPort,
+					PublicPort: pubPort,
+					VLESSURL:   liveURL,
+				})
+			}
 		}
 	}
+}
+
+func selectMatchingExtractedLink(info *SoftwareInfo, existingURL string, cfgPubPort, cfgPrivPort int) string {
+	if info == nil {
+		return ""
+	}
+	wantTransport, wantSecurity := "", ""
+	if u, err := url.Parse(existingURL); err == nil {
+		wantTransport = strings.ToLower(u.Query().Get("type"))
+		if wantTransport == "" {
+			wantTransport = "tcp"
+		}
+		wantSecurity = strings.ToLower(u.Query().Get("security"))
+	}
+	for _, px := range info.Proxies {
+		if px == nil || !strings.HasPrefix(px.Link, "vless://") {
+			continue
+		}
+		pxNet := strings.ToLower(px.Network)
+		if pxNet == "" {
+			pxNet = "tcp"
+		}
+		if wantTransport != "" && pxNet != wantTransport {
+			continue
+		}
+		if wantSecurity != "" && px.Security != "" && !strings.EqualFold(px.Security, wantSecurity) {
+			continue
+		}
+		if (cfgPubPort > 0 && (px.PublicPort == cfgPubPort || px.Port == cfgPubPort)) ||
+			(cfgPrivPort > 0 && px.Port == cfgPrivPort) {
+			return px.Link
+		}
+	}
+	if strings.HasPrefix(info.VLESSUrl, "vless://") {
+		if wantTransport != "" || wantSecurity != "" {
+			if lu, err := url.Parse(info.VLESSUrl); err == nil {
+				lt := strings.ToLower(lu.Query().Get("type"))
+				if lt == "" {
+					lt = "tcp"
+				}
+				if wantTransport != "" && lt != wantTransport {
+					return ""
+				}
+				ls := strings.ToLower(lu.Query().Get("security"))
+				if wantSecurity != "" && ls != "" && ls != wantSecurity {
+					return ""
+				}
+			}
+		}
+		return info.VLESSUrl
+	}
+	return ""
+}
+
+func shouldSyncExtractedURL(existingURL, liveURL string) bool {
+	if strings.TrimSpace(liveURL) == "" {
+		return false
+	}
+	if strings.TrimSpace(existingURL) == "" {
+		return true
+	}
+	eu, err1 := url.Parse(existingURL)
+	lu, err2 := url.Parse(liveURL)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if !strings.EqualFold(eu.Scheme, "vless") || !strings.EqualFold(lu.Scheme, "vless") {
+		return false
+	}
+	et := strings.ToLower(eu.Query().Get("type"))
+	lt := strings.ToLower(lu.Query().Get("type"))
+	if et != "" && lt != "" && et != lt {
+		return false
+	}
+	// Reality 必须有真实 uuid 与 pbk 才允许回流覆盖
+	if strings.EqualFold(lu.Query().Get("security"), "reality") {
+		if lu.User == nil || lu.User.Username() == "" || lu.Query().Get("pbk") == "" {
+			return false
+		}
+	}
+	oldUser, newUser := "", ""
+	if eu.User != nil {
+		oldUser = eu.User.Username()
+	}
+	if lu.User != nil {
+		newUser = lu.User.Username()
+	}
+	return eu.Host != lu.Host ||
+		oldUser != newUser ||
+		eu.Query().Get("pbk") != lu.Query().Get("pbk") ||
+		eu.Query().Get("sid") != lu.Query().Get("sid") ||
+		eu.Query().Get("fp") != lu.Query().Get("fp")
 }
 
 // extractHostFromVLESS 从 vless://uuid@host:port?... 格式中提取 host 部分
@@ -686,41 +896,161 @@ func (m *Manager) GetBlockedAnalysis(probeResults []*model.NodeProbeResult) []*B
 
 // HealPort 主动或自动触发针对指定节点的换端口自愈操作
 func (m *Manager) HealPort(ctx context.Context, nodeName string, targetPort int, probeResults []*model.NodeProbeResult) (*PortHealResponse, error) {
-	var targetRes *model.NodeProbeResult
+	if m == nil || m.healer == nil {
+		err := fmt.Errorf("vps auto-healer is not initialized")
+		return &PortHealResponse{NodeName: nodeName, Message: err.Error()}, err
+	}
+	target := strings.TrimSpace(nodeName)
+	var exactCandidates []*model.NodeProbeResult
 	for _, r := range probeResults {
-		if r.Name == nodeName || strings.Contains(r.OriginalURL, nodeName) {
-			targetRes = r
+		if r == nil {
+			continue
+		}
+		if (r.NodeID != "" && r.NodeID == target) ||
+			(r.ID != "" && r.ID == target) ||
+			(r.OriginalURL != "" && r.OriginalURL == target) {
+			exactCandidates = []*model.NodeProbeResult{r}
 			break
+		}
+		if r.Name == target || (r.VPSID != "" && r.VPSID == target) {
+			exactCandidates = append(exactCandidates, r)
+		}
+	}
+	var targetRes *model.NodeProbeResult
+	if len(exactCandidates) == 1 {
+		targetRes = exactCandidates[0]
+	} else if len(exactCandidates) > 1 {
+		err := fmt.Errorf("ambiguous node '%s': matched %d candidates; pass node_id or vps_id", nodeName, len(exactCandidates))
+		return &PortHealResponse{NodeName: nodeName, Message: err.Error()}, err
+	} else if target != "" {
+		var partialMatches []*model.NodeProbeResult
+		for _, r := range probeResults {
+			if r != nil && strings.Contains(r.OriginalURL, target) {
+				partialMatches = append(partialMatches, r)
+			}
+		}
+		if len(partialMatches) == 1 {
+			targetRes = partialMatches[0]
+		} else if len(partialMatches) > 1 {
+			err := fmt.Errorf("ambiguous node '%s': matched %d candidates by url; pass node_id or vps_id", nodeName, len(partialMatches))
+			return &PortHealResponse{NodeName: nodeName, Message: err.Error()}, err
 		}
 	}
 
 	if targetRes == nil {
-		return nil, fmt.Errorf("node '%s' not found in self-hosted probe results", nodeName)
+		err := fmt.Errorf("node '%s' not found in self-hosted probe results", nodeName)
+		return &PortHealResponse{NodeName: nodeName, Message: err.Error()}, err
+	}
+	if !targetRes.IsSelf {
+		err := fmt.Errorf("port heal forbidden on non-self node '%s'", targetRes.Name)
+		return &PortHealResponse{NodeName: targetRes.Name, Message: err.Error()}, err
 	}
 
-	// 提取目标 IP 匹配 VPSInstance
+	matchedInst, err := m.matchInstanceForHeal(ctx, targetRes)
+	if err != nil {
+		return &PortHealResponse{NodeName: targetRes.Name, Message: err.Error()}, err
+	}
+
+	return m.healer.ExecutePortHeal(ctx, matchedInst, targetRes.Name, targetRes.OriginalURL, targetPort)
+}
+
+func (m *Manager) matchInstanceForHeal(ctx context.Context, targetRes *model.NodeProbeResult) (*VPSInstance, error) {
 	u, err := url.Parse(targetRes.OriginalURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse node url: %w", err)
 	}
 	targetIP := u.Hostname()
+	targetPort, _ := strconv.Atoi(u.Port())
+
+	vpsID := strings.TrimSpace(targetRes.VPSID)
+	privPort := targetRes.PrivatePort
+
+	// 兜底从 config.yaml 中按节点名或 URL 补充 vps_id / private_port
+	if (vpsID == "" || privPort <= 0) && m.configPath != "" {
+		if cfg, cfgErr := config.LoadConfig(m.configPath); cfgErr == nil && cfg != nil {
+			for _, n := range cfg.Monitor.Nodes {
+				if n.Name == targetRes.Name || (targetRes.OriginalURL != "" && n.URL == targetRes.OriginalURL) {
+					if vpsID == "" {
+						vpsID = strings.TrimSpace(n.VPSID)
+					}
+					if privPort <= 0 {
+						privPort = n.PrivatePort
+					}
+					break
+				}
+			}
+		}
+	}
 
 	m.instancesMu.RLock()
-	var matchedInst *VPSInstance
+	var byID *VPSInstance
+	var ipMatches []*VPSInstance
 	for _, inst := range m.instances {
+		if inst == nil || inst.Disabled {
+			continue
+		}
+		if vpsID != "" && inst.ID == vpsID {
+			clone := *inst
+			clone.NATPorts = append([]int(nil), inst.NATPorts...)
+			byID = &clone
+			break
+		}
 		if inst.IP == targetIP {
 			clone := *inst
-			matchedInst = &clone
-			break
+			clone.NATPorts = append([]int(nil), inst.NATPorts...)
+			ipMatches = append(ipMatches, &clone)
 		}
 	}
 	m.instancesMu.RUnlock()
 
-	if matchedInst == nil {
+	if byID != nil {
+		return byID, nil
+	}
+	if len(ipMatches) == 0 {
 		return nil, fmt.Errorf("no matching managed VPS instance found for IP %s", targetIP)
 	}
+	if len(ipMatches) == 1 {
+		return ipMatches[0], nil
+	}
 
-	return m.healer.ExecutePortHeal(ctx, matchedInst, targetRes.Name, targetRes.OriginalURL, targetPort)
+	// 同一公网 IP 存在多台 NAT 实例（例如懒猫云 #10674 与 #10919）：必须通过端口映射精确消歧，绝不盲选第一台
+	var portMatches []*VPSInstance
+	var candIDs []string
+	for _, cand := range ipMatches {
+		candIDs = append(candIDs, cand.ID)
+		matchedPort := false
+		if (cand.ProviderID == "lazycat" || cand.IsNAT) && m.detector != nil {
+			if portsResp, portErr := m.detector.ListLazyCatPortsViaHub(ctx, cand.ID); portErr == nil && portsResp != nil {
+				for _, pm := range portsResp.Ports {
+					if targetPort > 0 && pm.PublicPort == targetPort {
+						if privPort <= 0 || pm.PrivatePort == privPort {
+							matchedPort = true
+							break
+						}
+					} else if privPort > 0 && pm.PrivatePort == privPort {
+						matchedPort = true
+						break
+					}
+				}
+			}
+		}
+		if !matchedPort && targetPort > 0 {
+			for _, np := range cand.NATPorts {
+				if np == targetPort {
+					matchedPort = true
+					break
+				}
+			}
+		}
+		if matchedPort {
+			portMatches = append(portMatches, cand)
+		}
+	}
+	if len(portMatches) == 1 {
+		return portMatches[0], nil
+	}
+	return nil, fmt.Errorf("ambiguous multi-NAT host %s (%d instances: %s); bind vps_id or unique NAT port mapping before healing",
+		targetIP, len(ipMatches), strings.Join(candIDs, ","))
 }
 
 // findInstance 统一根据 ID, Name 或 IP 查找 VPS 实例。
@@ -879,20 +1209,40 @@ EOF
 iptables -I INPUT -p tcp --dport %d -j ACCEPT 2>/dev/null || true
 docker rm -f sb-mgr 2>/dev/null
 docker run -d --name sb-mgr --restart always --net=host -v /opt/sb-mgr:/etc/sing-box ghcr.io/sagernet/sing-box:latest run -c /etc/sing-box/config.json
+echo "UUID=%s"
 echo "PUBLIC_KEY=${PUB_KEY}"
-`, installPort, newUUID, newSID, installPort)
+`, installPort, newUUID, newSID, installPort, newUUID)
 
 		out, err := m.detector.RunSSH(inst, installCmd)
 		if err != nil {
 			return out, fmt.Errorf("install sing-box failed: %w", err)
 		}
+		if pubKey := extractOutputKV(out, "PUBLIC_KEY"); pubKey != "" {
+			actualUUID := extractOutputKV(out, "UUID")
+			if actualUUID == "" {
+				actualUUID = newUUID
+			}
+			nodeName := BuildSafeTransitNodeName(inst)
+			vlessURL := buildVLESSLink(actualUUID, inst.IP, installPort, defaultRealitySNI, pubKey, newSID, nodeName)
+			m.onboardDeployedTransitNode(ctx, nodeName, &DeployVLESSResponse{
+				VPSID:      inst.ID,
+				IP:         inst.IP,
+				NodeName:   nodeName,
+				ListenPort: installPort,
+				PublicPort: installPort,
+				DeployMode: "ssh-docker",
+				VLESSURL:   vlessURL,
+			})
+		}
+		m.invalidateVPSCache()
 		return fmt.Sprintf("Successfully installed sing-box VLESS Reality container 'sb-mgr' on %s (port %d, uuid=%s, sid=%s)\n%s", inst.IP, installPort, newUUID, newSID, strings.TrimSpace(out)), nil
 	} else if software == "3x-ui" {
-		cmd := "docker pull ghcr.io/mhsanaei/3x-ui:latest && docker run -d --name 3x-ui --restart always --net=host -v /etc/x-ui:/etc/x-ui ghcr.io/mhsanaei/3x-ui:latest"
+		cmd := "mkdir -p /etc/x-ui && docker pull ghcr.io/mhsanaei/3x-ui:latest && docker rm -f 3x-ui 2>/dev/null || true && docker run -d --name 3x-ui --restart always --net=host -v /etc/x-ui:/etc/x-ui ghcr.io/mhsanaei/3x-ui:latest"
 		out, err := m.detector.RunSSH(inst, cmd)
 		if err != nil {
 			return out, fmt.Errorf("install 3x-ui failed: %w", err)
 		}
+		m.invalidateVPSCache()
 		return fmt.Sprintf("Successfully installed 3x-ui on %s", inst.IP), nil
 	}
 
@@ -1031,17 +1381,17 @@ fi`, cName, cName, cName, cName, cName, cName, cName, cName, cName, cName, cName
 		rt, _ := m.detector.DetectRuntime(inst)
 		switch softInfo.SoftwareType {
 		case "sing-box":
-			if rt.Init == "openrc" {
-				// Alpine/musl：只认官方静态 tar.gz，绝不走 deb-install.sh
+			if rt.Init == "openrc" || rt.Init == "systemd" {
+				// 统一走 GitHub Release 静态 tar.gz（优先 -musl）安全替换 + check -c + 监听验收 + 回滚，避免官网 deb-install.sh glibc 崩溃
 				ver, verErr := m.resolveTargetVersion(ctx, softInfo)
 				if verErr != nil || ver == "" {
 					return "", fmt.Errorf("cannot determine target sing-box version on %s: %v", inst.IP, verErr)
 				}
-				port := 30021
+				port := 0
 				if len(softInfo.ActivePorts) > 0 {
 					port = softInfo.ActivePorts[0]
 				}
-				updateCmd = NativeUpdateScript(ver, rt.Arch, port)
+				updateCmd = NativeUpdateScriptWithInit(ver, rt.Arch, rt.Init, port)
 			} else {
 				updateCmd = "bash -c \"$(curl -fsSL https://raw.githubusercontent.com/SagerNet/sing-box/main/install.sh)\" 2>/dev/null || true; " +
 					restartCommandFor(rt.Init, "sing-box")
@@ -1284,7 +1634,7 @@ func (m *Manager) PerformSafeUpgrade(ctx context.Context, req *SafeUpgradeReques
 		if !smoke.Success {
 			resp.Success = false
 			if snap != nil {
-				logger.Warnf("[SAFE-UPGRADE] ⚠️ Smoke test failed after upgrade on %s! Initiating automatic rollback to snapshot %s...", inst.IP, snap.FileName)
+				logger.Warnf("[SAFE-UPGRADE] Smoke test failed after upgrade on %s! Initiating automatic rollback to snapshot %s...", inst.IP, snap.FileName)
 				rollbackErr := m.backupMgr.RestoreBackup(inst, softInfo, snap.ID)
 				if rollbackErr != nil {
 					resp.RolledBack = false
@@ -1314,10 +1664,10 @@ func (m *Manager) DailyCheckUpdates(ctx context.Context) []*SoftwareInfo {
 	infos := m.ListVPSInstances(ctx)
 	for _, info := range infos {
 		if info.HasUpdate {
-			logger.Warnf("[VPS-LIFECYCLE] 📢 Update Available on %s (%s): current=%s, latest=%s (released: %s)",
+			logger.Warnf("[VPS-LIFECYCLE] Update Available on %s (%s): current=%s, latest=%s (released: %s)",
 				info.InstanceName, info.IP, info.CurrentVersion, info.LatestVersion, info.ReleaseDate)
 		} else {
-			logger.Infof("[VPS-LIFECYCLE] ✅ %s (%s) is up-to-date: version=%s",
+			logger.Infof("[VPS-LIFECYCLE] %s (%s) is up-to-date: version=%s",
 				info.InstanceName, info.IP, info.CurrentVersion)
 		}
 	}

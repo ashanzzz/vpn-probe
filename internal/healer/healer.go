@@ -98,7 +98,7 @@ func (h *Healer) HealPortBlocked(ctx context.Context, res *model.NodeProbeResult
 // HealIPBlocked 处理整机 IP 被墙借道救活模式
 func (h *Healer) HealIPBlocked(res *model.NodeProbeResult, healthyRelays []*model.NodeProbeResult) string {
 	if len(healthyRelays) == 0 {
-		logger.Warnf("[HEALER] ⚠️ IP %s is blocked, but no healthy transit relays available for mutual relay fallback!", res.ExitIP)
+		logger.Warnf("[HEALER] IP %s is blocked, but no healthy transit relays available for mutual relay fallback!", res.ExitIP)
 		return res.OriginalURL
 	}
 
@@ -141,7 +141,7 @@ func (h *Healer) HealIPBlocked(res *model.NodeProbeResult, healthyRelays []*mode
 	fallbackName := fmt.Sprintf("%s-借道%s扶持", nameTag, chosenRelay.Name)
 	newURL := fmt.Sprintf("%s%sdialerProxy=%s#%s", base, separator, url.QueryEscape(chosenRelay.Name), fallbackName)
 
-	logger.Sync("[HEALER] 🛡️ Mutual Relay Activated: IP %s blocked -> Downstream injected with dialer-proxy '%s'",
+	logger.Sync("[HEALER] Mutual Relay Activated: IP %s blocked -> Downstream injected with dialer-proxy '%s'",
 		res.ExitIP, chosenRelay.Name)
 
 	return newURL

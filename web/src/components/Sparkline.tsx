@@ -9,7 +9,12 @@ interface SparklineProps {
 }
 
 /** 轻量 SVG 迷你曲线：null 断线，不用 0 连线。 */
-export const Sparkline: React.FC<SparklineProps> = ({ points, width = 120, height = 32, stroke = '#0969da' }) => {
+export const Sparkline: React.FC<SparklineProps> = ({
+  points,
+  width = 120,
+  height = 32,
+  stroke = '#2563eb',
+}) => {
   const segments = useMemo(() => {
     const pts = (points || []).filter((p) => p && typeof p.t === 'string');
     const vals = pts.map((p) => (typeof p.latency_ms === 'number' ? p.latency_ms : null));
@@ -36,12 +41,20 @@ export const Sparkline: React.FC<SparklineProps> = ({ points, width = 120, heigh
   }, [points, width, height]);
 
   if (segments.length === 0) {
-    return <span className="text-2xs text-slate-400">—</span>;
+    return <span className="text-[11px] font-mono tabular-nums text-slate-400">—</span>;
   }
   return (
     <svg width={width} height={height} className="shrink-0" aria-hidden="true">
       {segments.map((s, i) => (
-        <polyline key={i} points={s} fill="none" stroke={stroke} strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
+        <polyline
+          key={i}
+          points={s}
+          fill="none"
+          stroke={stroke}
+          strokeWidth={1.5}
+          strokeLinejoin="round"
+          strokeLinecap="round"
+        />
       ))}
     </svg>
   );

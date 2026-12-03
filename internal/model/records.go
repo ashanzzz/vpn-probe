@@ -3,6 +3,9 @@ package model
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -15,17 +18,62 @@ const (
 	ProbeKindChain  = "chain"  // 链式端到端探测
 )
 
-// StableNodeID 返回节点的稳定身份键。优先使用显式 NodeID，其次节点名
-// （Scheduler 的 nodeStates 本就以名称为键），最后退化为 URL 哈希。
+// ParseNodeEndpoint 从代理链接提取规范化 (host, port, scheme)。
+func ParseNodeEndpoint(rawURL string) (host string, port int, scheme string) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", 0, ""
+	}
+	host = strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if p, err := strconv.Atoi(u.Port()); err == nil && p > 0 {
+		port = p
+	}
+	scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
+	switch scheme {
+	case "socks":
+		scheme = "socks5"
+	case "hy2":
+		scheme = "hysteria2"
+	}
+	return host, port, scheme
+}
+
+// NodeEndpointKey 生成基于 (host, port, scheme) 的网络端点复合键。
+func NodeEndpointKey(rawURL string) string {
+	host, port, scheme := ParseNodeEndpoint(rawURL)
+	if host != "" {
+		return fmt.Sprintf("%s:%d:%s", host, port, scheme)
+	}
+	return strings.TrimSpace(rawURL)
+}
+
+// StableNodeID 返回节点的稳定身份键。
+// 优先级：显式 NodeID -> (VPSID + 私网端口/主机/协议) -> 节点名（单实例向后兼容） -> (host, port, scheme) -> URL 哈希。
 func StableNodeID(r *NodeProbeResult) string {
 	if r == nil {
 		return ""
 	}
 	if strings.TrimSpace(r.NodeID) != "" {
-		return r.NodeID
+		return strings.TrimSpace(r.NodeID)
+	}
+	host, port, scheme := ParseNodeEndpoint(r.OriginalURL)
+	if vpsID := strings.TrimSpace(r.VPSID); vpsID != "" {
+		if r.PrivatePort > 0 && scheme != "" {
+			return fmt.Sprintf("vps:%s:p%d:%s", vpsID, r.PrivatePort, scheme)
+		}
+		if host != "" && scheme != "" {
+			return fmt.Sprintf("vps:%s:%s:%s", vpsID, host, scheme)
+		}
+		if scheme != "" {
+			return fmt.Sprintf("vps:%s:%s", vpsID, scheme)
+		}
+		return "vps:" + vpsID
 	}
 	if strings.TrimSpace(r.Name) != "" {
-		return r.Name
+		return strings.TrimSpace(r.Name)
+	}
+	if host != "" && port > 0 && scheme != "" {
+		return fmt.Sprintf("%s:%d:%s", host, port, scheme)
 	}
 	if r.OriginalURL != "" {
 		sum := sha256.Sum256([]byte(r.OriginalURL))

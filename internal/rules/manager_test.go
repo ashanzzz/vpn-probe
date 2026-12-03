@@ -22,6 +22,9 @@ func TestGenerateJSSyntax(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new manager: %v", err)
 	}
+	if err := mgr.AddDirectDomain("example.com"); err != nil {
+		t.Fatalf("add direct domain: %v", err)
+	}
 
 	js := mgr.GenerateJS()
 	if js == "" {
@@ -34,8 +37,7 @@ func TestGenerateJSSyntax(t *testing.T) {
 		"function transformConfig",
 		"return transformConfig(config)",
 		"config.dns",
-		"ashanzzz.com",
-		"1992004.xyz",
+		"example.com",
 	}
 
 	for _, s := range expectedSnippets {

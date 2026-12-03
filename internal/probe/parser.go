@@ -247,7 +247,7 @@ func parseVLESS(u *url.URL, tag string) (*ParsedNode, error) {
 		}
 		fp := q.Get("fp")
 		if fp == "" && security == "reality" {
-			fp = "chrome"
+			fp = "ios"
 		}
 		if fp != "" {
 			tlsConfig["utls"] = map[string]any{

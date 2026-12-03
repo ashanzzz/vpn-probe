@@ -4,8 +4,8 @@ import 'uplot/dist/uPlot.min.css';
 import type { NodeLatencySeries } from '../types';
 
 const PALETTE = [
-  '#0969da', '#1a7f37', '#8250df', '#9a6700', '#cf222e',
-  '#0a7ea4', '#d33682', '#656d76', '#e5534b', '#57606a',
+  '#2563eb', '#15803d', '#7c3aed', '#b45309', '#dc2626',
+  '#0284c7', '#be185d', '#475569', '#0f766e', '#334155',
 ];
 
 interface LatencyChartProps {
@@ -68,18 +68,18 @@ export const LatencyChart: React.FC<LatencyChartProps> = ({ series, height = 280
       scales: { x: { time: true }, y: { auto: true } },
       axes: [
         {
-          stroke: '#57606a',
-          grid: { stroke: '#eaeef2' },
-          ticks: { stroke: '#d0d7de' },
-          font: '10px JetBrains Mono, monospace',
+          stroke: '#475569',
+          grid: { stroke: '#e2e8f0' },
+          ticks: { stroke: '#cbd5e1' },
+          font: '11px ui-monospace, SFMono-Regular, Menlo, monospace',
         },
         {
           label: 'ms',
-          labelFont: '10px sans-serif',
-          stroke: '#57606a',
-          grid: { stroke: '#eaeef2' },
-          ticks: { stroke: '#d0d7de' },
-          font: '10px JetBrains Mono, monospace',
+          labelFont: '11px sans-serif',
+          stroke: '#475569',
+          grid: { stroke: '#e2e8f0' },
+          ticks: { stroke: '#cbd5e1' },
+          font: '11px ui-monospace, SFMono-Regular, Menlo, monospace',
           values: (_u, vals) => vals.map((v) => (v == null ? '' : String(Math.round(v)))),
         },
       ],
@@ -97,7 +97,6 @@ export const LatencyChart: React.FC<LatencyChartProps> = ({ series, height = 280
     };
     if (plotRef.current) {
       plotRef.current.setData(data);
-      // 系列数变化时重建以更新 series 定义
       if (plotRef.current.series.length !== opts.series.length) {
         plotRef.current.destroy();
         plotRef.current = new uPlot(opts, data, el);
@@ -126,10 +125,10 @@ export const LatencyChart: React.FC<LatencyChartProps> = ({ series, height = 280
   if (!hasPoints) {
     return (
       <div
-        className="flex items-center justify-center text-xs text-slate-400 border border-dashed border-slate-200 rounded-lg bg-slate-50"
+        className="flex items-center justify-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-md bg-slate-50"
         style={{ height }}
       >
-        {emptyText || '暂无探测记录（服务可能刚启动或该节点未纳入巡检）'}
+        {emptyText || '暂无探测记录'}
       </div>
     );
   }

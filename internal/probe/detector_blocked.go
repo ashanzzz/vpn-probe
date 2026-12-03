@@ -2,7 +2,9 @@ package probe
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -192,60 +194,237 @@ func CheckDomesticPing(host string) bool {
 	return CheckDomesticPingContext(context.Background(), host)
 }
 
-// CheckAbroadViaProxy 通过本地健康代理沙箱端口，在海外向目标主机端口发起 TCP 握手
-func CheckAbroadViaProxy(ctx context.Context, socksAddr string, targetHost string, targetPort int, timeout time.Duration) (bool, time.Duration, error) {
+func buildMinimalTLSClientHello(sni string) []byte {
+	if sni == "" || net.ParseIP(sni) != nil {
+		sni = "www.apple.com"
+	}
+	sniBytes := []byte(sni)
+	// SNI extension payload: list_len(2) + name_type(1) + name_len(2) + sniBytes
+	sniExtLen := 5 + len(sniBytes)
+	totalExtsLen := 4 + sniExtLen // type(2) + len(2) + payload
+
+	// ClientHello body: version(2) + random(32) + sidLen(1) + cipherSuites(2+4) + comp(1+1) + extsLen(2) + exts
+	helloBodyLen := 2 + 32 + 1 + 6 + 2 + 2 + totalExtsLen
+	handshakeLen := 4 + helloBodyLen
+	totalLen := 5 + handshakeLen
+
+	buf := make([]byte, totalLen)
+	// TLS Record header
+	buf[0] = 0x16
+	buf[1] = 0x03
+	buf[2] = 0x01
+	binary.BigEndian.PutUint16(buf[3:5], uint16(handshakeLen))
+	// Handshake header: ClientHello (0x01) + uint24 length
+	buf[5] = 0x01
+	buf[6] = byte(helloBodyLen >> 16)
+	buf[7] = byte(helloBodyLen >> 8)
+	buf[8] = byte(helloBodyLen)
+
+	pos := 9
+	// TLS 1.2
+	buf[pos] = 0x03
+	buf[pos+1] = 0x03
+	pos += 2
+	// 32-byte deterministic client random
+	for i := 0; i < 32; i++ {
+		buf[pos+i] = byte(0x41 + i)
+	}
+	pos += 32
+	// Session ID length = 0
+	buf[pos] = 0x00
+	pos++
+	// Cipher suites: length 4 (TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, TLS_RSA_WITH_AES_128_CBC_SHA)
+	binary.BigEndian.PutUint16(buf[pos:pos+2], 4)
+	buf[pos+2], buf[pos+3] = 0xc0, 0x2f
+	buf[pos+4], buf[pos+5] = 0x00, 0x2f
+	pos += 6
+	// Compression methods: 1 method (null)
+	buf[pos] = 0x01
+	buf[pos+1] = 0x00
+	pos += 2
+	// Extensions length
+	binary.BigEndian.PutUint16(buf[pos:pos+2], uint16(totalExtsLen))
+	pos += 2
+	// Extension: server_name (0x0000)
+	binary.BigEndian.PutUint16(buf[pos:pos+2], 0x0000)
+	binary.BigEndian.PutUint16(buf[pos+2:pos+4], uint16(sniExtLen))
+	binary.BigEndian.PutUint16(buf[pos+4:pos+6], uint16(len(sniBytes)+3))
+	buf[pos+6] = 0x00 // host_name
+	binary.BigEndian.PutUint16(buf[pos+7:pos+9], uint16(len(sniBytes)))
+	copy(buf[pos+9:], sniBytes)
+
+	return buf
+}
+
+func dialSOCKS5Target(ctx context.Context, socksAddr, target string, timeout time.Duration) (net.Conn, error) {
 	dialer, err := proxy.SOCKS5("tcp", socksAddr, nil, &net.Dialer{
 		Timeout: timeout,
 	})
 	if err != nil {
-		return false, 0, fmt.Errorf("create socks5 dialer: %w", err)
+		return nil, fmt.Errorf("create socks5 dialer: %w", err)
 	}
-
-	target := net.JoinHostPort(targetHost, fmt.Sprintf("%d", targetPort))
-	start := time.Now()
 
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var conn net.Conn
 	if cd, ok := dialer.(proxy.ContextDialer); ok {
-		conn, err = cd.DialContext(dialCtx, "tcp", target)
-	} else {
-		connChan := make(chan net.Conn)
-		errChan := make(chan error)
-		done := make(chan struct{})
-		defer close(done)
-		go func() {
-			c, e := dialer.Dial("tcp", target)
-			if e != nil {
-				select {
-				case <-done:
-				case errChan <- e:
-				}
-			} else {
-				select {
-				case <-done:
-					if c != nil {
-						_ = c.Close()
-					}
-				case connChan <- c:
-				}
-			}
-		}()
-		select {
-		case <-dialCtx.Done():
-			return false, 0, dialCtx.Err()
-		case err = <-errChan:
-			return false, 0, err
-		case conn = <-connChan:
-		}
+		return cd.DialContext(dialCtx, "tcp", target)
 	}
 
+	connChan := make(chan net.Conn)
+	errChan := make(chan error)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		c, e := dialer.Dial("tcp", target)
+		if e != nil {
+			select {
+			case <-done:
+			case errChan <- e:
+			}
+			return
+		}
+		select {
+		case <-done:
+			if c != nil {
+				_ = c.Close()
+			}
+		case connChan <- c:
+		}
+	}()
+	select {
+	case <-dialCtx.Done():
+		return nil, dialCtx.Err()
+	case err = <-errChan:
+		return nil, err
+	case conn := <-connChan:
+		return conn, nil
+	}
+}
+
+func probeConnAppBytes(conn net.Conn, payload []byte, deadline time.Time, requirePrefix ...byte) (int, error) {
+	if err := conn.SetDeadline(deadline); err != nil {
+		return 0, err
+	}
+	if _, err := conn.Write(payload); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, 256)
+	n, err := conn.Read(buf)
+	if n == 0 {
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if len(requirePrefix) > 0 && (n < len(requirePrefix) || buf[0] != requirePrefix[0]) {
+		return n, fmt.Errorf("unexpected application response prefix 0x%02x (got %d bytes)", buf[0], n)
+	}
+	return n, nil
+}
+
+// CheckAbroadViaProxy 通过本地健康代理沙箱端口，向海外目标端口发起真实应用层字节收发校验。
+// 必须真实写入应用层探测包并读回有效响应字节，严禁仅凭 SOCKS5 拨号返回即判通（防 sing-box 延迟拨号把黑洞误判为可达）。
+func CheckAbroadViaProxy(ctx context.Context, socksAddr string, targetHost string, targetPort int, timeout time.Duration) (bool, time.Duration, error) {
+	return CheckAbroadViaProxyWithProtocol(ctx, socksAddr, targetHost, targetPort, "", timeout)
+}
+
+var ErrUnsupportedAppProbeProtocol = errors.New("protocol does not support unauthenticated TCP app probe")
+
+func isOpaqueNonTLSProtocol(protocol string) bool {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "shadowsocks", "ss", "vmess":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPlainHTTPOrWSProtocol(protocol string) bool {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "vless-ws", "vmess-ws", "http", "ws":
+		return true
+	default:
+		return false
+	}
+}
+
+// CheckAbroadViaProxyWithProtocol 支持按目标端口协议选择应用层探测载荷（SOCKS5 Greeting、HTTP HEAD 或 TLS ClientHello）。
+func CheckAbroadViaProxyWithProtocol(ctx context.Context, socksAddr string, targetHost string, targetPort int, protocol string, timeout time.Duration) (bool, time.Duration, error) {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	if ctx.Err() != nil {
+		return false, 0, ctx.Err()
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(protocol))
+	if isOpaqueNonTLSProtocol(proto) {
+		return false, 0, fmt.Errorf("%w: %s", ErrUnsupportedAppProbeProtocol, proto)
+	}
+
+	target := net.JoinHostPort(targetHost, fmt.Sprintf("%d", targetPort))
+	start := time.Now()
+	deadline := start.Add(timeout)
+	if cd, ok := ctx.Deadline(); ok && cd.Before(deadline) {
+		deadline = cd
+	}
+	remaining := func() time.Duration {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return time.Millisecond
+		}
+		return rem
+	}
+
+	isSocks := strings.HasPrefix(proto, "socks")
+	socksGreeting := []byte{0x05, 0x02, 0x00, 0x02}
+
+	conn, err := dialSOCKS5Target(ctx, socksAddr, target, remaining())
 	if err != nil {
 		return false, 0, err
 	}
-	conn.Close()
-	return true, time.Since(start), nil
+
+	if isSocks {
+		_, probeErr := probeConnAppBytes(conn, socksGreeting, deadline, 0x05)
+		_ = conn.Close()
+		if probeErr != nil {
+			return false, 0, fmt.Errorf("socks5 app probe failed: %w", probeErr)
+		}
+		return true, time.Since(start), nil
+	}
+
+	if isPlainHTTPOrWSProtocol(proto) {
+		httpProbe := []byte(fmt.Sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", targetHost))
+		_, probeErr := probeConnAppBytes(conn, httpProbe, deadline, 'H')
+		_ = conn.Close()
+		if probeErr == nil {
+			return true, time.Since(start), nil
+		}
+		return false, 0, fmt.Errorf("http/ws app probe failed: %w", probeErr)
+	}
+
+	hello := buildMinimalTLSClientHello(targetHost)
+	_, probeErr := probeConnAppBytes(conn, hello, deadline)
+	_ = conn.Close()
+	if probeErr == nil {
+		return true, time.Since(start), nil
+	}
+
+	// 若未指定目标协议且对端立即返回 EOF（例如远端明文 SOCKS5 拒绝 TLS 首字节），在剩余预算内补探一次 SOCKS5 greeting
+	if proto == "" && errors.Is(probeErr, io.EOF) && ctx.Err() == nil && time.Until(deadline) > 150*time.Millisecond {
+		conn2, err2 := dialSOCKS5Target(ctx, socksAddr, target, remaining())
+		if err2 == nil {
+			_, probeErr2 := probeConnAppBytes(conn2, socksGreeting, deadline, 0x05)
+			_ = conn2.Close()
+			if probeErr2 == nil {
+				return true, time.Since(start), nil
+			}
+			probeErr = probeErr2
+		}
+	}
+
+	return false, 0, fmt.Errorf("abroad proxy app probe failed: %w", probeErr)
 }
 
 // CheckAbroadTiered 实施三级阶梯式海外连通性探测：自有健康节点优先，公共 API 兜底
@@ -255,6 +434,19 @@ func CheckAbroadTiered(
 	peers []PeerProxyCandidate,
 	targetHost string,
 	targetPort int,
+	cfg *config.Config,
+) (reachable bool, source string, rttMs int, detail string) {
+	return CheckAbroadTieredWithProtocol(ctx, sm, peers, targetHost, targetPort, "", cfg)
+}
+
+// CheckAbroadTieredWithProtocol 实施三级阶梯式海外连通性探测（透传目标协议以精准匹配应用层探测包）。
+func CheckAbroadTieredWithProtocol(
+	ctx context.Context,
+	sm *SandboxManager,
+	peers []PeerProxyCandidate,
+	targetHost string,
+	targetPort int,
+	protocol string,
 	cfg *config.Config,
 ) (reachable bool, source string, rttMs int, detail string) {
 	mode := "auto"
@@ -282,6 +474,19 @@ func CheckAbroadTiered(
 			return false, "public:check-host.net", 0, fmt.Sprintf("公共API探测异常: %v", err)
 		}
 		return ok, "public:check-host.net", 0, dt
+	}
+
+	// Shadowsocks / 非 TLS VMess 等不透明加密流无法通过无凭据首包触发服务端回包；
+	// 跳过必败的自有节点 TLS Hello 尝试以省出诊断预算，直接由公共海外 TCP 探针判定。
+	if isOpaqueNonTLSProtocol(protocol) {
+		if fallbackPublic || mode == "auto" {
+			ok, dt, err := CheckAbroadPort(ctx, targetHost, targetPort)
+			if err != nil {
+				return false, "public:check-host.net", 0, fmt.Sprintf("公共API探测异常: %v", err)
+			}
+			return ok, "public:check-host.net", 0, dt
+		}
+		return false, "unsupported", 0, fmt.Sprintf("协议 %s 不支持经自有节点发起无凭据应用层探测，且已禁用公共API", protocol)
 	}
 
 	// 2. 筛选可用的自有健康节点 (过滤掉目标自身，避免自测自)
@@ -330,7 +535,7 @@ func CheckAbroadTiered(
 				defer inst.Close(sm)
 
 				socksAddr := fmt.Sprintf("127.0.0.1:%d", inst.Port)
-				ok, rtt, err := CheckAbroadViaProxy(sbCtx, socksAddr, targetHost, targetPort, peerTimeout)
+				ok, rtt, err := CheckAbroadViaProxyWithProtocol(sbCtx, socksAddr, targetHost, targetPort, protocol, peerTimeout)
 				resCh <- peerResult{peerName: candidate.Name, ok: ok, rtt: rtt, err: err}
 			}(p)
 		}
@@ -493,7 +698,7 @@ func EvaluateFault(
 			statusText = "【认证失败】SOCKS5账号密码错误或服务器设置了源IP白名单"
 			actionType = "CHECK_SOCKS_AUTH_OR_WHITELIST"
 			tip = fmt.Sprintf("【非被墙】目标 %s:%d 在境内与海外(%s)均能成功建立TCP握手，但SOCKS5代理握手失败。端口未被墙，通常为SOCKS5用户名密码不匹配，或服务器配置了源IP白名单限制！", host, port, abroadSource)
-		case "vless-ws", "vmess-ws":
+		case "vless-ws", "vmess-ws", "vless-ws-tls", "vmess-ws-tls":
 			statusText = "【配置错误】WebSocket路径(path)、Host反代域名或UUID不匹配"
 			actionType = "CHECK_WS_PATH_OR_UUID"
 			tip = fmt.Sprintf("【非被墙】目标 %s:%d 在境内与海外(%s)均能成功建立TCP握手，但WebSocket握手失败。端口未被墙，通常是WS Path路径错误、反代Host未匹配或UUID与服务端不符！", host, port, abroadSource)
@@ -501,7 +706,7 @@ func EvaluateFault(
 			statusText = "【配置错误】Reality公钥(pbk)、ShortID校验失败或缺少flow参数"
 			actionType = "CHECK_REALITY_KEYS"
 			tip = fmt.Sprintf("【非被墙】目标 %s:%d 在境内与海外(%s)均能成功建立TCP握手，但sing-box代理协商失败(reality verification failed)。说明端口未被墙，机器好着，纯属客户端配置的Reality公钥(pbk)、ShortID与服务端不一致，或未匹配flow参数！", host, port, abroadSource)
-		case "shadowsocks":
+		case "shadowsocks", "ss":
 			statusText = "【配置错误】Shadowsocks密码或加密算法不匹配"
 			actionType = "CHECK_SS_PASSWORD"
 			tip = fmt.Sprintf("【非被墙】目标 %s:%d 在境内与海外(%s)均能成功建立TCP握手，但Shadowsocks代理握手失败，请核对密码与加密算法！", host, port, abroadSource)
@@ -585,7 +790,7 @@ func DiagnoseNode(
 	logger.Probe("[%s:%d] Starting deep diagnosis (Tiered Abroad Probe + Domestic TCP + Domestic Ping)...", host, port)
 
 	// 1. 境外探针 (自有节点优先 -> 公共 Check-Host 兜底)
-	abroadOK, abroadSource, abroadRTT, abroadDetail := CheckAbroadTiered(ctx, sm, peers, host, port, cfg)
+	abroadOK, abroadSource, abroadRTT, abroadDetail := CheckAbroadTieredWithProtocol(ctx, sm, peers, host, port, protocol, cfg)
 	diag.AbroadReachable = abroadOK
 	diag.AbroadSource = abroadSource
 	diag.AbroadRTTMs = abroadRTT

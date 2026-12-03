@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -49,7 +50,7 @@ type HubClient struct {
 	tokenExp time.Time
 }
 
-// NewHubClient 构造客户端。baseURL 形如 http://192.168.8.11:3338。
+// NewHubClient 构造客户端。baseURL 形如 http://vps-hub.local:3338。
 func NewHubClient(baseURL, username, password string) *HubClient {
 	return &HubClient{
 		base:     strings.TrimRight(strings.TrimSpace(baseURL), "/"),
@@ -356,6 +357,24 @@ func (c *HubClient) DeployLazyCatSingBox(ctx context.Context, req HubSingBoxDepl
 	return &res, nil
 }
 
+// InspectInstanceProxies 通过 :3338 查询实例结构化代理入站清单（GET /api/instances/{id}/proxies）。
+func (c *HubClient) InspectInstanceProxies(ctx context.Context, instanceID string) ([]*ExtractedProxy, error) {
+	if instanceID == "" {
+		return nil, errors.New("instance id is empty")
+	}
+	raw, err := c.GetJSON(ctx, "/api/instances/"+url.PathEscape(instanceID)+"/proxies")
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		Proxies []*ExtractedProxy `json:"proxies"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, fmt.Errorf("decode instance proxies failed: %w", err)
+	}
+	return res.Proxies, nil
+}
+
 // RepublishNATPort 重发布 NAT 公网端口（私网端口不变，宿机进程不动）。
 func (c *HubClient) RepublishNATPort(ctx context.Context, instanceID string, privatePort, oldPublicPort int, remark string) (newPublicPort, newMappingID int, err error) {
 	raw, err := c.PostJSON(ctx, "/api/lazycat/ports/republish", map[string]any{
@@ -494,6 +513,17 @@ func (d *Detector) DeployLazyCatSingBoxViaHub(ctx context.Context, req HubSingBo
 		return nil, errors.New("vps-hub client not configured")
 	}
 	return client.DeployLazyCatSingBox(ctx, req)
+}
+
+// InspectInstanceProxiesViaHub 经 :3338 拉取实例结构化代理入站清单。
+func (d *Detector) InspectInstanceProxiesViaHub(ctx context.Context, instanceID string) ([]*ExtractedProxy, error) {
+	d.mu.RLock()
+	client := d.hubClient
+	d.mu.RUnlock()
+	if client == nil {
+		return nil, errors.New("vps-hub client not configured")
+	}
+	return client.InspectInstanceProxies(ctx, instanceID)
 }
 
 // NeedsHub 判断该实例是否必须走 hub 通道。

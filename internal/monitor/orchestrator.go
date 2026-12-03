@@ -70,11 +70,8 @@ func NewOrchestrator(scheduler *Scheduler) *Orchestrator {
 }
 
 // fillRateFields 把离线率快照填入原子节点（无快照时外部节点标 not_applicable）。
-func (o *Orchestrator) fillRateFields(a *model.AtomNode, nodeID string) {
-	if o.scheduler == nil {
-		return
-	}
-	if snap, ok := o.scheduler.rateSnapshots[nodeID]; ok {
+func fillRateFieldsFromSnapshot(a *model.AtomNode, nodeID string, rates map[string]model.OfflineRateSnapshot, isSelf bool) {
+	if snap, ok := rates[nodeID]; ok {
 		rate := snap.OfflineRate
 		a.OfflineRate30m = &rate
 		a.SampleCount30m = snap.SlotsValid
@@ -85,7 +82,7 @@ func (o *Orchestrator) fillRateFields(a *model.AtomNode, nodeID string) {
 		}
 		return
 	}
-	if !a.IsSelf {
+	if !isSelf {
 		a.GroupRuleState = string(model.RuleStateNotApplicable)
 	}
 }
@@ -97,31 +94,12 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 		return atoms
 	}
 
-	o.scheduler.mu.RLock()
-	defer o.scheduler.mu.RUnlock()
-
-	var allTransits []*model.NodeProbeResult
-	var activeTransits []*model.NodeProbeResult
-	var resis []*model.NodeProbeResult
-
-	for _, state := range o.scheduler.nodeStates {
-		if state.LastResult == nil {
-			continue
-		}
-		res := state.LastResult
-		if res.NodeType == "residential" {
-			// 家宽机：只要不是机器彻底关机(FaultMachineDown)，均纳入原子池与中继中转
-			if res.Diagnostic != nil && res.Diagnostic.FaultType == model.FaultMachineDown {
-				continue
-			}
-			resis = append(resis, res)
-		} else {
-			allTransits = append(allTransits, res)
-			if res.Online {
-				activeTransits = append(activeTransits, res)
-			}
-		}
-	}
+	snap := o.scheduler.SnapshotForOrchestrator()
+	allTransits := snap.AllTransits
+	activeTransits := snap.ActiveTransits
+	resis := snap.Resis
+	chainProbedMap := snap.ChainProbedMap
+	rates := snap.RateSnapshots
 
 	// 1. 线路机原子
 	activeTransitLinks := filterActiveTransitNodes(allTransits)
@@ -141,20 +119,25 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 			tID = t.Name
 		}
 		country := model.ResolveCountry(t.ExitCountry, t.Name)
-		atom := model.AtomNode{
-			ID:        tID,
-			Name:      t.Name,
-			URL:       t.OriginalURL,
-			Protocol:  t.Protocol,
-			Country:   country,
-			Kind:      "transit",
-			IsSelf:    t.IsSelf,
-			ChinaExit: t.ChinaExit,
-			LatencyMs: t.LatencyMs,
-			Online:    t.Online,
-			TestedAt:  t.TestedAt,
+		probeStatus := "measured"
+		if t.TestedAt.IsZero() {
+			probeStatus = "unknown"
 		}
-		o.fillRateFields(&atom, model.StableNodeID(t))
+		atom := model.AtomNode{
+			ID:          tID,
+			Name:        t.Name,
+			URL:         t.OriginalURL,
+			Protocol:    t.Protocol,
+			Country:     country,
+			Kind:        "transit",
+			IsSelf:      t.IsSelf,
+			ChinaExit:   t.ChinaExit,
+			LatencyMs:   t.LatencyMs,
+			Online:      t.Online,
+			ProbeStatus: probeStatus,
+			TestedAt:    t.TestedAt,
+		}
+		fillRateFieldsFromSnapshot(&atom, model.StableNodeID(t), rates, atom.IsSelf)
 		atoms = append(atoms, atom)
 	}
 
@@ -166,28 +149,34 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 			rID = r.Name
 		}
 		country := model.ResolveCountry(r.ExitCountry, r.Name)
-		atom := model.AtomNode{
-			ID:        rID,
-			Name:      r.Name,
-			URL:       r.OriginalURL,
-			Protocol:  r.Protocol,
-			Country:   country,
-			Kind:      "residential",
-			IsSelf:    r.IsSelf,
-			ChinaExit: r.ChinaExit,
-			LatencyMs: r.LatencyMs,
-			Online:    r.Online,
-			TestedAt:  r.TestedAt,
+		probeStatus := "measured"
+		if r.TestedAt.IsZero() {
+			probeStatus = "unknown"
 		}
-		o.fillRateFields(&atom, model.StableNodeID(r))
+		atom := model.AtomNode{
+			ID:          rID,
+			Name:        r.Name,
+			URL:         r.OriginalURL,
+			Protocol:    r.Protocol,
+			Country:     country,
+			Kind:        "residential",
+			IsSelf:      r.IsSelf,
+			ChinaExit:   r.ChinaExit,
+			LatencyMs:   r.LatencyMs,
+			Online:      r.Online,
+			ProbeStatus: probeStatus,
+			TestedAt:    r.TestedAt,
+		}
+		fillRateFieldsFromSnapshot(&atom, model.StableNodeID(r), rates, atom.IsSelf)
 		atoms = append(atoms, atom)
 	}
 
-	// 3. 线路拉家宽链式中继原子 (方案B通用区域池化 + 显式定制绑定，优先叠加真实两跳探测结果)
+	// 3. 线路拉家宽链式中继原子 (方案B通用区域池化 + 显式定制绑定)
+	// 严禁在链实测缺失或超期（>ChainResultFreshness）时回退为合成“链在线”，与 ClassifyIntoFiveGroupsWithPolicy 对齐。
 	if o.scheduler.healer != nil {
 		fullMesh := o.scheduler.healer.BuildFullMeshRegionalChains(activeTransits, uniqueResis)
 		chains := mergeCustomChains(fullMesh)
-		chainProbedMap := o.scheduler.GetChainResultMap()
+		now := time.Now()
 
 		for _, ch := range chains {
 			chainName := ch
@@ -203,13 +192,15 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 			transitPart, targetPart, _ := ParseChainParts(chainLabel)
 			country := model.ResolveCountry("", chainLabel)
 
-			chainOnline := true
-			testedAt := time.Now()
+			chainOnline := false
+			var testedAt time.Time
 			chainLatency := 0
 			chainChinaExit := false
+			probeStatus := "unknown"
+			prereqBroken := false
 
 			transitFound := false
-			// 匹配关联中转专线延迟、送中状态及存活性
+			// 匹配关联中转专线送中状态及在线状态
 			if transitPart != "" {
 				for _, t := range allTransits {
 					if t == nil || strings.TrimSpace(t.Name) == "" {
@@ -217,12 +208,11 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 					}
 					if MatchTransitCandidate(t.Name, transitPart) {
 						transitFound = true
-						chainLatency += t.LatencyMs
 						if t.ChinaExit {
 							chainChinaExit = true
 						}
 						if !t.Online {
-							chainOnline = false
+							prereqBroken = true
 						}
 						break
 					}
@@ -230,7 +220,7 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 			}
 
 			targetFound := false
-			// 匹配关联目标家宽节点的真实反向隧道状态、延迟与送中状态
+			// 匹配关联目标家宽节点的送中状态与反向隧道前提状态
 			if targetPart != "" {
 				for _, r := range uniqueResis {
 					if r == nil || strings.TrimSpace(r.Name) == "" {
@@ -238,19 +228,16 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 					}
 					if MatchResidentialCandidate(r.Name, targetPart) {
 						targetFound = true
-						testedAt = r.TestedAt
-						if r.Diagnostic != nil && r.Diagnostic.AbroadRTTMs > 0 {
-							chainLatency += r.Diagnostic.AbroadRTTMs
-						} else if r.LatencyMs > 0 {
-							chainLatency += r.LatencyMs
-						}
 						if r.ChinaExit {
 							chainChinaExit = true
 						}
 						if !r.Online {
-							// 仅当住宅节点海外反向链路畅通且处于纯国内直连受阻时，链式中继才有效；家庭端掉线或中转宕机均判定为离线
-							if r.Diagnostic != nil && (r.Diagnostic.FaultType == model.FaultResidentialTunnelOffline || r.Diagnostic.FaultType == model.FaultTransitRelayDown || !r.Diagnostic.AbroadReachable) {
-								chainOnline = false
+							if r.Diagnostic == nil ||
+								r.Diagnostic.FaultType == model.FaultResidentialTunnelOffline ||
+								r.Diagnostic.FaultType == model.FaultMachineDown ||
+								r.Diagnostic.FaultType == model.FaultTransitRelayDown ||
+								!r.Diagnostic.AbroadReachable {
+								prereqBroken = true
 							}
 						}
 						break
@@ -258,28 +245,34 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 				}
 			}
 
-			// 如果显式指定了中转专线但未在已有中转节点中找到，或者显式指定了落地端但未在已有住宅节点中找到，判定链式离线
+			// 若显式指定了中转或落地却未在当前原子池找到，视作前提失效
 			if (transitPart != "" && !transitFound) || (targetPart != "" && !targetFound) {
-				chainOnline = false
+				prereqBroken = true
 			}
 
-			// 若已存在真实两跳 sing-box detour 探测结果，以实测连通性与真实端到端延迟为准；
-			// 结果过期（>10 分钟）时不覆盖合成判定，避免引擎异常时长期显示旧“链通”。
-			freshProbed := func(pr *model.NodeProbeResult) bool {
-				return pr != nil && time.Since(pr.TestedAt) <= 10*time.Minute
+			// 仅采信新鲜度窗口（<=ChainResultFreshness）内的真实两跳 detour 实测结果；
+			// 缺失或超期时严禁回退为合成“链在线”，保持 Online=false 并标记 unknown/stale。
+			probed := chainProbedMap[ch]
+			if probed == nil {
+				probed = chainProbedMap[chainName]
 			}
-			if probed := chainProbedMap[ch]; freshProbed(probed) {
-				chainOnline = probed.Online
-				chainLatency = probed.LatencyMs
+			switch {
+			case probed == nil:
+				probeStatus = "unknown"
+				chainOnline = false
+				chainLatency = 0
+				testedAt = time.Time{}
+			case probed.TestedAt.IsZero() || now.Sub(probed.TestedAt) > ChainResultFreshness:
+				probeStatus = "stale"
+				chainOnline = false
+				chainLatency = 0
 				testedAt = probed.TestedAt
 				if probed.ChinaExit {
 					chainChinaExit = true
 				}
-				if probed.ExitCountry != "" && probed.ExitCountry != "OTHER" {
-					country = probed.ExitCountry
-				}
-			} else if probed := chainProbedMap[chainName]; freshProbed(probed) {
-				chainOnline = probed.Online
+			default:
+				probeStatus = "measured"
+				chainOnline = probed.Online && !prereqBroken
 				chainLatency = probed.LatencyMs
 				testedAt = probed.TestedAt
 				if probed.ChinaExit {
@@ -291,19 +284,20 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 			}
 
 			chainAtom := model.AtomNode{
-				ID:        fmt.Sprintf("chain-%s", chainName),
-				Name:      chainName,
-				URL:       ch,
-				Protocol:  "chain",
-				Country:   country,
-				Kind:      "chain",
-				IsSelf:    true,
-				ChinaExit: chainChinaExit,
-				LatencyMs: chainLatency,
-				Online:    chainOnline,
-				TestedAt:  testedAt,
+				ID:          fmt.Sprintf("chain-%s", chainName),
+				Name:        chainName,
+				URL:         ch,
+				Protocol:    "chain",
+				Country:     country,
+				Kind:        "chain",
+				IsSelf:      true,
+				ChinaExit:   chainChinaExit,
+				LatencyMs:   chainLatency,
+				Online:      chainOnline,
+				ProbeStatus: probeStatus,
+				TestedAt:    testedAt,
 			}
-			o.fillRateFields(&chainAtom, chainName)
+			fillRateFieldsFromSnapshot(&chainAtom, chainName, rates, chainAtom.IsSelf)
 			atoms = append(atoms, chainAtom)
 		}
 	}
@@ -461,11 +455,13 @@ func (o *Orchestrator) GetCategoriesSummary() map[string]any {
 	var extSources []string
 	if o.scheduler != nil && o.scheduler.substoreClient != nil {
 		extSources = o.scheduler.substoreClient.GetExternalSources()
-	} else if o.scheduler != nil && o.scheduler.cfg != nil {
-		extSources = o.scheduler.cfg.SubStore.ExternalSources
+	} else if o.scheduler != nil {
+		if cfg := o.scheduler.getConfig(); cfg != nil {
+			extSources = cfg.SubStore.ExternalSources
+		}
 	}
-	if len(extSources) == 0 {
-		extSources = []string{"蜂窝云"}
+	if extSources == nil {
+		extSources = []string{}
 	}
 
 	externalStat := map[string]any{
@@ -1029,7 +1025,7 @@ func (o *Orchestrator) BindExplicitChain(transitName, resiName string) (CustomCh
 		return bind, err
 	}
 
-	logger.Sync("[CHAIN-BIND] 🔗 Custom chain bound: %s ➔ %s (URL: %s)", transitNode.Name, resiNode.Name, chainName)
+	logger.Sync("[CHAIN-BIND] Custom chain bound: %s ➔ %s (URL: %s)", transitNode.Name, resiNode.Name, chainName)
 	return bind, nil
 }
 
@@ -1109,7 +1105,7 @@ func (o *Orchestrator) UnbindExplicitChain(target string) error {
 		return err
 	}
 
-	logger.Sync("[CHAIN-UNBIND] ✂️ Custom chain removed for target: %s", target)
+	logger.Sync("[CHAIN-UNBIND] Custom chain removed for target: %s", target)
 	return nil
 }
 

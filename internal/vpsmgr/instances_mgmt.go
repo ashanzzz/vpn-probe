@@ -80,6 +80,12 @@ func (m *Manager) upsertInstance(in *VPSInstance, allowCreate bool) (*VPSInstanc
 			if in.Source == "" {
 				in.Source = existing.Source
 			}
+			if in.SSHPassword == "" {
+				in.SSHPassword = existing.SSHPassword
+			}
+			if in.SSHKey == "" {
+				in.SSHKey = existing.SSHKey
+			}
 		}
 		if in.Source == "" {
 			in.Source = "manual"

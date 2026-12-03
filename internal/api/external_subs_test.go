@@ -16,7 +16,7 @@ import (
 func TestExternalSubsAPI(t *testing.T) {
 	tmpDir := t.TempDir()
 	extFile := filepath.Join(tmpDir, "external_sources.json")
-	_ = os.WriteFile(extFile, []byte(`{"sources": ["蜂窝云"]}`), 0644)
+	_ = os.WriteFile(extFile, []byte(`{"sources": ["ext-provider-a"]}`), 0644)
 	cleanup := substore.SetExternalSourcesFileForTest(extFile)
 	defer cleanup()
 
@@ -28,10 +28,10 @@ func TestExternalSubsAPI(t *testing.T) {
 				"status": "success",
 				"data": []map[string]any{
 					{
-						"name":        "蜂窝云",
-						"displayName": "蜂窝云",
+						"name":        "ext-provider-a",
+						"displayName": "External Provider A",
 						"source":      "remote",
-						"url":         "https://fwcloud.example.com",
+						"url":         "https://ext-a.example.com",
 					},
 				},
 			})
@@ -64,7 +64,7 @@ func TestExternalSubsAPI(t *testing.T) {
 		SubStore: config.SubStoreConfig{
 			Enabled:         true,
 			URL:             mockSubStore.URL,
-			ExternalSources: []string{"蜂窝云"},
+			ExternalSources: []string{"ext-provider-a"},
 		},
 	}
 
@@ -96,11 +96,11 @@ func TestExternalSubsAPI(t *testing.T) {
 	if err := json.NewDecoder(getResp.Body).Decode(&getResult); err != nil {
 		t.Fatalf("decode GET response failed: %v", err)
 	}
-	if getResult.Count < 1 || getResult.Sources[0] != "蜂窝云" {
-		t.Fatalf("expected sources to contain '蜂窝云', got %v", getResult.Sources)
+	if getResult.Count < 1 || getResult.Sources[0] != "ext-provider-a" {
+		t.Fatalf("expected sources to contain 'ext-provider-a', got %v", getResult.Sources)
 	}
-	if len(getResult.Details) < 1 || getResult.Details[0].Name != "蜂窝云" {
-		t.Fatalf("expected details to contain '蜂窝云', got %v", getResult.Details)
+	if len(getResult.Details) < 1 || getResult.Details[0].Name != "ext-provider-a" {
+		t.Fatalf("expected details to contain 'ext-provider-a', got %v", getResult.Details)
 	}
 
 	// 2. 测试 POST /api/external/subs (Issue #19: URL 级一键纳管)

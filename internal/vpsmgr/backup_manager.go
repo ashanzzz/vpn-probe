@@ -330,13 +330,30 @@ func (bm *BackupManager) RestoreBackup(inst *VPSInstance, softInfo *SoftwareInfo
 		return fmt.Errorf("snapshot '%s' not found on %s", snapshotID, inst.IP)
 	}
 
-	_, activeFile, _, _, restartCmd, err := bm.resolveEffectiveBackupPaths(inst, softInfo)
+	_, activeFile, _, isSqlite, restartCmd, err := bm.resolveEffectiveBackupPaths(inst, softInfo)
 	if err != nil {
 		return err
 	}
 
-	// 执行还原与重启
-	cmd := fmt.Sprintf("cp %s %s && %s", targetSnap.FilePath, activeFile, restartCmd)
+	// 执行还原与重启：SQLite（3x-ui x-ui.db）必须先停服并清理 -wal/-shm 再覆盖还原，防止 WAL 回放损坏数据库
+	var cmd string
+	if isSqlite {
+		if softInfo.DeployMode == "native" {
+			stopCmd := stopCommandFor(softInfo.InitSystem, "x-ui")
+			startCmd := startCommandFor(softInfo.InitSystem, "x-ui")
+			cmd = fmt.Sprintf("(%s >/dev/null 2>&1 || true); rm -f %s-wal %s-shm && cp -f %s %s && %s",
+				stopCmd, activeFile, activeFile, targetSnap.FilePath, activeFile, startCmd)
+		} else {
+			cName := softInfo.ContainerName
+			if cName == "" {
+				cName = "3x-ui"
+			}
+			cmd = fmt.Sprintf("(docker stop %s >/dev/null 2>&1 || true); rm -f %s-wal %s-shm && cp -f %s %s && docker start %s",
+				cName, activeFile, activeFile, targetSnap.FilePath, activeFile, cName)
+		}
+	} else {
+		cmd = fmt.Sprintf("cp %s %s && %s", targetSnap.FilePath, activeFile, restartCmd)
+	}
 	out, err := bm.detector.RunSSH(inst, cmd)
 	if err != nil {
 		return fmt.Errorf("restore snapshot failed: %w (output: %s)", err, out)

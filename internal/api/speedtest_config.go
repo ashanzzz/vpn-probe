@@ -255,7 +255,15 @@ func (s *APIServer) handleSaveSpeedtestConfig(c *fiber.Ctx) error {
 	}
 
 	speedtest.SetSelfHostedSpeedURLsExact(u10, u30)
-	jsonSaved, yamlSaved, saveErr := savePersistedSpeedtestConfig(s.cfg, s.configPath, u10, u30)
+	s.configMu.Lock()
+	if s.cfg != nil {
+		s.cfg.SpeedTest.SelfHostedURL10M = strings.TrimSpace(u10)
+		s.cfg.SpeedTest.SelfHostedURL30M = strings.TrimSpace(u30)
+	}
+	cfgSnapshot := s.cfg.Clone()
+	cfgPath := s.configPath
+	s.configMu.Unlock()
+	jsonSaved, yamlSaved, saveErr := savePersistedSpeedtestConfig(cfgSnapshot, cfgPath, u10, u30)
 	if saveErr != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"status":  "error",
@@ -347,8 +355,10 @@ func (s *APIServer) handleGetRecentLogs(c *fiber.Ctx) error {
 	logPath := filepath.Join("data", "vpn-probe.log")
 	if source == "audit" {
 		logPath = filepath.Join("data", "audit.log")
-	} else if s.cfg != nil && strings.TrimSpace(s.cfg.Logging.FilePath) != "" {
-		logPath = s.cfg.Logging.FilePath
+	} else if s != nil {
+		if cfg := s.getConfig(); cfg != nil && strings.TrimSpace(cfg.Logging.FilePath) != "" {
+			logPath = cfg.Logging.FilePath
+		}
 	}
 
 	raw, err := os.ReadFile(logPath)

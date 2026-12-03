@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
-import { Shield, Key, ArrowRight, AlertCircle, Loader2 } from 'lucide-react';
-import { api, setStoredToken } from '../api/client';
+import React, { useEffect, useState } from 'react';
+import { Shield, Key, ArrowRight, AlertCircle, Loader2, Lock } from 'lucide-react';
+import { api, getVersion, setStoredToken } from '../api/client';
 
 interface LoginGateProps {
   onSuccess: (token: string) => void;
@@ -10,12 +10,27 @@ export const LoginGate: React.FC<LoginGateProps> = ({ onSuccess }) => {
   const [token, setToken] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [buildVersion, setBuildVersion] = useState('');
+
+  useEffect(() => {
+    let alive = true;
+    getVersion()
+      .then((v) => {
+        if (alive && v?.version) setBuildVersion(v.version);
+      })
+      .catch(() => {
+        // Ignore version lookup error before login
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanToken = token.trim();
     if (!cleanToken) {
-      setError('请输入 Admin 鉴权 Token');
+      setError('请输入鉴权 Token');
       return;
     }
 
@@ -38,29 +53,26 @@ export const LoginGate: React.FC<LoginGateProps> = ({ onSuccess }) => {
   };
 
   return (
-    <div className="min-h-screen bg-[#f6f8fa] flex flex-col justify-center items-center px-4 sm:px-6 lg:px-8">
+    <div className="min-h-screen bg-[#f8fafc] flex flex-col justify-center items-center px-4 sm:px-6 lg:px-8">
       <div className="sm:mx-auto sm:w-full sm:max-w-md">
-        <div className="flex justify-center mb-4">
-          <div className="w-14 h-14 bg-blue-600 rounded-xl shadow-md flex items-center justify-center text-white">
-            <Shield className="w-8 h-8" />
+        <div className="flex justify-center mb-3">
+          <div className="w-12 h-12 bg-[#0f172a] rounded-md border border-slate-800 flex items-center justify-center text-white">
+            <Shield className="w-6 h-6" />
           </div>
         </div>
-        <h2 className="text-center text-2xl font-bold tracking-tight text-slate-900">
+        <h2 className="text-center text-[18px] font-bold tracking-tight text-[#0f172a]">
           vpn-probe 管理控制台
         </h2>
-        <p className="mt-2 text-center text-sm text-slate-500">
-          自包含代理检测 · 双模 MCP · SubStore 中枢 · VPS 智能换端口自愈
-        </p>
       </div>
 
-      <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
-        <div className="bg-white py-8 px-6 shadow-sm border border-slate-200 rounded-xl sm:px-10">
-          <form className="space-y-6" onSubmit={handleSubmit}>
+      <div className="mt-5 sm:mx-auto sm:w-full sm:max-w-md">
+        <div className="ashan-card py-6 px-6 sm:px-8 shadow-xs">
+          <form className="space-y-4" onSubmit={handleSubmit}>
             <div>
-              <label htmlFor="token" className="block text-sm font-medium text-slate-700">
-                Admin 鉴权 Token
+              <label htmlFor="token" className="block text-[12.5px] font-semibold text-slate-800">
+                鉴权 Token <span className="text-red-600">*</span>
               </label>
-              <div className="mt-1 relative rounded-md shadow-sm">
+              <div className="mt-1.5 relative">
                 <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
                   <Key className="w-4 h-4" />
                 </div>
@@ -72,18 +84,19 @@ export const LoginGate: React.FC<LoginGateProps> = ({ onSuccess }) => {
                   required
                   value={token}
                   onChange={(e) => setToken(e.target.value)}
-                  placeholder="请输入配置文件中的 auth_token"
-                  className="block w-full pl-10 pr-3 py-2.5 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 font-mono"
+                  placeholder="请输入 auth_token / admin_token"
+                  className="ashan-input h-9 pl-9 pr-3 text-[13px] font-mono"
                 />
               </div>
-              <p className="mt-2 text-xs text-slate-400">
-                🔒 成功验证后将永久记忆并自动解锁所有节点明文链接与自愈控制权限。
+              <p className="mt-2 text-[11px] text-slate-500 flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <span>验证通过后将在本地会话保留凭证并按权限解锁控制台能力。</span>
               </p>
             </div>
 
             {error && (
-              <div className="rounded-lg bg-red-50 p-3 flex items-start space-x-2 border border-red-200 text-sm text-red-700">
-                <AlertCircle className="w-5 h-5 flex-shrink-0 text-red-500 mt-0.5" />
+              <div className="rounded-md bg-red-50 p-2.5 flex items-start space-x-2 border border-red-200 text-xs text-red-700">
+                <AlertCircle className="w-4 h-4 flex-shrink-0 text-red-600 mt-0.5" />
                 <span>{error}</span>
               </div>
             )}
@@ -92,17 +105,17 @@ export const LoginGate: React.FC<LoginGateProps> = ({ onSuccess }) => {
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full flex justify-center items-center py-2.5 px-4 border border-transparent rounded-lg shadow-sm text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:opacity-60 transition"
+                className="ashan-btn ashan-btn-primary w-full h-9"
               >
                 {loading ? (
                   <>
-                    <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                    验证凭证中...
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>验证凭证中...</span>
                   </>
                 ) : (
                   <>
-                    进入工作台
-                    <ArrowRight className="w-4 h-4 ml-2" />
+                    <span>进入工作台</span>
+                    <ArrowRight className="w-4 h-4" />
                   </>
                 )}
               </button>
@@ -110,8 +123,8 @@ export const LoginGate: React.FC<LoginGateProps> = ({ onSuccess }) => {
           </form>
         </div>
 
-        <div className="mt-6 text-center text-xs text-slate-400">
-          vpn-probe Modular Monolith · v1.0.0
+        <div className="mt-4 text-center text-[11px] font-mono text-slate-500">
+          {buildVersion ? `vpn-probe · ${buildVersion}` : 'vpn-probe'}
         </div>
       </div>
     </div>

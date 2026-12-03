@@ -9,7 +9,7 @@ import { LatencyTable } from './LatencyTable';
 import { OfflineRateBadge } from './OfflineRateBadge';
 import { ResidentialDetailView } from './ResidentialDetail';
 import { ResidentialRecords } from './ResidentialRecords';
-import { fmtMs, fmtTime, groupRuleLabel, ruleSummaryText } from './records/format';
+import { fmtMsPlain, fmtTime, flagOf, groupRuleLabel, ruleSummaryText } from './records/format';
 
 type Segment = 'latency' | 'residential' | 'offline' | 'changes';
 
@@ -65,7 +65,6 @@ const LatencySegment: React.FC = () => {
 
   const effectiveSelected = useMemo(() => {
     if (selectedIds !== null) return selectedIds;
-    // 默认显示当前在线自建节点（无在线则显示前 8 个）
     const onlineSelf = filtered.filter((s) => {
       const pts = s.points || [];
       const last = pts[pts.length - 1];
@@ -89,16 +88,37 @@ const LatencySegment: React.FC = () => {
     });
   };
 
+  const drillRecords = probePoll.data?.records || [];
+  const drillSummary = useMemo(() => {
+    let onlineCount = 0;
+    let sumMs = 0;
+    let msCount = 0;
+    for (const r of drillRecords) {
+      if (r.online) {
+        onlineCount += 1;
+        if (typeof r.latency_ms === 'number' && Number.isFinite(r.latency_ms)) {
+          sumMs += r.latency_ms;
+          msCount += 1;
+        }
+      }
+    }
+    return {
+      total: drillRecords.length,
+      onlineCount,
+      avgMs: msCount > 0 ? sumMs / msCount : null,
+    };
+  }, [drillRecords]);
+
   return (
-    <div className="space-y-4">
-      <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-2xs flex flex-wrap items-center gap-2">
-        <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+    <div className="space-y-3">
+      <div className="ashan-toolbar">
+        <div className="ashan-segmented">
           {WINDOWS.map((w) => (
             <button
               key={w.id}
               type="button"
               onClick={() => setWindowSel(w.id)}
-              className={`px-2.5 py-1 rounded-md font-semibold ${windowSel === w.id ? 'bg-white text-blue-700 shadow-2xs' : 'text-slate-600'}`}
+              className={`ashan-seg-option ${windowSel === w.id ? 'is-active' : ''}`}
             >
               {w.label}
             </button>
@@ -107,7 +127,7 @@ const LatencySegment: React.FC = () => {
         <select
           value={scope}
           onChange={(e) => setScope(e.target.value as LatencyScope)}
-          className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+          className="ashan-select w-auto min-w-[110px]"
           aria-label="节点类型过滤"
         >
           {SCOPES.map((s) => (
@@ -118,88 +138,112 @@ const LatencySegment: React.FC = () => {
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="搜索节点名/ID"
-          className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg w-48"
+          className="ashan-input w-48"
         />
-        <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
-          <input type="checkbox" checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} className="rounded border-slate-300 text-blue-600" />
-          自动刷新（30s）
+        <label className="inline-flex items-center gap-1.5 text-[12.5px] text-slate-700">
+          <input type="checkbox" checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} className="rounded border-slate-300 text-[#0f172a]" />
+          <span>自动刷新 (30s)</span>
         </label>
-        <button
-          type="button"
-          onClick={refresh}
-          className="inline-flex items-center px-2.5 py-1.5 text-xs font-medium rounded-lg text-slate-700 bg-white border border-slate-300 hover:bg-slate-50"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 mr-1 ${refreshing ? 'animate-spin' : ''}`} /> 刷新
+        <button type="button" onClick={refresh} className="ashan-btn ashan-btn-secondary">
+          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+          <span>刷新</span>
         </button>
-        {lastUpdated && <span className="text-2xs text-slate-400">更新于 {fmtTime(lastUpdated)}</span>}
+        {lastUpdated && (
+          <span className="text-[11px] font-mono tabular-nums text-slate-500 ml-auto">
+            {fmtTime(lastUpdated)}
+          </span>
+        )}
       </div>
 
       {error && (
-        <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 flex items-center justify-between gap-2">
-          <span>加载失败：{error}{data ? '（已保留上次成功数据）' : ''}</span>
+        <div className="p-2.5 bg-red-50 border border-red-200 rounded-md text-xs text-red-800 flex items-center justify-between gap-2">
+          <span>加载失败：{error}{data ? '（已保留上次数据）' : ''}</span>
           <button type="button" onClick={refresh} className="font-semibold underline shrink-0">重试</button>
         </div>
       )}
 
-      <section className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
+      <section className="ashan-card p-3">
         {loading && !data ? (
-          <div className="h-[280px] rounded-lg bg-slate-100 animate-pulse" />
+          <div className="h-[260px] rounded-md bg-slate-50 border border-slate-200 flex items-center justify-center text-xs text-slate-500">
+            正在加载延迟曲线...
+          </div>
         ) : (
-          <LatencyChart series={chartSeries} height={280} />
+          <LatencyChart series={chartSeries} height={260} />
         )}
-        <p className="text-2xs text-slate-400 mt-2">离线时段以断线呈现（不连 0 值）；在下方表格勾选可叠加/隐藏曲线，点击节点名下钻原始记录。</p>
       </section>
 
-      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-2xs">
-        <LatencyTable series={filtered} selectedIds={effectiveSelected} onToggle={toggle} onDrillDown={setDrillNode} loading={loading} />
-      </section>
+      <LatencyTable series={filtered} selectedIds={effectiveSelected} onToggle={toggle} onDrillDown={setDrillNode} loading={loading} />
 
       {drillNode && (
-        <section className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs space-y-3">
+        <section className="ashan-card p-3 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="text-xs font-bold text-slate-900">原始探测记录 · {drillNode.name || drillNode.node_id}</h4>
-            <button type="button" onClick={() => setDrillNode(null)} className="text-xs text-slate-500 hover:text-slate-800 underline">收起</button>
+            <h4 className="text-[14px] font-bold text-[#0f172a]">
+              原始探测记录 · {drillNode.name || drillNode.node_id}
+            </h4>
+            <button type="button" onClick={() => setDrillNode(null)} className="ashan-btn ashan-btn-secondary h-7 px-2.5 text-[11px]">
+              收起
+            </button>
           </div>
           {probePoll.error && (
-            <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 flex items-center justify-between gap-2">
+            <div className="p-2.5 bg-red-50 border border-red-200 rounded-md text-xs text-red-800 flex items-center justify-between gap-2">
               <span>加载失败：{probePoll.error}</span>
               <button type="button" onClick={probePoll.refresh} className="font-semibold underline shrink-0">重试</button>
             </div>
           )}
-          <div className="overflow-x-auto">
-            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-              <thead className="bg-slate-50 text-slate-500 uppercase tracking-wider text-2xs font-semibold">
+          <div className="ashan-table-wrap">
+            <table className="ashan-table ashan-table-dense">
+              <thead>
                 <tr>
-                  <th className="px-3 py-2">时间</th>
-                  <th className="px-3 py-2">状态</th>
-                  <th className="px-3 py-2">延迟</th>
-                  <th className="px-3 py-2">出口 IP</th>
-                  <th className="px-3 py-2">国家</th>
-                  <th className="px-3 py-2">送中</th>
-                  <th className="px-3 py-2">故障类型</th>
-                  <th className="px-3 py-2">状态文本</th>
+                  <th className="w-[156px]">时间</th>
+                  <th className="w-[72px]">状态</th>
+                  <th className="text-right w-[90px]">延迟 (ms)</th>
+                  <th className="w-[140px]">出口 IP</th>
+                  <th className="w-[68px]">国家</th>
+                  <th className="w-[76px]">送中</th>
+                  <th className="w-[140px]">故障类型</th>
+                  <th className="min-w-[200px]">状态文本</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 bg-white font-mono">
-                {probePoll.loading && (probePoll.data?.records || []).length === 0 ? (
-                  <tr><td colSpan={8} className="px-3 py-6 text-center text-slate-400 font-sans">正在加载原始记录...</td></tr>
-                ) : (probePoll.data?.records || []).length === 0 ? (
-                  <tr><td colSpan={8} className="px-3 py-6 text-center text-slate-400 font-sans">暂无原始探测记录</td></tr>
+              <tbody>
+                {probePoll.loading && drillRecords.length === 0 ? (
+                  <tr><td colSpan={8} className="text-center text-slate-500 py-5">正在加载原始记录...</td></tr>
+                ) : drillRecords.length === 0 ? (
+                  <tr><td colSpan={8} className="text-center text-slate-500 py-5">暂无原始探测记录</td></tr>
                 ) : (
-                  (probePoll.data?.records || []).map((r, i) => (
-                    <tr key={i} className="hover:bg-slate-50">
-                      <td className="px-3 py-2 text-slate-600">{fmtTime(r.tested_at)}</td>
-                      <td className="px-3 py-2">{r.online ? <span className="text-emerald-700">在线</span> : <span className="text-red-700">离线</span>}</td>
-                      <td className="px-3 py-2">{r.online ? fmtMs(r.latency_ms) : '—'}</td>
-                      <td className="px-3 py-2">{r.exit_ip || '—'}</td>
-                      <td className="px-3 py-2">{r.exit_country || '—'}</td>
-                      <td className="px-3 py-2">{r.china_exit ? '送中' : '不送中'}</td>
-                      <td className="px-3 py-2">{r.fault_type || r.offline_reason || '—'}</td>
-                      <td className="px-3 py-2 text-slate-500">{r.status_text || '—'}</td>
+                  drillRecords.map((r, i) => (
+                    <tr key={i}>
+                      <td className="font-mono tabular-nums text-[12px] text-slate-600 whitespace-nowrap">{fmtTime(r.tested_at)}</td>
+                      <td>
+                        <span className={`ashan-badge ${r.online ? 'badge-official' : 'badge-danger'}`}>
+                          {r.online ? '在线' : '离线'}
+                        </span>
+                      </td>
+                      <td className="ashan-num">{r.online ? fmtMsPlain(r.latency_ms) : '—'}</td>
+                      <td className="font-mono tabular-nums text-[12px]">{r.exit_ip || '—'}</td>
+                      <td>
+                        <span className="ashan-badge badge-void font-mono">
+                          {r.exit_country ? flagOf(r.exit_country) : '—'}
+                        </span>
+                      </td>
+                      <td>
+                        <span className={`ashan-badge ${r.china_exit ? 'badge-draft' : 'badge-official'}`}>
+                          {r.china_exit ? '送中' : '直通'}
+                        </span>
+                      </td>
+                      <td className="font-mono text-[12px]">{r.fault_type || r.offline_reason || '—'}</td>
+                      <td className="text-slate-600">{r.status_text || '—'}</td>
                     </tr>
                   ))
                 )}
               </tbody>
+              <tfoot>
+                <tr>
+                  <td>合计 {drillSummary.total} 条</td>
+                  <td className="font-mono tabular-nums">在线 {drillSummary.onlineCount}</td>
+                  <td className="ashan-num">{drillSummary.avgMs !== null ? fmtMsPlain(drillSummary.avgMs) : '—'}</td>
+                  <td colSpan={5} className="text-slate-500 text-[11px] font-mono">均值延迟与在线次数统计</td>
+                </tr>
+              </tfoot>
             </table>
           </div>
         </section>
@@ -215,7 +259,6 @@ const OfflineSegment: React.FC = () => {
     autoRefresh ? 30 : 0,
     []
   );
-  // summary 计数（后端 /api/summary 的离线率附加字段，验收 L3）
   const summaryPoll = usePolling(() => api.getSummary(), autoRefresh ? 30 : 0, []);
   const summaryCounts = summaryPoll.data?.summary;
   const items = useMemo(() => {
@@ -227,75 +270,106 @@ const OfflineSegment: React.FC = () => {
   const watchCount = items.filter((i) => i.group_rule_state === 'watch' || i.group_rule_state === 'recovering').length;
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h3 className="text-sm font-bold text-slate-900">离线率与分组状态</h3>
-          <p className="text-2xs text-slate-500 mt-0.5">
-            {ruleSummaryText(data?.rule) || '阈值以后端规则下发为准'} · 已剔除 {removedCount} · 观察/恢复中 {watchCount}
-            {typeof summaryCounts?.removed_by_offline_rate_nodes === 'number' && ` · 汇总已剔除 ${summaryCounts.removed_by_offline_rate_nodes}`}
-            {typeof summaryCounts?.near_threshold_nodes === 'number' && ` · 近阈值 ${summaryCounts.near_threshold_nodes}`}
-            {lastUpdated ? ` · 更新于 ${fmtTime(lastUpdated)}` : ''}
-          </p>
+    <div className="space-y-3">
+      <div className="ashan-metric-strip justify-between">
+        <div className="flex flex-wrap items-center gap-4 text-[12.5px]">
+          <span className="font-bold text-[#0f172a]">离线率与分组状态</span>
+          <span className="font-mono tabular-nums text-slate-600">
+            总计 <b className="text-[#0f172a]">{items.length}</b>
+          </span>
+          <span className="font-mono tabular-nums text-red-700">
+            已剔除 <b>{removedCount}</b>
+          </span>
+          <span className="font-mono tabular-nums text-amber-700">
+            观察/恢复 <b>{watchCount}</b>
+          </span>
+          {typeof summaryCounts?.near_threshold_nodes === 'number' && (
+            <span className="font-mono tabular-nums text-slate-600">
+              近阈值 <b className="text-[#0f172a]">{summaryCounts.near_threshold_nodes}</b>
+            </span>
+          )}
+          {ruleSummaryText(data?.rule) && (
+            <span className="text-[11px] font-mono text-slate-500">{ruleSummaryText(data?.rule)}</span>
+          )}
         </div>
         <div className="flex items-center gap-2">
-          <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
-            <input type="checkbox" checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} className="rounded border-slate-300 text-blue-600" />
-            自动刷新（30s）
+          {lastUpdated && (
+            <span className="text-[11px] font-mono tabular-nums text-slate-500">{fmtTime(lastUpdated)}</span>
+          )}
+          <label className="inline-flex items-center gap-1.5 text-[12.5px] text-slate-700">
+            <input type="checkbox" checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} className="rounded border-slate-300 text-[#0f172a]" />
+            <span>自动刷新 (30s)</span>
           </label>
-          <button type="button" onClick={refresh} className="inline-flex items-center px-2.5 py-1.5 text-xs font-medium rounded-lg text-slate-700 bg-white border border-slate-300 hover:bg-slate-50">
-            <RefreshCw className={`w-3.5 h-3.5 mr-1 ${refreshing ? 'animate-spin' : ''}`} /> 刷新
+          <button type="button" onClick={refresh} className="ashan-btn ashan-btn-secondary">
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            <span>刷新</span>
           </button>
         </div>
       </div>
 
       {error && (
-        <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 flex items-center justify-between gap-2">
-          <span>加载失败：{error}{data ? '（已保留上次成功数据）' : ''}</span>
+        <div className="p-2.5 bg-red-50 border border-red-200 rounded-md text-xs text-red-800 flex items-center justify-between gap-2">
+          <span>加载失败：{error}{data ? '（已保留上次数据）' : ''}</span>
           <button type="button" onClick={refresh} className="font-semibold underline shrink-0">重试</button>
         </div>
       )}
 
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-2xs">
-        <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-            <thead className="bg-slate-50 text-slate-500 uppercase tracking-wider text-2xs font-semibold">
-              <tr>
-                <th className="px-3 py-2">节点</th>
-                <th className="px-3 py-2">30 分钟离线率</th>
-                <th className="px-3 py-2">规则状态</th>
-                <th className="px-3 py-2">当前分组</th>
-                <th className="px-3 py-2">剔除时间</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 bg-white">
-              {loading && items.length === 0 ? (
-                [0, 1, 2].map((i) => (
-                  <tr key={i}><td colSpan={5} className="px-3 py-2"><div className="h-6 rounded bg-slate-100 animate-pulse" /></td></tr>
-                ))
-              ) : items.length === 0 ? (
-                <tr><td colSpan={5} className="px-3 py-8 text-center text-slate-400">暂无离线率数据</td></tr>
-              ) : (
-                items.map((i) => (
-                  <tr key={i.node_id} className="hover:bg-slate-50">
-                    <td className="px-3 py-2">
-                      <div className="font-semibold text-slate-900">{i.name || i.node_id}</div>
-                      <div className="text-2xs text-slate-400 font-mono">{i.node_type || '—'} · {i.is_self === false ? '外部' : '自建'}</div>
-                    </td>
-                    <td className="px-3 py-2">
-                      <OfflineRateBadge rate={i.offline_rate_30m} state={i.group_rule_state} isSelf={i.is_self} rule={data?.rule} sampleCount={i.sample_count_30m} offlineCount={i.offline_count_30m} />
-                    </td>
-                    <td className="px-3 py-2">{groupRuleLabel(i.group_rule_state)}</td>
-                    <td className="px-3 py-2 font-mono">{i.current_group || '—'}</td>
-                    <td className="px-3 py-2 font-mono text-slate-500">{fmtTime(i.removed_at)}</td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
+      <div className="ashan-table-wrap">
+        <table className="ashan-table">
+          <thead>
+            <tr>
+              <th className="min-w-[220px]">节点</th>
+              <th className="w-[180px]">30 分钟离线率</th>
+              <th className="w-[110px]">规则状态</th>
+              <th className="w-[180px]">当前分组</th>
+              <th className="w-[164px]">剔除时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            {loading && items.length === 0 ? (
+              <tr><td colSpan={5} className="text-center text-slate-500 py-6">正在加载离线率状态...</td></tr>
+            ) : items.length === 0 ? (
+              <tr><td colSpan={5} className="text-center text-slate-500 py-6">暂无离线率数据</td></tr>
+            ) : (
+              items.map((i) => (
+                <tr key={i.node_id}>
+                  <td>
+                    <div className="font-semibold text-[#0f172a]">{i.name || i.node_id}</div>
+                    <div className="text-[11px] text-slate-500 font-mono">
+                      {i.node_type || '—'} · {i.is_self === false ? '外部' : '自建'}
+                    </div>
+                  </td>
+                  <td>
+                    <OfflineRateBadge
+                      rate={i.offline_rate_30m}
+                      state={i.group_rule_state}
+                      isSelf={i.is_self}
+                      rule={data?.rule}
+                      sampleCount={i.sample_count_30m}
+                      offlineCount={i.offline_count_30m}
+                    />
+                  </td>
+                  <td>{groupRuleLabel(i.group_rule_state)}</td>
+                  <td className="font-mono text-slate-700">{i.current_group || '—'}</td>
+                  <td className="font-mono tabular-nums text-[12px] text-slate-600 whitespace-nowrap">{fmtTime(i.removed_at)}</td>
+                </tr>
+              ))
+            )}
+          </tbody>
+          <tfoot>
+            <tr>
+              <td>合计 {items.length} 节点</td>
+              <td className="font-mono tabular-nums">已剔除 {removedCount}</td>
+              <td className="font-mono tabular-nums">观察 {watchCount}</td>
+              <td colSpan={2} className="text-slate-500 text-[11px] font-mono">
+                {typeof summaryCounts?.removed_by_offline_rate_nodes === 'number'
+                  ? `全局汇总已剔除 ${summaryCounts.removed_by_offline_rate_nodes}`
+                  : '只读后端判定状态'}
+              </td>
+            </tr>
+          </tfoot>
+        </table>
       </div>
-      <p className="text-2xs text-slate-400">外部导入节点不适用离线率剔除规则；本页仅展示后端判定结果，不做本地判定，也不提供手动剔除/恢复。</p>
     </div>
   );
 };
@@ -305,9 +379,9 @@ export const RecordsWorkspace: React.FC = () => {
   const [selectedResi, setSelectedResi] = useState<ResidentialRecord | null>(null);
 
   return (
-    <div className="space-y-4">
-      <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-2xs">
-        <div className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+    <div className="space-y-3">
+      <div className="ashan-toolbar">
+        <div className="ashan-segmented">
           {SEGMENTS.map((s) => {
             const Icon = s.icon;
             const active = segment === s.id;
@@ -316,10 +390,10 @@ export const RecordsWorkspace: React.FC = () => {
                 key={s.id}
                 type="button"
                 onClick={() => { setSegment(s.id); if (s.id !== 'residential') setSelectedResi(null); }}
-                className={`inline-flex items-center px-3 py-1.5 rounded-md font-semibold transition ${active ? 'bg-white text-blue-700 shadow-2xs' : 'text-slate-600 hover:text-slate-900'}`}
+                className={`ashan-seg-option ${active ? 'is-active' : ''}`}
               >
-                <Icon className="w-3.5 h-3.5 mr-1.5" />
-                {s.label}
+                <Icon className="w-3.5 h-3.5" />
+                <span>{s.label}</span>
               </button>
             );
           })}

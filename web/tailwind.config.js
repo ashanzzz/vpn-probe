@@ -9,29 +9,32 @@ export default {
     extend: {
       colors: {
         brand: {
-          50: '#ebf5ff',
-          100: '#e1effe',
-          200: '#c3ddfd',
-          500: '#1a73e8',
-          600: '#0969da',
-          700: '#0654b0',
+          50: '#eff6ff',
+          100: '#dbeafe',
+          200: '#bfdbfe',
+          500: '#2563eb',
+          600: '#1d4ed8',
+          700: '#1e40af',
+        },
+        ashan: {
+          black: '#0f172a',
+          'black-hover': '#1e293b',
+          blue: '#2563eb',
+          'blue-hover': '#1d4ed8',
+          canvas: '#f8fafc',
         },
         status: {
-          online: '#1a7f37',
-          offline: '#cf222e',
-          blocked: '#cf222e',
-          china: '#9a6700',
-          clean: '#1a7f37',
-          speed: '#0969da',
+          online: '#15803d',
+          offline: '#dc2626',
+          blocked: '#dc2626',
+          china: '#b45309',
+          clean: '#15803d',
+          speed: '#2563eb',
         }
       },
-      fontSize: {
-        '3xs': ['0.5625rem', { lineHeight: '0.75rem' }], // 9px
-        '2xs': ['0.625rem', { lineHeight: '0.875rem' }],  // 10px
-      },
       fontFamily: {
-        mono: ['"JetBrains Mono"', 'Consolas', 'Monaco', 'monospace'],
-        sans: ['-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', '"Noto Sans"', 'Helvetica', 'Arial', 'sans-serif'],
+        mono: ['ui-monospace', 'SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', '"Liberation Mono"', 'monospace'],
+        sans: ['-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', 'Roboto', '"PingFang SC"', '"Microsoft YaHei"', 'sans-serif'],
       }
     },
   },

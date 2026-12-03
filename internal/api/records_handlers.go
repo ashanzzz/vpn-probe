@@ -15,6 +15,10 @@ import (
 // 记录与日志只读接口：延迟序列、单节点探测记录、家宽独立记录、分组变更日志、离线率。
 // 全部 GET，沿用 middleware 的 read 可见与 reveal 仅 admin 规则；响应中不含未脱敏 URL。
 
+func isValidSampleTime(t time.Time) bool {
+	return !t.IsZero() && t.Year() >= 1970
+}
+
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if strings.TrimSpace(v) != "" {
@@ -325,12 +329,18 @@ func (s *APIServer) handleLatencySeries(c *fiber.Ctx) error {
 		if hasIdent {
 			entry["is_self"] = ident.isSelf
 			entry["node_type"] = ident.nodeType
-			entry["last_checked"] = ident.lastChecked
+			if isValidSampleTime(ident.lastChecked) {
+				entry["last_checked"] = ident.lastChecked
+			} else if len(samples) > 0 && isValidSampleTime(samples[len(samples)-1].TestedAt) {
+				entry["last_checked"] = samples[len(samples)-1].TestedAt
+			}
 		} else if len(samples) > 0 {
 			last := samples[len(samples)-1]
 			entry["is_self"] = last.IsSelf
 			entry["node_type"] = last.NodeType
-			entry["last_checked"] = last.TestedAt
+			if isValidSampleTime(last.TestedAt) {
+				entry["last_checked"] = last.TestedAt
+			}
 		}
 		series = append(series, entry)
 	}
@@ -422,7 +432,13 @@ func (s *APIServer) currentGroupFor(nodeID string) string {
 func (s *APIServer) enrichResidentialFields(ctx context.Context, item fiber.Map, id, name string, last *model.NodeProbeResult, samples []*model.NodeProbeResult, now time.Time) {
 	if last != nil {
 		item["region"] = model.ResolveCountry(last.ExitCountry, name)
-		item["protocol"] = last.Protocol
+		proto := strings.ToLower(strings.TrimSpace(last.Protocol))
+		if proto == "" && last.OriginalURL != "" {
+			if idx := strings.Index(last.OriginalURL, "://"); idx > 0 {
+				proto = strings.ToLower(strings.TrimSpace(last.OriginalURL[:idx]))
+			}
+		}
+		item["protocol"] = proto
 		item["exit_city"] = last.ExitCity
 		item["exit_isp"] = last.ExitISP
 		item["exit_ip_type"] = last.ExitIPType
@@ -480,23 +496,42 @@ func (s *APIServer) enrichResidentialFields(ctx context.Context, item fiber.Map,
 	// 当前连续状态时长：从最新样本向前数同状态连续段
 	if len(samples) > 0 {
 		lastS := samples[len(samples)-1]
-		start := lastS.TestedAt
-		for i := len(samples) - 2; i >= 0; i-- {
-			if samples[i].Online != lastS.Online {
-				break
+		if isValidSampleTime(lastS.TestedAt) {
+			start := lastS.TestedAt
+			for i := len(samples) - 2; i >= 0; i-- {
+				if samples[i].Online != lastS.Online || !isValidSampleTime(samples[i].TestedAt) {
+					break
+				}
+				start = samples[i].TestedAt
 			}
-			start = samples[i].TestedAt
+			sec := int(now.Sub(start).Seconds())
+			if sec < 0 {
+				sec = 0
+			}
+			item["current_streak_sec"] = sec
+			if lastS.Online {
+				item["current_streak_state"] = "online"
+			} else {
+				item["current_streak_state"] = "offline"
+			}
 		}
-		sec := int(now.Sub(start).Seconds())
-		if sec < 0 {
-			sec = 0
-		}
-		item["current_streak_sec"] = sec
-		if lastS.Online {
-			item["current_streak_state"] = "online"
-		} else {
-			item["current_streak_state"] = "offline"
-		}
+	}
+}
+
+func applyProbeResultSummary(dst fiber.Map, r *model.NodeProbeResult) {
+	if dst == nil || r == nil {
+		return
+	}
+	dst["online"] = r.Online
+	dst["latency_ms"] = r.LatencyMs
+	dst["china_exit"] = r.ChinaExit
+	dst["exit_ip"] = r.ExitIP
+	dst["exit_country"] = r.ExitCountry
+	if isValidSampleTime(r.TestedAt) {
+		dst["last_tested_at"] = r.TestedAt
+	}
+	if r.Diagnostic != nil && r.Diagnostic.FaultType != "" {
+		dst["fault_type"] = string(r.Diagnostic.FaultType)
 	}
 }
 
@@ -553,18 +588,6 @@ func (s *APIServer) handleResidentialRecords(c *fiber.Ctx) error {
 			id = n.Name
 		}
 		item := fiber.Map{"node_id": id, "name": n.Name}
-		if st != nil && st.LastResult != nil {
-			r := st.LastResult
-			item["online"] = r.Online
-			item["latency_ms"] = r.LatencyMs
-			item["china_exit"] = r.ChinaExit
-			item["exit_ip"] = r.ExitIP
-			item["exit_country"] = r.ExitCountry
-			item["last_tested_at"] = r.TestedAt
-			if r.Diagnostic != nil {
-				item["fault_type"] = string(r.Diagnostic.FaultType)
-			}
-		}
 		if snap, ok := s.scheduler.GetRateSnapshot(id); ok {
 			item["group_rule_state"] = string(snap.State)
 			item["sample_count_30m"] = snap.SlotsValid
@@ -579,6 +602,9 @@ func (s *APIServer) handleResidentialRecords(c *fiber.Ctx) error {
 		samples, _ := s.store.GetNodeSamples(ctx, id, now.Add(-24*time.Hour), now, nil)
 		var lastOnline, lastOffline *time.Time
 		for _, r := range samples {
+			if !isValidSampleTime(r.TestedAt) {
+				continue
+			}
 			t := r.TestedAt
 			if r.Online {
 				lastOnline = &t
@@ -588,14 +614,40 @@ func (s *APIServer) handleResidentialRecords(c *fiber.Ctx) error {
 		}
 		item["last_online_at"] = lastOnline
 		item["last_offline_at"] = lastOffline
-		// 补字段以最新真实样本为准（调度器 LastResult 在未巡检时是占位结果）
+
+		// 顶层状态与补字段均以真实实测样本为最高优先级，防止调度器占位 LastResult 覆盖真实在线/延迟
 		var lastRes *model.NodeProbeResult
 		if len(samples) > 0 {
 			lastRes = samples[len(samples)-1]
-		} else if st != nil {
+		} else if recs, err := s.store.GetProbeRecords(ctx, id, 1, time.Time{}); err == nil && len(recs) > 0 {
+			lastRes = recs[0]
+		} else if st != nil && st.LastResult != nil && isValidSampleTime(st.LastResult.TestedAt) {
 			lastRes = st.LastResult
 		}
-		s.enrichResidentialFields(ctx, item, id, n.Name, lastRes, samples, now)
+
+		if lastRes != nil {
+			applyProbeResultSummary(item, lastRes)
+		} else {
+			item["online"] = false
+			item["latency_ms"] = 0
+			item["china_exit"] = false
+			if st != nil && st.LastResult != nil && st.LastResult.ExitCountry != "" {
+				item["exit_country"] = st.LastResult.ExitCountry
+			}
+		}
+
+		metaRes := lastRes
+		if metaRes == nil && st != nil {
+			metaRes = st.LastResult
+		}
+		if metaRes == nil {
+			metaRes = &model.NodeProbeResult{
+				Name:        n.Name,
+				OriginalURL: n.URL,
+				IsSelf:      true,
+			}
+		}
+		s.enrichResidentialFields(ctx, item, id, n.Name, metaRes, samples, now)
 		recent := samples
 		if len(recent) > 15 {
 			recent = recent[len(recent)-15:]
@@ -624,19 +676,50 @@ func (s *APIServer) handleResidentialRecordDetail(c *fiber.Ctx) error {
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 	}
+	records, _ := s.store.GetProbeRecords(ctx, id, 100, time.Time{})
+
+	var schedState *monitor.NodeState
+	if s.scheduler != nil {
+		for key, st := range s.scheduler.GetStatus() {
+			if st == nil {
+				continue
+			}
+			stID := st.Config.Name
+			if st.LastResult != nil {
+				stID = model.StableNodeID(st.LastResult)
+			}
+			if stID == "" {
+				stID = key
+			}
+			if stID == id || st.Config.Name == id || key == id {
+				schedState = st
+				break
+			}
+		}
+	}
 
 	nodeInfo := fiber.Map{"node_id": id, "name": id}
 	var lastSample *model.NodeProbeResult
 	if len(samples) > 0 {
-		last := samples[len(samples)-1]
-		lastSample = last
-		nodeInfo["name"] = last.Name
-		nodeInfo["online"] = last.Online
-		nodeInfo["latency_ms"] = last.LatencyMs
-		nodeInfo["china_exit"] = last.ChinaExit
-		nodeInfo["exit_ip"] = last.ExitIP
-		nodeInfo["exit_country"] = last.ExitCountry
-		nodeInfo["last_tested_at"] = last.TestedAt
+		lastSample = samples[len(samples)-1]
+	} else if len(records) > 0 {
+		lastSample = records[0]
+	} else if schedState != nil && schedState.LastResult != nil && isValidSampleTime(schedState.LastResult.TestedAt) {
+		lastSample = schedState.LastResult
+	}
+
+	if lastSample != nil {
+		if lastSample.Name != "" {
+			nodeInfo["name"] = lastSample.Name
+		}
+		applyProbeResultSummary(nodeInfo, lastSample)
+	} else {
+		if schedState != nil && schedState.Config.Name != "" {
+			nodeInfo["name"] = schedState.Config.Name
+		}
+		nodeInfo["online"] = false
+		nodeInfo["latency_ms"] = 0
+		nodeInfo["china_exit"] = false
 	}
 	if s.scheduler != nil {
 		if snap, ok := s.scheduler.GetRateSnapshot(id); ok {
@@ -647,13 +730,16 @@ func (s *APIServer) handleResidentialRecordDetail(c *fiber.Ctx) error {
 			}
 		}
 	}
+	metaSample := lastSample
+	if metaSample == nil && schedState != nil {
+		metaSample = schedState.LastResult
+	}
 	detailName, _ := nodeInfo["name"].(string)
-	s.enrichResidentialFields(ctx, nodeInfo, id, detailName, lastSample, samples, now)
+	s.enrichResidentialFields(ctx, nodeInfo, id, detailName, metaSample, samples, now)
 
 	events, _ := s.store.GetNodeEvents(ctx, id, 200)
 	offlineEvents, exitChanges, chinaChanges := pairNodeEvents(events, from, now)
 	changes, _, _ := s.store.GetGroupChanges(ctx, store.GroupChangeFilter{NodeID: id, Limit: 50})
-	records, _ := s.store.GetProbeRecords(ctx, id, 100, time.Time{})
 	recItems := make([]fiber.Map, 0, len(records))
 	for _, r := range records {
 		ft := ""

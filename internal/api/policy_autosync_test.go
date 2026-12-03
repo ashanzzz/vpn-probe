@@ -142,7 +142,7 @@ func TestPolicyAutoSync_ConcurrentVerifyAndIdempotentShutdown(t *testing.T) {
 					}
 					sch.InjectNodeStateForTest("LZ-JP-Resi-01", updated)
 				} else if id%3 == 1 {
-					_ = srv.orchestrator.CollectAtoms()
+					_ = srv.getOrchestrator().CollectAtoms()
 					srv.checkPolicyDrift("stress")
 				} else {
 					req := httptest.NewRequest(http.MethodGet, "/api/substore/verify?file=ashan", nil)

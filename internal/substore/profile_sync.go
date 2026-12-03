@@ -79,7 +79,7 @@ func (c *Client) SyncProfileToSubStore(ctx context.Context, p *model.Subscriptio
 	if err := c.UpdateCollection(ctx, colName, colPayload); err != nil {
 		return nil, fmt.Errorf("update collection '%s': %w", colName, err)
 	}
-	logger.Sync("[PROFILE-SYNC] ✅ Collection '%s' synced with subscriptions: %v", colName, resolvedSubs)
+	logger.Sync("[PROFILE-SYNC] Collection '%s' synced with subscriptions: %v", colName, resolvedSubs)
 
 	// 5. 绑定目标文件到专属集合
 	for _, fName := range boundFiles {
@@ -91,7 +91,7 @@ func (c *Client) SyncProfileToSubStore(ctx context.Context, p *model.Subscriptio
 		if err := c.UpdateFile(ctx, fName, filePayload); err != nil {
 			logger.Warnf("[PROFILE-SYNC] Failed to bind file '%s' to collection '%s': %v", fName, colName, err)
 		} else {
-			logger.Sync("[PROFILE-SYNC] ✅ File '%s' bound to collection '%s'", fName, colName)
+			logger.Sync("[PROFILE-SYNC] File '%s' bound to collection '%s'", fName, colName)
 		}
 	}
 

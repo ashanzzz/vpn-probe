@@ -564,3 +564,36 @@ func SaveConfig(path string, cfg *Config) error {
 	_, err = WriteConfigSafely(path, data, 0600, "save-config")
 	return err
 }
+
+// Clone 返回 Config 的深拷贝（复制所有切片字段，供并发安全的配置持久化快照使用）。
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	if c.Monitor.Nodes != nil {
+		cp.Monitor.Nodes = append([]MonitoredNode(nil), c.Monitor.Nodes...)
+	}
+	if c.Monitor.ResidentialNodes != nil {
+		cp.Monitor.ResidentialNodes = append([]MonitoredNode(nil), c.Monitor.ResidentialNodes...)
+	}
+	if c.SubStore.ExternalSources != nil {
+		cp.SubStore.ExternalSources = append([]string(nil), c.SubStore.ExternalSources...)
+	}
+	if c.SubStore.Domains != nil {
+		cp.SubStore.Domains = append([]string(nil), c.SubStore.Domains...)
+	}
+	if c.SubStore.ShareDomains != nil {
+		cp.SubStore.ShareDomains = append([]string(nil), c.SubStore.ShareDomains...)
+	}
+	if c.VPSInstances != nil {
+		cp.VPSInstances = make([]VPSInstanceConfig, len(c.VPSInstances))
+		for i, inst := range c.VPSInstances {
+			cp.VPSInstances[i] = inst
+			if inst.NATPorts != nil {
+				cp.VPSInstances[i].NATPorts = append([]int(nil), inst.NATPorts...)
+			}
+		}
+	}
+	return &cp
+}

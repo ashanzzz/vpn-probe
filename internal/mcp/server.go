@@ -23,6 +23,18 @@ type MCPServer struct {
 	cfg            *config.Config
 }
 
+func (m *MCPServer) isSubStoreEnabled() bool {
+	if m == nil {
+		return false
+	}
+	if m.substoreClient != nil {
+		if scCfg := m.substoreClient.GetConfig(); scCfg != nil {
+			return scCfg.Enabled
+		}
+	}
+	return m.cfg != nil && m.cfg.SubStore.Enabled
+}
+
 func NewMCPServer(cfg *config.Config, engine *probe.Engine, st *store.Store, sc *substore.Client) *MCPServer {
 	s := server.NewMCPServer(
 		"vpn-probe",
@@ -144,7 +156,7 @@ func (m *MCPServer) handleProbeLinks(ctx context.Context, request mcp.CallToolRe
 	}
 
 	// 同步到 SubStore
-	if syncSubstore && m.substoreClient != nil && m.cfg.SubStore.Enabled {
+	if syncSubstore && m.substoreClient != nil && m.isSubStoreEnabled() {
 		// 显式包含全部已知分类（空分类传空切片），使 SyncGroups 空组清零可达（验收 G2）
 		groups := substore.NewFullGroupUpdateMap()
 		for _, res := range resp.Results {
@@ -184,7 +196,7 @@ func (m *MCPServer) handleGetHistory(ctx context.Context, request mcp.CallToolRe
 }
 
 func (m *MCPServer) handleSyncSubStore(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if !m.cfg.SubStore.Enabled {
+	if !m.isSubStoreEnabled() {
 		return mcp.NewToolResultError("substore is disabled in config"), nil
 	}
 
@@ -452,7 +464,7 @@ func (m *MCPServer) handleSpeedtestNode(ctx context.Context, request mcp.CallToo
 }
 
 func (m *MCPServer) handleSyncFiveGroups(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if m.substoreClient == nil || !m.cfg.SubStore.Enabled {
+	if m.substoreClient == nil || !m.isSubStoreEnabled() {
 		return mcp.NewToolResultError("SubStore integration is disabled"), nil
 	}
 
@@ -467,7 +479,7 @@ func (m *MCPServer) handleSyncFiveGroups(ctx context.Context, request mcp.CallTo
 }
 
 func (m *MCPServer) handlePurgeLegacySubs(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if m.substoreClient == nil || !m.cfg.SubStore.Enabled {
+	if m.substoreClient == nil || !m.isSubStoreEnabled() {
 		return mcp.NewToolResultError("SubStore integration is disabled"), nil
 	}
 

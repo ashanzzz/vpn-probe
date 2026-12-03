@@ -207,7 +207,7 @@ const MainShell: React.FC<{
   const allNodeNames = Object.values(statusMap).map((s) => s.config.name);
 
   return (
-    <div className="min-h-screen bg-[#f6f8fa] flex flex-col font-sans pb-12">
+    <div className="min-h-screen bg-[#f8fafc] flex flex-col font-sans pb-12 text-slate-900">
       <Header
         currentTab={currentTab}
         onTabChange={(t) => onTabChange(t)}

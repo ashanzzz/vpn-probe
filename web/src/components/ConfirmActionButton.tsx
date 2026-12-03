@@ -62,14 +62,14 @@ export const ConfirmActionButton: React.FC<ConfirmActionButtonProps> = ({
     return (
       <span
         onClick={(e) => e.stopPropagation()}
-        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-rose-50 border border-rose-300 text-[11px] font-semibold text-rose-800 shadow-2xs"
+        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-red-50 border border-red-300 text-[11px] font-semibold text-red-800"
       >
         <span className="px-1">{confirmLabel}</span>
         <button
           type="button"
           onClick={confirm}
           disabled={busy}
-          className="inline-flex items-center px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px]"
+          className="inline-flex items-center px-1.5 py-0.5 rounded bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold"
         >
           <Check className="w-3 h-3 mr-0.5" />
           确定
@@ -77,7 +77,7 @@ export const ConfirmActionButton: React.FC<ConfirmActionButtonProps> = ({
         <button
           type="button"
           onClick={cancel}
-          className="inline-flex items-center px-1 py-0.5 rounded bg-white border border-slate-200 hover:bg-slate-100 text-slate-600 text-[10px]"
+          className="inline-flex items-center px-1 py-0.5 rounded bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-[11px]"
         >
           <X className="w-3 h-3" />
         </button>

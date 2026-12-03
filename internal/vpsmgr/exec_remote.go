@@ -50,7 +50,7 @@ type HubClient struct {
 	tokenExp time.Time
 }
 
-// NewHubClient 构造客户端。baseURL 形如 http://192.168.8.11:3338。
+// NewHubClient 构造客户端。baseURL 形如 http://vps-hub.local:3338。
 func NewHubClient(baseURL, username, password string) *HubClient {
 	return &HubClient{
 		base:     strings.TrimRight(strings.TrimSpace(baseURL), "/"),

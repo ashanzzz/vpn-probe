@@ -178,7 +178,7 @@ func (c *Client) SyncGroups(ctx context.Context, groups GroupUpdateMap) error {
 		_ = links
 		subName := c.getSubscriptionNameForCategory(cat)
 		if subName == "" {
-			logger.Warnf("[SUBSTORE] ⚠️ Subscription group for category '%s' is not configured; skipping to avoid polluting other groups", cat)
+			logger.Warnf("[SUBSTORE] Subscription group for category '%s' is not configured; skipping to avoid polluting other groups", cat)
 			continue
 		}
 		targetSubLinks[subName] = append(targetSubLinks[subName], links...)
@@ -493,7 +493,7 @@ func (c *Client) SyncFiveGroups(ctx context.Context, payload model.FiveGroupPayl
 		return fmt.Errorf("substore is not enabled")
 	}
 
-	logger.Sync("[SUBSTORE] 🚀 Starting 5-group subscription sync (Plan B)...")
+	logger.Sync("[SUBSTORE] Starting 5-group subscription sync (Plan B)...")
 
 	groups := []struct {
 		SubName     string
@@ -517,7 +517,7 @@ func (c *Client) SyncFiveGroups(ctx context.Context, payload model.FiveGroupPayl
 			errs = append(errs, fmt.Sprintf("update %s: %v", g.SubName, err))
 			logger.Warnf("[SUBSTORE] Update %s (%s): %v", g.SubName, g.DisplayName, err)
 		} else {
-			logger.Sync("[SUBSTORE] ✅ '%s' (%s) updated with %d nodes", g.SubName, g.DisplayName, len(g.Nodes))
+			logger.Sync("[SUBSTORE] '%s' (%s) updated with %d nodes", g.SubName, g.DisplayName, len(g.Nodes))
 		}
 	}
 
@@ -595,7 +595,7 @@ func (c *Client) SyncThreeTier(ctx context.Context, payload ThreeTierPayload) er
 		errs = append(errs, fmt.Sprintf("update ashan-transit-direct: %v", err))
 		logger.Warnf("[SUBSTORE] Update ashan-transit-direct: %v", err)
 	} else {
-		logger.Sync("[SUBSTORE] ✅ 'ashan-transit-direct' updated with %d transit nodes", len(payload.TransitDirectNodes))
+		logger.Sync("[SUBSTORE] 'ashan-transit-direct' updated with %d transit nodes", len(payload.TransitDirectNodes))
 	}
 
 	// 2. 同步 家宽机-直连 (ashan-resi-direct)
@@ -607,7 +607,7 @@ func (c *Client) SyncThreeTier(ctx context.Context, payload ThreeTierPayload) er
 		errs = append(errs, fmt.Sprintf("update ashan-resi-direct: %v", err))
 		logger.Warnf("[SUBSTORE] Update ashan-resi-direct: %v", err)
 	} else {
-		logger.Sync("[SUBSTORE] ✅ 'ashan-resi-direct' updated with %d residential nodes", len(payload.ResidentialNodes))
+		logger.Sync("[SUBSTORE] 'ashan-resi-direct' updated with %d residential nodes", len(payload.ResidentialNodes))
 	}
 
 	// 3. 同步 线路➔家宽链式代理 (ashan-chain)
@@ -619,7 +619,7 @@ func (c *Client) SyncThreeTier(ctx context.Context, payload ThreeTierPayload) er
 		errs = append(errs, fmt.Sprintf("update ashan-chain: %v", err))
 		logger.Warnf("[SUBSTORE] Update ashan-chain: %v", err)
 	} else {
-		logger.Sync("[SUBSTORE] ✅ 'ashan-chain' updated with %d chain nodes", len(payload.ChainNodes))
+		logger.Sync("[SUBSTORE] 'ashan-chain' updated with %d chain nodes", len(payload.ChainNodes))
 	}
 
 	// 4. 确保总集合 ashan-master 存在并包含自建分组与已配置的外部机场
@@ -681,7 +681,7 @@ func (c *Client) CreateOrUpdateRemoteSub(ctx context.Context, subName, displayNa
 	if err == nil {
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			resp.Body.Close()
-			logger.Sync("[SUBSTORE] ✅ Remote subscription '%s' patched successfully", subName)
+			logger.Sync("[SUBSTORE] Remote subscription '%s' patched successfully", subName)
 			return nil
 		}
 		resp.Body.Close()
@@ -709,7 +709,7 @@ func (c *Client) CreateOrUpdateRemoteSub(ctx context.Context, subName, displayNa
 		return fmt.Errorf("create remote sub failed with status %d: %s", postResp.StatusCode, string(respBody))
 	}
 
-	logger.Sync("[SUBSTORE] ✅ Remote subscription '%s' created successfully in SubStore", subName)
+	logger.Sync("[SUBSTORE] Remote subscription '%s' created successfully in SubStore", subName)
 	return nil
 }
 
@@ -757,13 +757,13 @@ func (c *Client) DeleteSubscription(ctx context.Context, subName string) error {
 	if resp.StatusCode >= 400 {
 		respBody, _ := io.ReadAll(resp.Body)
 		if isSubStoreNotFound(resp.StatusCode, respBody) {
-			logger.Sync("[SUBSTORE] 🗑️ Subscription '%s' already absent from SubStore (idempotent)", subName)
+			logger.Sync("[SUBSTORE] Subscription '%s' already absent from SubStore (idempotent)", subName)
 			return nil
 		}
 		return fmt.Errorf("delete subscription failed with status %d: %s", resp.StatusCode, string(respBody))
 	}
 
-	logger.Sync("[SUBSTORE] 🗑️ Subscription '%s' deleted from SubStore", subName)
+	logger.Sync("[SUBSTORE] Subscription '%s' deleted from SubStore", subName)
 	return nil
 }
 
@@ -792,7 +792,7 @@ func (c *Client) PurgeLegacyThreeTierSubs(ctx context.Context) (int, error) {
 			lastErr = err
 		} else {
 			purgedCount++
-			logger.Sync("[SUBSTORE] 🗑️ Legacy subscription '%s' purged or confirmed absent from SubStore", name)
+			logger.Sync("[SUBSTORE] Legacy subscription '%s' purged or confirmed absent from SubStore", name)
 		}
 	}
 	return purgedCount, lastErr

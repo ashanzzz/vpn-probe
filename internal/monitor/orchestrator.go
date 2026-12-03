@@ -455,8 +455,10 @@ func (o *Orchestrator) GetCategoriesSummary() map[string]any {
 	var extSources []string
 	if o.scheduler != nil && o.scheduler.substoreClient != nil {
 		extSources = o.scheduler.substoreClient.GetExternalSources()
-	} else if o.scheduler != nil && o.scheduler.cfg != nil {
-		extSources = o.scheduler.cfg.SubStore.ExternalSources
+	} else if o.scheduler != nil {
+		if cfg := o.scheduler.getConfig(); cfg != nil {
+			extSources = cfg.SubStore.ExternalSources
+		}
 	}
 	if extSources == nil {
 		extSources = []string{}
@@ -1023,7 +1025,7 @@ func (o *Orchestrator) BindExplicitChain(transitName, resiName string) (CustomCh
 		return bind, err
 	}
 
-	logger.Sync("[CHAIN-BIND] 🔗 Custom chain bound: %s ➔ %s (URL: %s)", transitNode.Name, resiNode.Name, chainName)
+	logger.Sync("[CHAIN-BIND] Custom chain bound: %s ➔ %s (URL: %s)", transitNode.Name, resiNode.Name, chainName)
 	return bind, nil
 }
 
@@ -1103,7 +1105,7 @@ func (o *Orchestrator) UnbindExplicitChain(target string) error {
 		return err
 	}
 
-	logger.Sync("[CHAIN-UNBIND] ✂️ Custom chain removed for target: %s", target)
+	logger.Sync("[CHAIN-UNBIND] Custom chain removed for target: %s", target)
 	return nil
 }
 

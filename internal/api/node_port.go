@@ -102,7 +102,11 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 	if req.NewPublicPort <= 0 || req.NewPublicPort > 65535 {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "new_public_port out of range"})
 	}
-	if s.cfg == nil || s.configPath == "" {
+
+	s.configMu.Lock()
+	cfgPath := s.configPath
+	if s.cfg == nil || cfgPath == "" {
+		s.configMu.Unlock()
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "config unavailable"})
 	}
 
@@ -118,9 +122,12 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 		}
 	}
 	if idx < 0 {
+		s.configMu.Unlock()
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "node not found"})
 	}
 	node := s.cfg.Monitor.Nodes[idx]
+	s.configMu.Unlock()
+
 	oldPort := nodePortFromURL(node.URL)
 	if oldPort == 0 {
 		return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{"error": "node url has no port"})
@@ -156,7 +163,7 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 		}
 	}
 
-	raw, err := os.ReadFile(s.configPath)
+	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "read config: " + err.Error()})
 	}
@@ -165,7 +172,7 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{"error": err.Error()})
 	}
 
-	backup, err := config.WriteConfigSafely(s.configPath, []byte(updated), 0644, "api-port-"+node.Name)
+	backup, err := config.WriteConfigSafely(cfgPath, []byte(updated), 0644, "api-port-"+node.Name)
 	if err != nil {
 		rolledBack := strings.Contains(err.Error(), "rolled back")
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "write config: " + err.Error(), "rolled_back": rolledBack})
@@ -176,8 +183,12 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 	if old := ":" + strconv.Itoa(oldPort); strings.Contains(newURL, old) {
 		newURL = strings.Replace(newURL, old, ":"+strconv.Itoa(req.NewPublicPort), 1)
 	}
-	s.cfg.Monitor.Nodes[idx].URL = newURL
-	s.cfg.Monitor.Nodes[idx].PublicPort = req.NewPublicPort
+	s.configMu.Lock()
+	if s.cfg != nil && idx < len(s.cfg.Monitor.Nodes) && s.cfg.Monitor.Nodes[idx].URL == node.URL {
+		s.cfg.Monitor.Nodes[idx].URL = newURL
+		s.cfg.Monitor.Nodes[idx].PublicPort = req.NewPublicPort
+	}
+	s.configMu.Unlock()
 	if s.scheduler != nil {
 		s.scheduler.UpdateNodeURL(node.URL, newURL)
 	}
@@ -199,11 +210,15 @@ func (s *APIServer) handleUpdateNodePort(c *fiber.Ctx) error {
 		}
 	}
 	if s.engine != nil && !verified {
-		if err := config.WriteConfigInPlace(s.configPath, raw, 0644); err != nil {
+		if err := config.WriteConfigInPlace(cfgPath, raw, 0644); err != nil {
 			logger.Errorf("[NODE-PORT] 回滚写回失败: %v", err)
 		}
-		s.cfg.Monitor.Nodes[idx].URL = node.URL
-		s.cfg.Monitor.Nodes[idx].PublicPort = node.PublicPort
+		s.configMu.Lock()
+		if s.cfg != nil && idx < len(s.cfg.Monitor.Nodes) {
+			s.cfg.Monitor.Nodes[idx].URL = node.URL
+			s.cfg.Monitor.Nodes[idx].PublicPort = node.PublicPort
+		}
+		s.configMu.Unlock()
 		if s.scheduler != nil {
 			s.scheduler.UpdateNodeURL(newURL, node.URL)
 		}

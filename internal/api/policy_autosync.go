@@ -64,7 +64,8 @@ func fingerprintMembers(members map[string][]string) string {
 // 链式名单本来就在每次发布时按当时的真实探测结果重建，不需要靠指纹驱动。
 func (s *APIServer) collectPolicyMembers() map[string][]string {
 	members := map[string][]string{}
-	if s.orchestrator == nil {
+	orch := s.getOrchestrator()
+	if orch == nil {
 		return members
 	}
 	for _, profile := range []string{"ashan", "q", "business"} {
@@ -77,7 +78,7 @@ func (s *APIServer) collectPolicyMembers() map[string][]string {
 				continue
 			}
 			names := make([]string, 0, 8)
-			for _, a := range s.orchestrator.EvaluateGroupAtoms(g.Filter) {
+			for _, a := range orch.EvaluateGroupAtoms(g.Filter) {
 				if strings.TrimSpace(a.Name) == "" || a.Kind == "chain" {
 					continue
 				}
@@ -167,7 +168,7 @@ const minStableFor = 120 * time.Second
 
 // checkPolicyDrift 计算当前指纹；只有「与已发布不同、且连续稳定 minStableFor、且无在途作业」才入队。
 func (s *APIServer) checkPolicyDrift(reason string) {
-	if s.policyPublisher == nil || s.orchestrator == nil {
+	if s.policyPublisher == nil || s.getOrchestrator() == nil {
 		return
 	}
 	if s.policyStop != nil {

@@ -150,9 +150,9 @@ func TestMatchMemberName_UnicodePrefixAndChineseTransit(t *testing.T) {
 			expected: true,
 		},
 		{
-			name:     "Chinese West US transit name with ACCK alias",
-			raw:      "链式|美西 ACCK 洛杉矶 4837 — VLESS Reality ➔ LZ-US-Pavlov-家宽01",
-			alias:    "ACCK-美宽-Pavlov",
+			name:     "Chinese West US transit name with LAX alias",
+			raw:      "链式|美西洛杉矶 4837 — VLESS Reality ➔ LZ-US-Pavlov-家宽01",
+			alias:    "LAX-美宽-Pavlov",
 			expected: true,
 		},
 		{
@@ -162,8 +162,8 @@ func TestMatchMemberName_UnicodePrefixAndChineseTransit(t *testing.T) {
 			expected: true,
 		},
 		{
-			name:     "Compact chain alias vs ACCK-SB Taiwan chain",
-			raw:      "链式|JP--ACCK-SB ➔ LZ-TW-HiNet-家宽",
+			name:     "Compact chain alias vs SB Taiwan chain",
+			raw:      "链式|JP-SoftBank ➔ LZ-TW-HiNet-家宽",
 			alias:    "SB-台宽-HiNet",
 			expected: true,
 		},
@@ -868,5 +868,35 @@ func TestCompileScript_GlobalGroupIncludesSelfGroupsAtEnd(t *testing.T) {
 	}
 	if !seenSelf {
 		t.Fatalf("expected self groups in GLOBAL.proxies, got %v", globalProxies)
+	}
+}
+
+func TestCompileScript_BusinessExcludesAirportAtoms(t *testing.T) {
+	groups := []model.CustomGroupDef{
+		{
+			Name:        "self-jp",
+			DisplayName: "自建-日本",
+			Type:        "select",
+			Order:       1,
+			Enabled:     true,
+			Filter: model.GroupFilter{
+				Mode:    "manual",
+				NodeIDs: []string{"jp-self-1", "airport-jp-1"},
+			},
+		},
+	}
+	atoms := []model.AtomNode{
+		{ID: "jp-self-1", Name: "JP-Self-Transit", Country: "JP", Kind: "transit", IsSelf: true, Online: true},
+		{ID: "airport-jp-1", Name: "Airport-JP-01", Country: "JP", Kind: "airport", IsSelf: false, Online: true},
+	}
+	script, err := CompileScript(groups, atoms, "business")
+	if err != nil {
+		t.Fatalf("CompileScript business failed: %v", err)
+	}
+	if !strings.Contains(script, "JP-Self-Transit") {
+		t.Fatalf("expected self transit node in business script, got:\n%s", script)
+	}
+	if strings.Contains(script, "Airport-JP-01") {
+		t.Fatalf("expected airport node excluded from business script, got:\n%s", script)
 	}
 }

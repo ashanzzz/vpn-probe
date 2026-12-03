@@ -266,7 +266,7 @@ func matchChainAlias(full string, alias string) bool {
 				prefixLower := strings.ToLower(prefix)
 				suffixLower := strings.ToLower(suffix)
 				if (strings.HasPrefix(aliasLower, prefixLower) || strings.Contains(aliasLower, prefixLower) ||
-					(prefixLower == "lax-" && (strings.Contains(aliasLower, "4837") || strings.Contains(aliasLower, "acck")))) &&
+					(prefixLower == "lax-" && strings.Contains(aliasLower, "4837"))) &&
 					strings.Contains(aliasLower, suffixLower) {
 					return true
 				}

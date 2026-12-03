@@ -140,7 +140,7 @@ export interface NodeProbeResult {
   original_url: string;
   is_self?: boolean;
   node_type?: NodeType;
-  host_id?: string; // e.g. "US-LAX-ACCK-4837", "JP-Tokyo-IIJ", "JP-Tokyo-Softbank"
+  host_id?: string; // e.g. "US-LAX-4837", "JP-Tokyo-IIJ", "JP-Tokyo-Softbank"
   is_rescue?: boolean;
   rescue_status?: 'standby' | 'active'; // CF救活待命热备 vs 阻断激活接管
   chain_info?: ChainInfo;
@@ -260,7 +260,7 @@ export interface MonitoredNodeState {
 
 export type MonitorStatusMap = Record<string, MonitoredNodeState>;
 
-// 线路机主机聚合组模型 (美西4837 / 东京IIJ / 东京软银)
+// 线路机主机聚合组模型
 export interface TransitHostGroup {
   host_id: string;
   host_name: string;
@@ -272,15 +272,17 @@ export interface TransitHostGroup {
   primary_reality: NodeProbeResult; // 仅采用 VLESS Reality (淘汰 SS2022)
   rescue_cf_ws?: NodeProbeResult;   // CF-WS 443 应急救活节点
   is_rescue_active: boolean;        // 直连阻断时自动点亮为 true
+  blocked_node_name?: string;       // 若同主机任一直连线遭端口阻断，记录其节点名
   lines?: Array<{
     name: string;
     vps_id?: string;
     port?: number;
     // 同主机多实例必须逐条带自己的状态：只展示主力线路 RTT 会让另一台实例的
-    // 掉线变成静默漏报（例如懒猫 HKG #10919 单独断开时页面上毫无提示）。
+    // 掉线变成静默漏报。
     online?: boolean;
     latency_ms?: number | null;
     status_text?: string;
+    node?: NodeProbeResult;
   }>; // 同主机多实例：实例ID + 公网端口 + 逐条状态
   line_count?: number;
 }
@@ -328,6 +330,7 @@ export interface SubStoreConfig {
 }
 
 export interface SubStoreModeInfo {
+  enabled?: boolean;
   current_mode: SubStoreMode;
   allowed_modes: SubStoreMode[];
   subscriptions: string[];
@@ -353,7 +356,6 @@ export interface SubStoreScriptInfo {
 export interface SubStoreManifest {
   status?: string;
   substore_url: string;
-  share_token?: string;
   domains?: string[];
   share_links: any[];
   scripts: Record<string, any> | SubStoreScriptInfo[];
@@ -526,6 +528,7 @@ export interface SnapshotMetaInfo {
 
 export interface SnapshotStatusResponse {
   status: string;
+  substore_enabled?: boolean;
   count: number;
   storage_dir: string;
   snapshots: Record<string, SnapshotMetaInfo>;

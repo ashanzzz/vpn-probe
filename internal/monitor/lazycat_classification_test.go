@@ -41,8 +41,8 @@ func TestScheduler_ReloadMonitoredNodes(t *testing.T) {
 
 	sch.mu.RLock()
 	st, ok := sch.nodeStates["HK-HKG3-NAT"]
-	cfgCount := len(sch.cfg.Monitor.Nodes)
 	sch.mu.RUnlock()
+	cfgCount := len(sch.getConfig().Monitor.Nodes)
 
 	if !ok || st == nil || st.LastResult == nil {
 		t.Fatalf("expected HK-HKG3-NAT state created after ReloadMonitoredNodes")

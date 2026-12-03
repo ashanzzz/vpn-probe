@@ -258,7 +258,7 @@ func (c *Client) DeleteExternalSource(ctx context.Context, name string, purgeRem
 		if err := c.DeleteItem(ctx, "subs", name); err != nil {
 			logger.Warnf("[SUBSTORE] Purge remote sub '%s' from SubStore failed: %v", name, err)
 		} else {
-			logger.Sync("[SUBSTORE] ✅ Purged remote sub '%s' from SubStore successfully", name)
+			logger.Sync("[SUBSTORE] Purged remote sub '%s' from SubStore successfully", name)
 		}
 	}
 

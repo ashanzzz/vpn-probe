@@ -272,3 +272,37 @@ func TestBuildTopologyOverview_TransitIsolationAndMultiRegionNAT(t *testing.T) {
 		t.Errorf("expected 2 landings (transit nodes must NOT leak into Landings), got %d", len(overview.Landings))
 	}
 }
+
+func TestBuildTopologyOverview_ProtocolFallbackFromURL(t *testing.T) {
+	results := []*model.NodeProbeResult{
+		{
+			Name:        "US-LAX-Transit",
+			OriginalURL: "vless://u@198.51.100.10:443#US-LAX-Transit",
+			NodeType:    "transit",
+			Online:      true,
+			LatencyMs:   30,
+		},
+		{
+			Name:        "US-Resi-01",
+			OriginalURL: "socks5://u:p@203.0.113.50:10080#US-Resi-01",
+			NodeType:    "residential",
+			Online:      true,
+			LatencyMs:   150,
+			ExitIP:      "203.0.113.50",
+			ExitCountry: "US",
+		},
+	}
+
+	overview := BuildTopologyOverview(results)
+	if len(overview.NATRelays) != 1 || len(overview.NATRelays[0].Ports) != 1 {
+		t.Fatalf("unexpected NATRelays: %+v", overview.NATRelays)
+	}
+	if got := overview.NATRelays[0].Ports[0].TargetProto; got != "socks5" {
+		t.Fatalf("TargetProto = %q, want socks5", got)
+	}
+	for _, edge := range overview.Links {
+		if edge.Proto == "" {
+			t.Fatalf("edge %s has empty Proto", edge.ID)
+		}
+	}
+}

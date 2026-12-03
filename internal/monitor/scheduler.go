@@ -40,6 +40,7 @@ func (ns *NodeState) Clone() *NodeState {
 }
 
 type Scheduler struct {
+	cfgMu                 sync.RWMutex
 	cfg                   *config.Config
 	engine                *probe.Engine
 	store                 *store.Store
@@ -65,6 +66,53 @@ type Scheduler struct {
 	residentialNodes      []config.MonitoredNode
 	residentialSyncStatus ResidentialSyncStatus
 	cancel                context.CancelFunc
+}
+
+func (s *Scheduler) getConfig() *config.Config {
+	if s == nil {
+		return nil
+	}
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg.Clone()
+}
+
+func (s *Scheduler) isSubStoreEnabled() bool {
+	if s == nil {
+		return false
+	}
+	if s.substoreClient != nil {
+		if scCfg := s.substoreClient.GetConfig(); scCfg != nil {
+			return scCfg.Enabled
+		}
+	}
+	cfg := s.getConfig()
+	return cfg != nil && cfg.SubStore.Enabled
+}
+
+// SetSubStoreConfig 同步热更新后的 SubStore 配置至调度器快照。
+func (s *Scheduler) SetSubStoreConfig(subCfg config.SubStoreConfig) {
+	if s == nil {
+		return
+	}
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	if s.cfg == nil {
+		s.cfg = &config.Config{}
+	}
+	s.cfg.SubStore = subCfg
+}
+
+// ReloadConfig 在 /api/config/reload 后原子替换调度器配置快照并热同步节点列表。
+func (s *Scheduler) ReloadConfig(newCfg *config.Config) {
+	if s == nil || newCfg == nil {
+		return
+	}
+	cloned := newCfg.Clone()
+	s.cfgMu.Lock()
+	s.cfg = cloned
+	s.cfgMu.Unlock()
+	s.ReloadMonitoredNodes(cloned.Monitor.Nodes)
 }
 
 func (s *Scheduler) SetVPSManager(m *vpsmgr.Manager) {
@@ -502,8 +550,8 @@ func (s *Scheduler) findStateByQueryDetailedLocked(target string) (string, *Node
 }
 
 func (s *Scheduler) residentialCachePath() string {
-	if s != nil && s.cfg != nil && strings.TrimSpace(s.cfg.Monitor.ResidentialSource.CachePath) != "" {
-		return strings.TrimSpace(s.cfg.Monitor.ResidentialSource.CachePath)
+	if cfg := s.getConfig(); cfg != nil && strings.TrimSpace(cfg.Monitor.ResidentialSource.CachePath) != "" {
+		return strings.TrimSpace(cfg.Monitor.ResidentialSource.CachePath)
 	}
 	if p := strings.TrimSpace(os.Getenv("VPN_PROBE_RESIDENTIAL_CACHE")); p != "" {
 		return p
@@ -558,7 +606,8 @@ func (s *Scheduler) GetMonitoredNodeURL(target string) (string, bool) {
 }
 
 func (s *Scheduler) Start(ctx context.Context) {
-	if !s.cfg.Monitor.Enabled {
+	cfg := s.getConfig()
+	if cfg == nil || !cfg.Monitor.Enabled {
 		logger.Infof("Monitor scheduler is disabled in config")
 		return
 	}
@@ -567,7 +616,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	s.cancel = cancel
 
 	// 启动时自动对 SubStore 拓扑进行基线健康审计
-	if s.substoreClient != nil && s.cfg.SubStore.Enabled {
+	if s.substoreClient != nil && s.isSubStoreEnabled() {
 		go func() {
 			select {
 			case <-time.After(3 * time.Second):
@@ -578,37 +627,38 @@ func (s *Scheduler) Start(ctx context.Context) {
 			if err != nil {
 				logger.Warnf("[SUBSTORE] Initial topology audit warning: %v", err)
 			} else if !audit.Healthy {
-				logger.Warnf("[SUBSTORE] ⚠️ Topology discrepancies detected in SubStore (%d issues found). Use POST /api/substore/reconcile to auto-heal.", len(audit.Discrepancies))
+				logger.Warnf("[SUBSTORE] Topology discrepancies detected in SubStore (%d issues found). Use POST /api/substore/reconcile to auto-heal.", len(audit.Discrepancies))
 				for _, d := range audit.Discrepancies {
 					logger.Warnf("[SUBSTORE]   - %s", d)
 				}
 			} else {
-				logger.Sync("[SUBSTORE] ✅ SubStore topology is healthy and verified.")
+				logger.Sync("[SUBSTORE] SubStore topology is healthy and verified.")
 			}
 		}()
 	}
 
-	healthDur, _ := time.ParseDuration(s.cfg.Monitor.HealthCheckInterval)
+	healthDur, _ := time.ParseDuration(cfg.Monitor.HealthCheckInterval)
 	if healthDur <= 0 {
 		healthDur = 2 * time.Minute
 	}
 
-	gfwDur, _ := time.ParseDuration(s.cfg.Monitor.GFWCheckInterval)
+	gfwDur, _ := time.ParseDuration(cfg.Monitor.GFWCheckInterval)
 	if gfwDur <= 0 {
 		gfwDur = 15 * time.Minute
 	}
 
-	splitDur, _ := time.ParseDuration(s.cfg.Monitor.SplitCheckInterval)
+	splitDur, _ := time.ParseDuration(cfg.Monitor.SplitCheckInterval)
 	if splitDur <= 0 {
 		splitDur = 30 * time.Minute
 	}
 
-	logger.Infof("Monitor Scheduler started: %d nodes monitored", len(s.cfg.Monitor.Nodes))
+	logger.Infof("Monitor Scheduler started: %d nodes monitored", len(cfg.Monitor.Nodes))
 	logger.Infof("Intervals: Health/Latency=%s | GFW/送中=随健康巡检每轮执行 (gfw_check_interval=%s 仅保留兼容，不单独定时) | Split/分流=%s", healthDur, gfwDur, splitDur)
 
 	// 启动后立即拉取一次动态家宽源（若启用），再跑第一轮巡检
 	go func() {
-		if s.cfg.Monitor.ResidentialSource.Enabled && strings.TrimSpace(s.cfg.Monitor.ResidentialSource.URL) != "" {
+		curCfg := s.getConfig()
+		if curCfg != nil && curCfg.Monitor.ResidentialSource.Enabled && strings.TrimSpace(curCfg.Monitor.ResidentialSource.URL) != "" {
 			initCtx, cancel := context.WithTimeout(runCtx, 20*time.Second)
 			_, _ = s.RefreshResidentialNodes(initCtx)
 			cancel()
@@ -617,8 +667,8 @@ func (s *Scheduler) Start(ctx context.Context) {
 	}()
 
 	// 定时器 5: 周期性从 personal-vps-monitor 拉取懒猫云动态家宽出口订阅 (变更后原子更新缓存并触发巡检，失败则保留本地缓存)
-	if s.cfg.Monitor.ResidentialSource.Enabled && strings.TrimSpace(s.cfg.Monitor.ResidentialSource.URL) != "" {
-		resiDur, _ := time.ParseDuration(s.cfg.Monitor.ResidentialSource.RefreshInterval)
+	if cfg.Monitor.ResidentialSource.Enabled && strings.TrimSpace(cfg.Monitor.ResidentialSource.URL) != "" {
+		resiDur, _ := time.ParseDuration(cfg.Monitor.ResidentialSource.RefreshInterval)
 		if resiDur <= 0 {
 			resiDur = 5 * time.Minute
 		}
@@ -682,7 +732,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				if s.substoreClient != nil && s.cfg.SubStore.Enabled {
+				if s.substoreClient != nil && s.isSubStoreEnabled() {
 					logger.Sync("[SCHEDULE] Triggering 15-min periodic SubStore topology reconcile & node refresh...")
 					_, _ = s.substoreClient.ReconcileTopology(runCtx)
 					_ = s.RefreshNodesFromSubStore(runCtx)
@@ -736,7 +786,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	}()
 
 	// 启动 3 秒后尝试从 SubStore 动态扩展节点列表
-	if s.substoreClient != nil && s.cfg.SubStore.Enabled {
+	if s.substoreClient != nil && s.isSubStoreEnabled() {
 		go func() {
 			select {
 			case <-time.After(3 * time.Second):
@@ -752,7 +802,8 @@ func (s *Scheduler) Start(ctx context.Context) {
 // compares against the cached list, atomically updates residential_nodes.json & nodeStates on change,
 // skips when unchanged, and preserves local cache on upstream failure.
 func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
-	if s == nil || s.cfg == nil || !s.cfg.Monitor.ResidentialSource.Enabled || strings.TrimSpace(s.cfg.Monitor.ResidentialSource.URL) == "" {
+	cfg := s.getConfig()
+	if cfg == nil || !cfg.Monitor.ResidentialSource.Enabled || strings.TrimSpace(cfg.Monitor.ResidentialSource.URL) == "" {
 		return false, nil
 	}
 
@@ -760,7 +811,7 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 	defer s.residentialMu.Unlock()
 
 	cachePath := s.residentialCachePath()
-	fetched, err := FetchResidentialNodes(ctx, s.cfg.Monitor.ResidentialSource)
+	fetched, err := FetchResidentialNodes(ctx, cfg.Monitor.ResidentialSource)
 	now := time.Now()
 	if err != nil {
 		s.mu.Lock()
@@ -770,7 +821,7 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 		s.residentialSyncStatus.NodeCount = len(s.residentialNodes)
 		cachedCount := len(s.residentialNodes)
 		s.mu.Unlock()
-		logger.Warnf("[RESIDENTIAL-SYNC] ⚠️ Pull failed (%v); preserving local cache (%d nodes at %s)", err, cachedCount, cachePath)
+		logger.Warnf("[RESIDENTIAL-SYNC] Pull failed (%v); preserving local cache (%d nodes at %s)", err, cachedCount, cachePath)
 		return false, err
 	}
 
@@ -803,7 +854,7 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 	}
 
 	if err := saveResidentialCacheAtomic(cachePath, fetched); err != nil {
-		logger.Warnf("[RESIDENTIAL-SYNC] ⚠️ Failed to write atomic cache %s: %v", cachePath, err)
+		logger.Warnf("[RESIDENTIAL-SYNC] Failed to write atomic cache %s: %v", cachePath, err)
 	}
 
 	s.mu.Lock()
@@ -815,14 +866,14 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 			prevResiKeys[key] = true
 		}
 	}
-	staticResiKeys := make(map[string]bool, len(s.cfg.Monitor.ResidentialNodes))
-	for _, r := range s.cfg.Monitor.ResidentialNodes {
+	staticResiKeys := make(map[string]bool, len(cfg.Monitor.ResidentialNodes))
+	for _, r := range cfg.Monitor.ResidentialNodes {
 		if key, _ := s.findMatchingStateLocked(r); key != "" {
 			staticResiKeys[key] = true
 		}
 	}
-	staticTransitKeys := make(map[string]bool, len(s.cfg.Monitor.Nodes))
-	for _, n := range s.cfg.Monitor.Nodes {
+	staticTransitKeys := make(map[string]bool, len(cfg.Monitor.Nodes))
+	for _, n := range cfg.Monitor.Nodes {
 		if key, _ := s.findMatchingStateLocked(n); key != "" {
 			staticTransitKeys[key] = true
 		}
@@ -917,24 +968,28 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 
 	s.residentialNodes = append([]config.MonitoredNode(nil), fetched...)
 	s.residentialSyncStatus.Enabled = true
-	s.residentialSyncStatus.SourceURL = s.cfg.Monitor.ResidentialSource.URL
+	s.residentialSyncStatus.SourceURL = cfg.Monitor.ResidentialSource.URL
 	s.residentialSyncStatus.CachePath = cachePath
-	s.residentialSyncStatus.RefreshInterval = s.cfg.Monitor.ResidentialSource.RefreshInterval
-	s.residentialSyncStatus.NodeCount = len(fetched)
+	s.residentialSyncStatus.RefreshInterval = cfg.Monitor.ResidentialSource.RefreshInterval
 	s.residentialSyncStatus.UsingCacheFallback = false
+	s.residentialSyncStatus.NodeCount = len(fetched)
 	s.residentialSyncStatus.LastSyncAt = now
 	s.residentialSyncStatus.LastSuccessAt = now
 	s.residentialSyncStatus.LastChangedAt = now
 	s.residentialSyncStatus.LastError = ""
 
-	logger.Sync("[RESIDENTIAL-SYNC] ✅ Atomically updated %d dynamic residential nodes (pruned=%d, cache=%s)", len(fetched), pruned, cachePath)
+	logger.Sync("[RESIDENTIAL-SYNC] Atomically updated %d dynamic residential nodes (pruned=%d, cache=%s)", len(fetched), pruned, cachePath)
 	return true, nil
 }
 
 // RefreshNodesFromSubStore 从 SubStore 动态同步待监控的自建节点 (核心原则：外部连接绝不检测，仅检测自有服务)
 func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
-	if s.substoreClient == nil || !s.cfg.SubStore.Enabled {
+	if s.substoreClient == nil || !s.isSubStoreEnabled() {
 		return nil
+	}
+	cfg := s.getConfig()
+	if cfg == nil {
+		cfg = &config.Config{}
 	}
 
 	subs, err := s.substoreClient.GetSubscriptions(ctx)
@@ -1048,7 +1103,7 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 
 	dynamicResiByName := make(map[string]bool, len(s.residentialNodes))
 	dynamicResiByEndpoint := make(map[string]bool, len(s.residentialNodes))
-	if s.cfg.Monitor.ResidentialSource.Enabled {
+	if cfg.Monitor.ResidentialSource.Enabled {
 		for _, r := range s.residentialNodes {
 			if r.Name != "" {
 				dynamicResiByName[r.Name] = true
@@ -1063,7 +1118,7 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 	for _, n := range dynamicNodes {
 		n.Name = resolveNodeDisplayName(n)
 		ep := getEndpoint(n.URL)
-		if s.cfg.Monitor.ResidentialSource.Enabled && (dynamicResiByName[n.Name] || dynamicResiByEndpoint[ep]) {
+		if cfg.Monitor.ResidentialSource.Enabled && (dynamicResiByName[n.Name] || dynamicResiByEndpoint[ep]) {
 			// 动态家宽源启用时，以 personal-vps-monitor 同步结果为准，不被 SubStore 旧副本覆盖
 			continue
 		}
@@ -1121,7 +1176,7 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 	}
 
 	// 静态配置文件中显式标记为 is_self 的也保留 (含线路机与家宽机)
-	for _, n := range s.cfg.Monitor.Nodes {
+	for _, n := range cfg.Monitor.Nodes {
 		if n.IsSelf {
 			if key, _ := s.findMatchingStateLocked(n); key != "" {
 				validSelfSet[key] = true
@@ -1130,7 +1185,7 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 			}
 		}
 	}
-	for _, n := range s.cfg.Monitor.ResidentialNodes {
+	for _, n := range cfg.Monitor.ResidentialNodes {
 		if n.IsSelf {
 			if key, _ := s.findMatchingStateLocked(n); key != "" {
 				validSelfSet[key] = true
@@ -1162,7 +1217,7 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 		logger.Infof("[MONITOR] Pruned %d external/non-self nodes from monitor. Only self-hosted nodes remain.", removedCount)
 	}
 
-	logger.Sync("[MONITOR] ✅ Dynamically synchronized %d self-hosted monitor nodes (total monitored: %d)", len(dynamicNodes), len(s.nodeStates))
+	logger.Sync("[MONITOR] Dynamically synchronized %d self-hosted monitor nodes (total monitored: %d)", len(dynamicNodes), len(s.nodeStates))
 	return nil
 }
 
@@ -1207,12 +1262,17 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 		return nil
 	}
 
+	cfg := s.getConfig()
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+
 	req := &model.BatchProbeRequest{
 		Links:              links,
 		IsSelf:             true,
-		SyncSubStore:       s.cfg.Monitor.AutoSyncSubStore,
+		SyncSubStore:       cfg.Monitor.AutoSyncSubStore,
 		CheckDetailedSplit: checkSplit,
-		TimeoutSeconds:     s.cfg.Probe.DefaultTimeout,
+		TimeoutSeconds:     cfg.Probe.DefaultTimeout,
 	}
 
 	resp := s.engine.ProbeBatch(ctx, req)
@@ -1374,7 +1434,7 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 	}
 
 	// 5. 三层独立订阅与总集合原子推送至 Sub-Store (带开关控制与引擎故障熔断保护)
-	if s.substoreClient != nil && s.cfg.SubStore.Enabled && s.cfg.Monitor.AutoSyncSubStore {
+	if s.substoreClient != nil && s.isSubStoreEnabled() && cfg.Monitor.AutoSyncSubStore {
 		if !engineHealthy {
 			ratio := float64(resp.EngineErrors) / float64(total)
 			logger.Event(logger.LevelWarn, "substore", "sync_skipped",
@@ -1641,7 +1701,7 @@ func (s *Scheduler) RunSpeedTestAll(ctx context.Context, isStream bool, duration
 	uniqueResis := deduplicateNodeResults(allResis)
 	chains := s.healer.BuildSmartChains(ranked, uniqueResis)
 
-	if s.substoreClient != nil && s.cfg.SubStore.Enabled {
+	if s.substoreClient != nil && s.isSubStoreEnabled() {
 		fullMeshChains := s.healer.BuildFullMeshRegionalChains(ranked, uniqueResis)
 		if len(fullMeshChains) == 0 {
 			fullMeshChains = chains
@@ -1670,7 +1730,7 @@ func (s *Scheduler) RunSpeedTestAll(ctx context.Context, isStream bool, duration
 
 // SyncThreeTierNow 已废弃旧三层架构，自动平滑重定向至方案B五维策略组全量同步 (防旧订阅死灰复燃)
 func (s *Scheduler) SyncThreeTierNow(ctx context.Context) error {
-	logger.Sync("[SCHEDULER] 🔄 SyncThreeTierNow invoked; redirecting to SyncFiveGroupsNow to ensure Plan B 5-group integrity")
+	logger.Sync("[SCHEDULER] SyncThreeTierNow invoked; redirecting to SyncFiveGroupsNow to ensure Plan B 5-group integrity")
 	return s.SyncFiveGroupsNow(ctx)
 }
 
@@ -1679,7 +1739,7 @@ func (s *Scheduler) SyncFiveGroupsNow(ctx context.Context) error {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 
-	if s.substoreClient == nil || !s.cfg.SubStore.Enabled {
+	if s.substoreClient == nil || !s.isSubStoreEnabled() {
 		return fmt.Errorf("substore integration is not enabled")
 	}
 
@@ -1822,16 +1882,16 @@ func filterActiveTransitNodes(transits []*model.NodeProbeResult) []string {
 		if hasDirectOnline {
 			// 主力直连节点健康！CF 救活节点保持在待命池 (Standby)，从活跃推送订阅中剔除
 			for _, r := range grp.RescueNodes {
-				logger.Sync("[RESCUE-STANDBY] 🛡️ VPS主机 [%s] 主力直连节点健康在线，CF救活应急节点 [%s] 保持待命 (已从活跃订阅隐藏)", gid, r.Name)
+				logger.Sync("[RESCUE-STANDBY] VPS主机 [%s] 主力直连节点健康在线，CF救活应急节点 [%s] 保持待命 (已从活跃订阅隐藏)", gid, r.Name)
 			}
 		} else {
-			// 🚨 主力直连节点全部离线/被墙！自动激活/提升 CF 救活节点塞入订阅
+			// 主力直连节点全部离线/被墙！自动激活/提升 CF 救活节点塞入订阅
 			promoted := 0
 			for _, r := range grp.RescueNodes {
 				if r.Online {
 					activeTransitLinks = append(activeTransitLinks, r.OriginalURL)
 					promoted++
-					logger.Sync("[RESCUE-ACTIVE] 🚨 VPS主机 [%s] 直连全部离线！自动激活并提升 CF救活应急节点 [%s] 进入活跃订阅！", gid, r.Name)
+					logger.Sync("[RESCUE-ACTIVE] VPS主机 [%s] 直连全部离线！自动激活并提升 CF救活应急节点 [%s] 进入活跃订阅！", gid, r.Name)
 				}
 			}
 			if promoted == 0 {
@@ -1849,9 +1909,9 @@ func filterActiveTransitNodes(transits []*model.NodeProbeResult) []string {
 				}
 
 				if len(grp.RescueNodes) == 0 {
-					logger.Warnf("[TRANSIT-OFFLINE] ⚠️ VPS主机 [%s] 主力直连节点离线且未配置CF救活备用节点！", gid)
+					logger.Warnf("[TRANSIT-OFFLINE] VPS主机 [%s] 主力直连节点离线且未配置CF救活备用节点！", gid)
 				} else {
-					logger.Warnf("[RESCUE-FAILED] ⚠️ VPS主机 [%s] 直连与CF救活节点均不可用！", gid)
+					logger.Warnf("[RESCUE-FAILED] VPS主机 [%s] 直连与CF救活节点均不可用！", gid)
 				}
 			}
 		}
@@ -2157,14 +2217,19 @@ func (s *Scheduler) probeChains(ctx context.Context, chainLinks []string, transi
 	if s.engine == nil || len(chainLinks) == 0 {
 		return nil
 	}
-	concurrency := s.cfg.Probe.MaxConcurrency
+	cfg := s.getConfig()
+	concurrency := 0
+	timeoutSec := 0
+	if cfg != nil {
+		concurrency = cfg.Probe.MaxConcurrency
+		timeoutSec = cfg.Probe.DefaultTimeout
+	}
 	if concurrency <= 0 {
 		concurrency = 6
 	}
 	if concurrency > 10 {
 		concurrency = 10
 	}
-	timeoutSec := s.cfg.Probe.DefaultTimeout
 	if timeoutSec <= 0 {
 		timeoutSec = 8
 	}
@@ -2336,6 +2401,10 @@ func (s *Scheduler) UpsertTransitNode(node config.MonitoredNode) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.cfgMu.Lock()
+	if s.cfg == nil {
+		s.cfg = &config.Config{}
+	}
 	replacedCfg := false
 	for idx, n := range s.cfg.Monitor.Nodes {
 		if monitoredNodeSameIdentity(n, node) {
@@ -2356,6 +2425,7 @@ func (s *Scheduler) UpsertTransitNode(node config.MonitoredNode) {
 	if !replacedCfg {
 		s.cfg.Monitor.Nodes = append(s.cfg.Monitor.Nodes, node)
 	}
+	s.cfgMu.Unlock()
 
 	matchedKey, st := s.findMatchingStateLocked(node)
 	if matchedKey != "" && st != nil {
@@ -2417,14 +2487,18 @@ func (s *Scheduler) UpdateNodeURL(oldURL, newURL string) {
 	_, newPort, _ := parseEndpoint(newURL)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for idx, n := range s.cfg.Monitor.Nodes {
-		if n.URL == oldURL {
-			s.cfg.Monitor.Nodes[idx].URL = newURL
-			if newPort > 0 {
-				s.cfg.Monitor.Nodes[idx].PublicPort = newPort
+	s.cfgMu.Lock()
+	if s.cfg != nil {
+		for idx, n := range s.cfg.Monitor.Nodes {
+			if n.URL == oldURL {
+				s.cfg.Monitor.Nodes[idx].URL = newURL
+				if newPort > 0 {
+					s.cfg.Monitor.Nodes[idx].PublicPort = newPort
+				}
 			}
 		}
 	}
+	s.cfgMu.Unlock()
 	for _, st := range s.nodeStates {
 		if st != nil && st.Config.URL == oldURL {
 			st.Config.URL = newURL
@@ -2443,7 +2517,12 @@ func (s *Scheduler) ReloadMonitoredNodes(nodes []config.MonitoredNode) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.cfgMu.Lock()
+	if s.cfg == nil {
+		s.cfg = &config.Config{}
+	}
 	s.cfg.Monitor.Nodes = append([]config.MonitoredNode(nil), nodes...)
+	s.cfgMu.Unlock()
 	for _, n := range nodes {
 		n.Name = resolveNodeDisplayName(n)
 		matchedKey, st := s.findMatchingStateLocked(n)

@@ -5,11 +5,13 @@
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-03
+
 ### 新增
 
-- **离线率分组规则**：仅自建节点（含线路机）按时间槽计算 30 分钟离线率，严格大于
+- **离线率分组规则**：仅自建节点（含线路机）按时间槽计算 30 分钟离线率（支持 `MinSlots`、`MinCoverage`、自适应缩容与抗抖动分槽），严格大于
   70% 剔除出当前分组（离线视图可见、不发布订阅），恢复需 ≤50% + 连续 2 槽在线 +
-  1 轮观察 + 最短停留；样本不足不动作，探针引擎错误样本不计入、单轮引擎错误
+  1 轮观察 + 最短停留；样本不足保留冷却状态不动作，探针引擎错误样本不计入、单轮引擎错误
   ≥30% 冻结变更。恢复按当时送中结论归组（送中优先）。每次变更写 `group_change_log`。
   配置见 `monitor.offline_rate.*`。
 - **记录与日志接口**：新增延迟序列、单节点探测记录、家宽独立记录（列表/详情）、
@@ -23,29 +25,41 @@
   `node_events`、`offline_rate_state`、`probe_history_hourly` 表；保留期清理
   （原始 30 天 / 测速 90 天 / 流水与小时聚合 180 天）。
 - `AtomNode` 增加 `is_self` 与离线率字段，内外部节点在原子池可区分。
+- **CI 门禁与环境诊断**：`.github/workflows/docker.yml` 增加 `pull_request` 触发、
+  前端 `npm ci && npm run build` 验证与 `go vet ./... && go test -race -count=1 ./...` 门禁；
+  新增 `/api/utils/env` 返回运行时 `singbox_available` 状态；`/api/substore/mode` 返回 `enabled`，
+  `/api/sub/snapshot/status` 返回 `substore_enabled`。
+
+### 变更
+
+- **多 NAT 同宿主节点身份隔离**：以 `vps_id` 或 `(host, port, scheme)` 复合键隔离同 IP 多 NAT 实例；
+  缺失显式标识时仅在同宿主唯一匹配 `private_port` 才映射 `HealPort`，多候选直接阻断并告警。
+- **阿山工业风与契约对齐（P2）**：按统一规范完成全部前端页面、抽屉与顶栏版本元信息收口
+  （移除 `App.css` 冗余样式、统一表单与三吸附表格、支持多线路芯片单条钻取与 IPv6 端口解析、
+  对齐未测/离线/禁用 Sub-Store 态展示及 `singbox_available` 环境状态）。
 
 ### 修复
 
-- **验收契约对齐（前后端）**：延迟序列实现 `scope` 过滤并下发节点身份字段；
-  报告抽屉改用稳定 `node_id` 查询延迟历史（原用探测 UUID 恒为空）；家宽列表/详情
-  补齐前端展示字段与详情 `rule`；离线事件配对输出 `duration_sec`，送中变化拆为
-  `china_exit_changes`；延迟统计补 `max_ms`/`online_rate`；`monitor/status` 的
-  reveal 路径与非 reveal 形状一致并下发 `current_group`；前端登录改走非 reveal
-  接口（read/write token 可登录）；分组变更流水补 `from_group`，前端展示状态迁移。
-- **验收契约对齐（SubStore）**：`/api/sub/:group` 反向订阅排除离线率剔除节点；
-  `SyncGroups` 两个调用方显式传全部已知分类，空组清零真正可达（注意：手动
-  `/api/probe` 勾选同步时未出现分类会被清零，属全量同步语义）。
-- **链假通**：五组发布现在查链两跳实测结果与新鲜度（10 分钟），断链/过期不再发布；
-  发布需整链与两端均未被离线率剔除、两端均未送中。
-- **离线家宽进可用组**：离线家宽不再进入美/日/其他可用组；落地家宽隧道离线/
-  宕机时对应链不发布（直连受阻的链式中继保留）。
-- **送中不确定默认干净**：双路判定均失败时标记不确定，保持上一轮结论并隔离，
-  不再默认不送中污染干净组；不确定节点不加入探针健康池。
-- **旧分组同步空组不清零**：`SyncGroups` 对显式传入的空分组写空清零，避免节点
-  全灭后旧订阅残留。
-- **前端 online 判定**：改用后端 `online` 字段，不再用 `latency_ms > 0` 推断。
-- **`gfw_check_interval` 死配置**：明确送中判定随健康巡检每轮执行，该值仅保留
-  兼容记录，日志与配置注释已修正说明（不单独定时，避免拆探测流水线）。
+- **并发竞态与生命周期**：消除 `api`/`monitor`/`logger` 共享指针数据竞态，补齐 `Shutdown` 与
+  后台协程取消退出；全仓测试包接入 `TestMain` 临时目录与环境变量隔离，零源码树污染。
+- **配置持久化与单文件挂载兼容**：统一通过备份回滚与就地覆写写入配置，解决单文件 bind mount
+  `rename` 报 `EBUSY` 问题；`PUT /api/substore/config` 在只读挂载时自动持久化至 `data/substore_config.json`
+  并在启动时回填，同时阻止提交脱敏占位符（`******`）覆盖真实密钥。
+- **Sub-Store 禁用态与安全加固**：统一使用 `isSubStoreEnabled()` 运行时开关校验，禁用时
+  `/api/substore/{manifest,shares,scripts,sync}`、`/api/sub/snapshot/warmup`、`/api/substore/sync-fivegroups`、
+  `/api/substore/sync-threetier` 与 `/api/orchestration/chains/rebuild` 一致返回 `503 substore_disabled`；
+  SSH 同步默认强制校验证书指纹（`SUBSTORE_SSH_FINGERPRINT`），`UpdateScript` 强制校验脚本名白名单并进行 POSIX 安全转义；
+  `GET /api/orchestration/tabs/:id/preview` 默认脱敏节点凭据并在 `?reveal=true` 校验管理员权限；
+  `GET /api/sub/:group` 增加空 store 保护（`503`）；`business` 轨道编译与发布严格排除外部机场节点；
+  清理非测试源码硬编码服务商名、节点 IP/域名及 `InsecureSkipVerify: true`；修复 `CleanupDeadSocks` 精准匹配 socks 协议；
+  修复 `handleHealPort`、`SetOnNodeAdded` 与 `RunSpeedTestOne` 逻辑边界；补齐 `APIServer`/`Scheduler`/`MCPServer`
+  配置快照与编排器并发加锁保护。
+- **探针引擎与拓扑对齐**：`CheckAbroadViaProxy` 增加应用层真实字节收发校验（含黑洞地址负向单测）；
+  `buildLaunchOutbounds` 拦截 Reality Vision 直挂 VLESS-WS `detour` 并放行 SS-2022，`parseVLESS` 缺失 `fp` 默认设为 `ios`；
+  阻断超期/缺失链实测回退合成在线；移除 `DetectNATRegion` 硬编码 IP 前缀与 `"JP"` 兜底，改为标签与 GeoIP 动态解析；
+  `BuildTopologyOverview` 支持空 `Protocol` 从 URL scheme 兜底提取；`/api/monitor/residential/records` 优先使用 SQLite 最新实测样本并拦截零值时间戳。
+- **验收契约对齐（前后端 & SubStore）**：延迟序列支持 `scope` 与稳定 `node_id`；`/api/sub/:group` 排除离线率剔除节点；
+  `SyncGroups` 显式传全部已知分类实现空组清零；五组发布强制校验链两跳实测新鲜度；送中不确定状态保持上一轮结论并隔离。
 
 ## [1.2.5] - 2026-11-30
 

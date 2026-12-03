@@ -242,12 +242,12 @@ export const FeedbackProvider: React.FC<{
           return (
             <div
               key={t.id}
-              className={`pointer-events-auto border rounded-xl p-3 flex items-start gap-2.5 transition-all ${styleMap[t.level]}`}
+              className={`pointer-events-auto border rounded-md p-3 flex items-start gap-2.5 transition-all ${styleMap[t.level]}`}
             >
               <IconComp className={`w-4 h-4 mt-0.5 shrink-0 ${iconColor}`} />
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                  <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
                     {t.source}
                   </span>
                   <span className="text-xs font-semibold truncate">{t.title}</span>

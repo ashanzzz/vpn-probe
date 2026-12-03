@@ -228,6 +228,10 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 		}
 
 		rawTag := res.Name
+		proto := strings.ToLower(strings.TrimSpace(res.Protocol))
+		if proto == "" && u != nil {
+			proto = strings.ToLower(strings.TrimSpace(u.Scheme))
+		}
 		isChain := res.NodeType == "chain" || strings.Contains(rawTag, "➔") || strings.Contains(rawTag, "链式") || (u != nil && (u.Query().Get("dialerProxy") != "" || u.Query().Get("dialer-proxy") != ""))
 
 		// Stage 2 直连专线线路机：仅注册为 Stage 2，绝不混入 Stage 3 (NAT) 或 Stage 4 (家宽)
@@ -263,6 +267,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 					TargetID:  "transit-" + tName,
 					StageFrom: 1,
 					StageTo:   2,
+					Proto:     proto,
 					LatencyMs: res.LatencyMs,
 					Status:    linkStatus,
 				}
@@ -349,17 +354,22 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 				portItem = &model.TopologyNATPortItem{
 					Port:        serverPort,
 					Region:      portRegion,
-					TargetProto: res.Protocol,
+					TargetProto: proto,
 					TargetNode:  landingTag,
 					Online:      res.Online,
 					LatencyMs:   res.LatencyMs,
 				}
 				natRelay.Ports = append(natRelay.Ports, portItem)
 				summary.TotalPorts++
-			} else if res.Online {
-				portItem.Online = true
-				if portItem.LatencyMs == 0 || (res.LatencyMs > 0 && res.LatencyMs < portItem.LatencyMs) {
-					portItem.LatencyMs = res.LatencyMs
+			} else {
+				if portItem.TargetProto == "" && proto != "" {
+					portItem.TargetProto = proto
+				}
+				if res.Online {
+					portItem.Online = true
+					if portItem.LatencyMs == 0 || (res.LatencyMs > 0 && res.LatencyMs < portItem.LatencyMs) {
+						portItem.LatencyMs = res.LatencyMs
+					}
 				}
 			}
 		}
@@ -432,7 +442,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 
 			// Link: Transit (2) -> NAT (3)
 			t2nID := fmt.Sprintf("link-transit-%s-nat-%s-%d", transitName, natKey, serverPort)
-			edgeProto := res.Protocol
+			edgeProto := proto
 			if edgeProto == "" {
 				edgeProto = "vless"
 			}
@@ -458,7 +468,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 					StageFrom: 1,
 					StageTo:   3,
 					Port:      serverPort,
-					Proto:     res.Protocol,
+					Proto:     proto,
 					LatencyMs: res.LatencyMs,
 					Status:    linkStatus,
 				}
@@ -475,7 +485,7 @@ func BuildTopologyOverview(results []*model.NodeProbeResult) *model.TopologyOver
 				StageFrom: 3,
 				StageTo:   4,
 				Port:      serverPort,
-				Proto:     res.Protocol,
+				Proto:     proto,
 				LatencyMs: res.LatencyMs,
 				Status:    linkStatus,
 			}

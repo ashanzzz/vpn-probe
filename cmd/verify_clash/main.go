@@ -187,7 +187,7 @@ func main() {
 			os.Exit(1)
 		}
 		sourceName = "远程端点: " + u
-		fmt.Printf("🌐 正在从端点拉取渲染后的真实配置: %s%s%s ...\n", Purple, u, Reset)
+		fmt.Printf("正在从端点拉取渲染后的真实配置: %s%s%s ...\n", Purple, u, Reset)
 
 		client := &http.Client{
 			Timeout: 90 * time.Second,
@@ -224,7 +224,7 @@ func main() {
 			os.Exit(1)
 		}
 		yamlContent = data
-		fmt.Printf("✅ 成功拉取配置! 大小: %s%d 字节%s, 耗时: %v\n\n", Green, len(data), Reset, time.Since(start))
+		fmt.Printf("[OK] 成功拉取配置! 大小: %s%d 字节%s, 耗时: %v\n\n", Green, len(data), Reset, time.Since(start))
 	}
 
 	report := &VerifyReport{}
@@ -845,21 +845,21 @@ func extractRuleTarget(rule string) string {
 func printSummary(report *VerifyReport, sourceName string) {
 	fmt.Println()
 	fmt.Printf("%s%s========================= 验收总结与裁决结果 =========================%s\n", Bold, Cyan, Reset)
-	fmt.Printf("🎯 验收数据源: %s\n", sourceName)
-	fmt.Printf("📊 总校验项: %d 项\n", report.TotalChecks)
+	fmt.Printf("验收数据源: %s\n", sourceName)
+	fmt.Printf("总校验项: %d 项\n", report.TotalChecks)
 	fmt.Printf("   - %s通过 (PASSED): %d 项%s\n", Green, report.Passed, Reset)
 	fmt.Printf("   - %s警告 (WARNINGS): %d 项%s\n", Yellow, report.Warnings, Reset)
 	fmt.Printf("   - %s失败 (FAILED): %d 项%s\n", Red, report.Failed, Reset)
 	fmt.Println()
 
 	if report.Failed == 0 {
-		fmt.Printf("%s%s🏆 验收裁决结果: 【100%% 全部通过 - 工业级完美状态】%s\n", Bold, Green, Reset)
-		fmt.Printf("   ✔ 分组体系完美 (上级业务策略组与自定落地组层次分明)\n")
-		fmt.Printf("   ✔ 命名规范严密 (符合自建-***分组命名体系与别名兼容)\n")
-		fmt.Printf("   ✔ Clash代理软件完美解析 (零语法错误/零悬空引用/零循环依赖)\n")
-		fmt.Printf("   ✔ 节点内容绝对纯净 (日区无美区混入、送中彻底物理隔离)\n")
+		fmt.Printf("%s%s[PASS] 验收裁决结果: 【100%% 全部通过 - 工业级完美状态】%s\n", Bold, Green, Reset)
+		fmt.Printf("   - 分组体系完美 (上级业务策略组与自定落地组层次分明)\n")
+		fmt.Printf("   - 命名规范严密 (符合自建-***分组命名体系与别名兼容)\n")
+		fmt.Printf("   - Clash代理软件完美解析 (零语法错误/零悬空引用/零循环依赖)\n")
+		fmt.Printf("   - 节点内容绝对纯净 (日区无美区混入、送中彻底物理隔离)\n")
 	} else {
-		fmt.Printf("%s%s❌ 验收裁决结果: 【未完全通过 - 存在 %d 项不符合标准】%s\n", Bold, Red, report.Failed, Reset)
+		fmt.Printf("%s%s[FAIL] 验收裁决结果: 【未完全通过 - 存在 %d 项不符合标准】%s\n", Bold, Red, report.Failed, Reset)
 		for i, errStr := range report.Errors {
 			fmt.Printf("   %d. %s\n", i+1, errStr)
 		}

@@ -2,6 +2,10 @@ import type { GroupRuleState, OfflineRateRule } from '../../types';
 
 export const DASH = '—';
 
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
 export function fmtNum(v: unknown): string {
   if (typeof v !== 'number' || !Number.isFinite(v)) return DASH;
   return String(v);
@@ -29,22 +33,14 @@ export function fmtRate(v: unknown): string {
 
 export function fmtTime(v: unknown): string {
   if (typeof v !== 'string' || !v) return DASH;
+  if (v.startsWith('0001-')) return DASH;
   const d = new Date(v);
-  if (Number.isNaN(d.getTime())) return v;
-  return d.toLocaleString([], {
-    month: 'numeric',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
+  if (Number.isNaN(d.getTime()) || d.getFullYear() < 1970) return DASH;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 export function fmtTimeFull(v: unknown): string {
-  if (typeof v !== 'string' || !v) return DASH;
-  const d = new Date(v);
-  if (Number.isNaN(d.getTime())) return v;
-  return d.toLocaleString();
+  return fmtTime(v);
 }
 
 export function fmtDuration(sec: unknown): string {
@@ -106,7 +102,6 @@ export function evidenceSummary(evidence: unknown): string {
   if (!evidence || typeof evidence !== 'object') return DASH;
   const e = evidence as Record<string, unknown>;
   const parts: string[] = [];
-  // 后端 evidence 键名（offlinerate_scheduler.go）：offline_rate/slots_valid/slots_offline/...
   if (typeof e.offline_rate === 'number') parts.push(`离线率 ${fmtRate(e.offline_rate)}`);
   else if (typeof e.offline_rate_30m === 'number') parts.push(`离线率 ${fmtRate(e.offline_rate_30m)}`);
   if (typeof e.slots_valid === 'number') parts.push(`样本 ${e.slots_valid}`);
@@ -126,14 +121,64 @@ export function evidenceSummary(evidence: unknown): string {
   return parts.join(' · ');
 }
 
+const REGION_ALIAS_TO_ISO: Record<string, string> = {
+  GLOBAL: 'GL',
+  UNKNOWN: 'GL',
+  US: 'US',
+  USA: 'US',
+  AMERICA: 'US',
+  '美国': 'US',
+  JP: 'JP',
+  JPN: 'JP',
+  JAPAN: 'JP',
+  '日本': 'JP',
+  HK: 'HK',
+  HKG: 'HK',
+  HONGKONG: 'HK',
+  '香港': 'HK',
+  '中国香港': 'HK',
+  SG: 'SG',
+  SGP: 'SG',
+  SINGAPORE: 'SG',
+  '新加坡': 'SG',
+  TW: 'TW',
+  TWN: 'TW',
+  TAIWAN: 'TW',
+  '台湾': 'TW',
+  '中国台湾': 'TW',
+  GB: 'GB',
+  GBR: 'GB',
+  UK: 'GB',
+  '英国': 'GB',
+  DE: 'DE',
+  DEU: 'DE',
+  GERMANY: 'DE',
+  '德国': 'DE',
+  KR: 'KR',
+  KOR: 'KR',
+  KOREA: 'KR',
+  '韩国': 'KR',
+  CA: 'CA',
+  CAN: 'CA',
+  CANADA: 'CA',
+  '加拿大': 'CA',
+  FR: 'FR',
+  FRA: 'FR',
+  NL: 'NL',
+  NLD: 'NL',
+  AU: 'AU',
+  AUS: 'AU',
+};
+
 export function flagOf(country?: string): string {
-  const c = (country || '').toUpperCase();
-  if (c === 'US') return '🇺🇸';
-  if (c === 'JP') return '🇯🇵';
-  if (c === 'HK') return '🇭🇰';
-  if (c === 'SG') return '🇸🇬';
-  if (c === 'TW') return '🇹🇼';
-  if (c === 'CN') return '🇨🇳';
-  if (c === 'KR') return '🇰🇷';
-  return '🌐';
+  const raw = (country || '').trim().toUpperCase();
+  if (!raw) return 'GL';
+  const compact = raw.replace(/[\s_-]+/g, '');
+  if (REGION_ALIAS_TO_ISO[compact]) return REGION_ALIAS_TO_ISO[compact];
+  if (REGION_ALIAS_TO_ISO[raw]) return REGION_ALIAS_TO_ISO[raw];
+  if (/^[A-Z]{2}$/.test(raw)) return raw;
+  const isoMatch = raw.match(/\b([A-Z]{2})\b/);
+  if (isoMatch) return isoMatch[1];
+  const letters = raw.replace(/[^A-Z]/g, '');
+  return letters.length >= 2 ? letters.slice(0, 2) : 'GL';
 }

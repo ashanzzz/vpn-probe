@@ -358,8 +358,8 @@ func (m *Manager) refreshFromVPSHub() {
 			sshUser = "root"
 		}
 
-		// 按 ID 合并：懒猫云多个固定出口实例可共用同一公网 IP（HKG 10919 / 10674 都是
-		// 216.236.60.76），用 IP 当键会把兄弟实例互相覆盖。
+		// 按 ID 合并：多 NAT 固定出口实例可能共用同一个公网 IP，
+		// 用 IP 当键会把兄弟实例互相覆盖。
 		// IP 仅在历史条目（无 ID / 无来源）上兜底，用于把老的 config 条目迁移成 hub 条目。
 		idx := -1
 		if hi.ID != "" {
@@ -434,10 +434,8 @@ func (m *Manager) refreshFromVPSHub() {
 }
 
 // canMergeByIP 允许"同一台机器"的 IP 兜底合并，但只对尚未标记来源的历史/配置实例生效。
-// hub 来源的实例必须严格按 ID 匹配——懒猫云多个固定出口实例会共用同一个公网 IP
-// （HKG 10919 / 10674 都是 216.236.60.76），按 IP 合并会把兄弟实例互相覆盖。
-// hub 来源的实例必须严格按 ID 匹配——懒猫云多个固定出口实例会共用同一个公网 IP，
-// 按 IP 合并会把 HKG 10919 / 10674 互相覆盖。
+// hub 来源的实例必须严格按 ID 匹配——多个固定出口实例可能共用同一个公网 IP，
+// 按 IP 合并会把同宿主的兄弟实例互相覆盖。
 func canMergeByIP(inst *VPSInstance, ip string) bool {
 	if inst == nil || inst.IP == "" || inst.IP != ip {
 		return false
@@ -1636,7 +1634,7 @@ func (m *Manager) PerformSafeUpgrade(ctx context.Context, req *SafeUpgradeReques
 		if !smoke.Success {
 			resp.Success = false
 			if snap != nil {
-				logger.Warnf("[SAFE-UPGRADE] ⚠️ Smoke test failed after upgrade on %s! Initiating automatic rollback to snapshot %s...", inst.IP, snap.FileName)
+				logger.Warnf("[SAFE-UPGRADE] Smoke test failed after upgrade on %s! Initiating automatic rollback to snapshot %s...", inst.IP, snap.FileName)
 				rollbackErr := m.backupMgr.RestoreBackup(inst, softInfo, snap.ID)
 				if rollbackErr != nil {
 					resp.RolledBack = false
@@ -1666,10 +1664,10 @@ func (m *Manager) DailyCheckUpdates(ctx context.Context) []*SoftwareInfo {
 	infos := m.ListVPSInstances(ctx)
 	for _, info := range infos {
 		if info.HasUpdate {
-			logger.Warnf("[VPS-LIFECYCLE] 📢 Update Available on %s (%s): current=%s, latest=%s (released: %s)",
+			logger.Warnf("[VPS-LIFECYCLE] Update Available on %s (%s): current=%s, latest=%s (released: %s)",
 				info.InstanceName, info.IP, info.CurrentVersion, info.LatestVersion, info.ReleaseDate)
 		} else {
-			logger.Infof("[VPS-LIFECYCLE] ✅ %s (%s) is up-to-date: version=%s",
+			logger.Infof("[VPS-LIFECYCLE] %s (%s) is up-to-date: version=%s",
 				info.InstanceName, info.IP, info.CurrentVersion)
 		}
 	}

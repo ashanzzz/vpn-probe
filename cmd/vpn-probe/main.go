@@ -91,9 +91,9 @@ func runServer(args []string) {
 	bin := probe.ResolveSingboxBinary(cfg.Probe.SingboxBin)
 	checkCmd := exec.Command(bin, "version")
 	if out, err := checkCmd.Output(); err != nil {
-		logger.Warnf("⚠️  [ENGINE PRE-CHECK] sing-box binary '%s' execution test failed: %v. Probes will report probe_engine_error until installed.", bin, err)
+		logger.Warnf("[WARN] [ENGINE PRE-CHECK] sing-box binary '%s' execution test failed: %v. Probes will report probe_engine_error until installed.", bin, err)
 	} else {
-		logger.Infof("✅ [ENGINE PRE-CHECK] sing-box binary '%s' verified (%s)", bin, strings.TrimSpace(strings.Split(string(out), "\n")[0]))
+		logger.Infof("[OK] [ENGINE PRE-CHECK] sing-box binary '%s' verified (%s)", bin, strings.TrimSpace(strings.Split(string(out), "\n")[0]))
 	}
 
 	st, err := store.NewStore("./data/vpn-probe.db")

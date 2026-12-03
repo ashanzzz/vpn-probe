@@ -14,7 +14,7 @@ import (
 
 // RateRuleParams 返回下发给前端的离线率规则参数。
 func (s *Scheduler) RateRuleParams() model.OfflineRateRuleParams {
-	return resolveRateParams(s.cfg).toModelParams()
+	return resolveRateParams(s.getConfig()).toModelParams()
 }
 
 // GetRateSnapshot 返回某节点的最近一次离线率快照。
@@ -78,7 +78,7 @@ func (s *Scheduler) currentRemovedSets() (ids, urls, names, chainURLs map[string
 // 持久化状态、写分组变更日志，并刷新内存中的剔除集合。
 // engineHealthy 为假时全局冻结：不推进任何状态机，只沿用已有剔除集合。
 func (s *Scheduler) evaluateOfflineRates(ctx context.Context, runID string, engineHealthy bool) {
-	p := resolveRateParams(s.cfg)
+	p := resolveRateParams(s.getConfig())
 	if !p.Enabled || s.store == nil {
 		return
 	}
@@ -325,7 +325,11 @@ func (s *Scheduler) runRetentionCleanup(ctx context.Context) {
 	if s.store == nil {
 		return
 	}
-	oc := s.cfg.Monitor.OfflineRate
+	cfg := s.getConfig()
+	if cfg == nil {
+		return
+	}
+	oc := cfg.Monitor.OfflineRate
 	parse := func(v string, def time.Duration) time.Duration {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			return d

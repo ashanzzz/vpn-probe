@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"vpn-probe/internal/config"
 	"vpn-probe/internal/model"
 	"vpn-probe/internal/monitor"
 	"vpn-probe/internal/probe"
+	"vpn-probe/internal/store"
 	"vpn-probe/internal/substore"
 	"vpn-probe/internal/vpsmgr"
 )
@@ -29,11 +31,28 @@ func TestPutSubstoreConfig_ReadOnlyYamlFallsBackToJSON(t *testing.T) {
 
 	cfg := &config.Config{
 		Server:   config.ServerConfig{AuthToken: "tok"},
-		SubStore: config.SubStoreConfig{Enabled: false, URL: "http://127.0.0.1:2999"},
+		SubStore: config.SubStoreConfig{Enabled: false, URL: "http://127.0.0.1:2999", Password: "real-secret-password"},
 	}
 	sc := substore.NewClient(&cfg.SubStore)
 	srv := NewAPIServer(cfg, nil, nil, sc, nil, nil, nil)
 	srv.SetConfigPath(cfgPath)
+
+	// 先验证提交脱敏占位符不会覆盖原始密钥
+	maskedReqBody, _ := json.Marshal(map[string]any{
+		"password": "r******d",
+		"token":    "******",
+		"enabled":  false,
+	})
+	mReq := httptest.NewRequest(http.MethodPut, "/api/substore/config", bytes.NewReader(maskedReqBody))
+	mReq.Header.Set("Authorization", "Bearer tok")
+	mReq.Header.Set("Content-Type", "application/json")
+	mResp, mErr := srv.app.Test(mReq, 5000)
+	if mErr != nil || mResp.StatusCode != http.StatusOK {
+		t.Fatalf("masked PUT /api/substore/config failed: %v %v", mResp, mErr)
+	}
+	if sc.GetConfig().Password != "real-secret-password" {
+		t.Fatalf("expected masked placeholder not to clobber real password, got %q", sc.GetConfig().Password)
+	}
 
 	body, _ := json.Marshal(map[string]any{
 		"url":     "http://127.0.0.1:3001/",
@@ -160,5 +179,140 @@ func TestSetVPSManager_PreservesTargetLookupAndUpdatesConfig(t *testing.T) {
 	})
 	if len(updatedNodes) != 2 {
 		t.Fatalf("expected 2 nodes after upsertMonitoredNodeSlice, got %d", len(updatedNodes))
+	}
+}
+
+func TestAuditFixes_NilStoreSubGroupAndSubstoreDisabled503(t *testing.T) {
+	ResetAuthTracker()
+	cfg := &config.Config{
+		Server: config.ServerConfig{
+			AuthToken: "admin-tok",
+			ReadToken: "read-tok",
+		},
+		SubStore: config.SubStoreConfig{
+			Enabled: false,
+		},
+	}
+	sc := substore.NewClient(&cfg.SubStore)
+	sched := monitor.NewScheduler(cfg, nil, nil, sc)
+	srv := NewAPIServer(cfg, nil, nil, sc, nil, sched, nil)
+
+	// 1. store==nil 时 GET /api/sub/:group 返回 503，不 panic
+	subReq := httptest.NewRequest(http.MethodGet, "/api/sub/self-online", nil)
+	subReq.Header.Set("Authorization", "Bearer admin-tok")
+	subResp, err := srv.app.Test(subReq, 5000)
+	if err != nil {
+		t.Fatalf("GET /api/sub/self-online failed: %v", err)
+	}
+	if subResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when store is nil, got %d", subResp.StatusCode)
+	}
+
+	// 2. SubStore disabled 时同步与重建接口统一返回 503 substore_disabled
+	for _, ep := range []string{
+		"/api/substore/sync-fivegroups",
+		"/api/substore/sync-threetier",
+		"/api/orchestration/chains/rebuild",
+	} {
+		req := httptest.NewRequest(http.MethodPost, ep, nil)
+		req.Header.Set("Authorization", "Bearer admin-tok")
+		resp, err := srv.app.Test(req, 5000)
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", ep, err)
+		}
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("POST %s expected 503, got %d", ep, resp.StatusCode)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		if body["error"] != "substore_disabled" {
+			t.Fatalf("POST %s expected error=substore_disabled, got %v", ep, body["error"])
+		}
+	}
+}
+
+func TestAuditFixes_TabPreviewMasksURLAndGuardsReveal(t *testing.T) {
+	ResetAuthTracker()
+	tmpDir := t.TempDir()
+	st, err := store.NewStore(filepath.Join(tmpDir, "tabs.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer st.Close()
+	if err := st.InitTabTables(); err != nil {
+		t.Fatalf("InitTabTables: %v", err)
+	}
+
+	cfg := &config.Config{
+		Server: config.ServerConfig{
+			AuthToken: "admin-tok",
+			ReadToken: "read-tok",
+		},
+	}
+	sched := monitor.NewScheduler(cfg, nil, st, nil)
+	secretUUID := "deadbeef-1111-2222-3333-444455556666"
+	rawURL := "vless://" + secretUUID + "@198.51.100.42:443?pbk=secretpubkey123#JP-Tokyo-IIJ-专线-4837"
+	sched.InjectNodeStateForTest("JP-Tokyo-IIJ-专线-4837", &model.NodeProbeResult{
+		ID:          "node-jp-1",
+		Name:        "JP-Tokyo-IIJ-专线-4837",
+		OriginalURL: rawURL,
+		NodeType:    "transit",
+		IsSelf:      true,
+		Online:      true,
+		ExitCountry: "JP",
+		TestedAt:    time.Now(),
+	})
+
+	srv := NewAPIServer(cfg, nil, st, nil, nil, sched, nil)
+	srv.SetOrchestrator(monitor.NewOrchestrator(sched))
+
+	// 默认脱敏（read token 不允许拿明文凭据）
+	reqMasked := httptest.NewRequest(http.MethodGet, "/api/orchestration/tabs/transit/preview", nil)
+	reqMasked.Header.Set("Authorization", "Bearer read-tok")
+	respMasked, err := srv.app.Test(reqMasked, 5000)
+	if err != nil {
+		t.Fatalf("masked preview request failed: %v", err)
+	}
+	if respMasked.StatusCode != http.StatusOK {
+		t.Fatalf("masked preview expected 200, got %d", respMasked.StatusCode)
+	}
+	var maskedBody struct {
+		MatchedNodes []model.AtomNode `json:"matched_nodes"`
+	}
+	_ = json.NewDecoder(respMasked.Body).Decode(&maskedBody)
+	if len(maskedBody.MatchedNodes) == 0 {
+		t.Fatalf("expected at least 1 matched node in transit tab preview")
+	}
+	if strings.Contains(maskedBody.MatchedNodes[0].URL, secretUUID) || strings.Contains(maskedBody.MatchedNodes[0].URL, "secretpubkey123") {
+		t.Fatalf("expected masked URL without secrets, got %q", maskedBody.MatchedNodes[0].URL)
+	}
+
+	// read token 请求 reveal=true -> 403
+	reqReadReveal := httptest.NewRequest(http.MethodGet, "/api/orchestration/tabs/transit/preview?reveal=true", nil)
+	reqReadReveal.Header.Set("Authorization", "Bearer read-tok")
+	respReadReveal, err := srv.app.Test(reqReadReveal, 5000)
+	if err != nil {
+		t.Fatalf("read reveal request failed: %v", err)
+	}
+	if respReadReveal.StatusCode != http.StatusForbidden {
+		t.Fatalf("read role with reveal=true expected 403, got %d", respReadReveal.StatusCode)
+	}
+
+	// admin token 请求 reveal=true -> 200 且包含原始 URL
+	reqAdminReveal := httptest.NewRequest(http.MethodGet, "/api/orchestration/tabs/transit/preview?reveal=true", nil)
+	reqAdminReveal.Header.Set("Authorization", "Bearer admin-tok")
+	respAdminReveal, err := srv.app.Test(reqAdminReveal, 5000)
+	if err != nil {
+		t.Fatalf("admin reveal request failed: %v", err)
+	}
+	if respAdminReveal.StatusCode != http.StatusOK {
+		t.Fatalf("admin reveal expected 200, got %d", respAdminReveal.StatusCode)
+	}
+	var adminBody struct {
+		MatchedNodes []model.AtomNode `json:"matched_nodes"`
+	}
+	_ = json.NewDecoder(respAdminReveal.Body).Decode(&adminBody)
+	if len(adminBody.MatchedNodes) == 0 || adminBody.MatchedNodes[0].URL != rawURL {
+		t.Fatalf("expected unmasked URL %q for admin reveal, got %+v", rawURL, adminBody.MatchedNodes)
 	}
 }

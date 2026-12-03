@@ -661,5 +661,23 @@ export const api = {
   async getSummary(): Promise<SummaryResponse> {
     return request<SummaryResponse>('/api/summary');
   },
+
+  async downloadSnapshotYaml(name: string): Promise<string> {
+    const token = getStoredToken();
+    const headers = new Headers();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+      headers.set('X-API-Key', token);
+    }
+    const resp = await fetch(`/api/sub/file/${encodeURIComponent(name)}`, { headers });
+    if (resp.status === 401 || resp.status === 403) {
+      throw new Error('AUTH_FAILED: Token 无效或无权限');
+    }
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => '');
+      throw new Error(`HTTP ${resp.status}: ${body || resp.statusText}`);
+    }
+    return await resp.text();
+  },
 };
 

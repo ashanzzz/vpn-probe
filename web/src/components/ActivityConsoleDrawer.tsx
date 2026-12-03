@@ -36,7 +36,7 @@ export const ActivityConsoleDrawer: React.FC = () => {
       const res = await api.getRecentLogs('runtime', 100);
       setBackendLines(res.lines || []);
     } catch {
-      setBackendLines(['[获取后端日志失败，请检查网络连接或 Admin 权限]']);
+      setBackendLines(['[获取后端日志失败，请检查网络连接或鉴权状态]']);
     } finally {
       setLoadingBackend(false);
     }
@@ -51,55 +51,51 @@ export const ActivityConsoleDrawer: React.FC = () => {
   const badgeClass = (lvl: ActivityLevel) => {
     switch (lvl) {
       case 'success':
-        return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
+        return 'ashan-badge badge-official';
       case 'warn':
-        return 'bg-amber-500/20 text-amber-300 border-amber-500/40';
+        return 'ashan-badge badge-draft';
       case 'error':
-        return 'bg-rose-500/20 text-rose-300 border-rose-500/40';
+        return 'ashan-badge badge-danger';
       default:
-        return 'bg-sky-500/20 text-sky-300 border-sky-500/40';
+        return 'ashan-badge badge-pending';
     }
   };
 
   return (
-    <div className="fixed bottom-0 inset-x-0 z-40 bg-slate-950 text-slate-200 border-t border-slate-800 shadow-2xl">
-      {/* Compact Slim Bar (Always Accessible) */}
+    <div className="fixed bottom-0 inset-x-0 z-40 bg-white text-slate-900 border-t border-slate-200 shadow-lg">
+      {/* Compact Slim Bar */}
       <div
         onClick={() => setConsoleOpen((o) => !o)}
-        className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-9 flex items-center justify-between cursor-pointer select-none hover:bg-slate-900/90 transition"
+        className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-9 flex items-center justify-between cursor-pointer select-none hover:bg-slate-50 transition"
       >
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-xs font-mono font-semibold text-slate-100 shrink-0">
-            <Terminal className="w-3.5 h-3.5 text-emerald-400" />
+          <div className="flex items-center gap-1.5 text-xs font-mono font-semibold text-[#0f172a] shrink-0">
+            <Terminal className="w-3.5 h-3.5 text-slate-700" />
             <span>台位操作日志</span>
-            <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400">
+            <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 tabular-nums">
               {logs.length}
             </span>
           </div>
 
           {unreadErrors > 0 && (
-            <span className="px-1.5 py-0.2 rounded bg-rose-600 text-white text-[10px] font-mono font-bold shrink-0 animate-pulse">
+            <span className="ashan-badge badge-danger shrink-0 tabular-nums">
               {unreadErrors} 异常
             </span>
           )}
 
           {latest ? (
             <div className="flex items-center gap-2 min-w-0 text-[11px] font-mono truncate">
-              <span className="text-slate-500 shrink-0">[{latest.timestamp}]</span>
-              <span
-                className={`px-1.5 py-0.2 rounded border text-[10px] uppercase shrink-0 ${badgeClass(
-                  latest.level
-                )}`}
-              >
+              <span className="text-slate-500 shrink-0 tabular-nums">[{latest.timestamp}]</span>
+              <span className={`${badgeClass(latest.level)} shrink-0`}>
                 {latest.source}
               </span>
               <span
                 className={`truncate ${
                   latest.level === 'error'
-                    ? 'text-rose-300'
+                    ? 'text-red-700 font-medium'
                     : latest.level === 'warn'
-                    ? 'text-amber-300'
-                    : 'text-slate-300'
+                    ? 'text-amber-700 font-medium'
+                    : 'text-slate-700'
                 }`}
               >
                 {latest.title}
@@ -108,7 +104,7 @@ export const ActivityConsoleDrawer: React.FC = () => {
             </div>
           ) : (
             <span className="text-[11px] font-mono text-slate-500 truncate">
-              等待操作事件 · 测速/巡检/自愈/发布状态将实时流式记录于此（无阻断弹窗）
+              等待操作事件 · 测速/巡检/自愈/发布状态实时记录
             </span>
           )}
         </div>
@@ -121,56 +117,50 @@ export const ActivityConsoleDrawer: React.FC = () => {
             <button
               type="button"
               onClick={() => navigateTo(latest.action!.tab, latest.action!.focusSection)}
-              className="inline-flex items-center px-2 py-0.5 rounded bg-blue-600/90 hover:bg-blue-500 text-white text-[10px] font-semibold transition"
+              className="ashan-btn ashan-btn-primary h-7 px-2.5 text-[11px]"
             >
               <span>{latest.action.label}</span>
-              <ArrowRight className="w-3 h-3 ml-1" />
+              <ArrowRight className="w-3 h-3" />
             </button>
           )}
           <button
             type="button"
             onClick={() => setConsoleOpen((o) => !o)}
-            className="inline-flex items-center px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono"
+            className="ashan-btn ashan-btn-secondary h-7 px-2.5 text-[11px] font-mono"
           >
             {consoleOpen ? (
               <>
-                收起 <ChevronDown className="w-3.5 h-3.5 ml-1" />
+                <span>收起</span>
+                <ChevronDown className="w-3.5 h-3.5" />
               </>
             ) : (
               <>
-                展开 <ChevronUp className="w-3.5 h-3.5 ml-1" />
+                <span>展开</span>
+                <ChevronUp className="w-3.5 h-3.5" />
               </>
             )}
           </button>
         </div>
       </div>
 
-      {/* Expanded Dark Micro-Terminal Body */}
+      {/* Expanded Industrial Console Drawer */}
       {consoleOpen && (
-        <div className="border-t border-slate-800 bg-slate-950/98">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80">
-            <div className="flex items-center gap-1.5 text-[11px]">
+        <div className="border-t border-slate-200 bg-[#f8fafc]">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white">
+            <div className="ashan-segmented">
               <button
                 type="button"
                 onClick={() => setViewMode('station')}
-                className={`px-2.5 py-1 rounded font-semibold transition ${
-                  viewMode === 'station'
-                    ? 'bg-slate-800 text-white border border-slate-700'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
+                className={`ashan-seg-option ${viewMode === 'station' ? 'is-active' : ''}`}
               >
                 前端台位事件流 ({logs.length})
               </button>
               <button
                 type="button"
                 onClick={() => setViewMode('backend')}
-                className={`px-2.5 py-1 rounded font-semibold transition ${
-                  viewMode === 'backend'
-                    ? 'bg-slate-800 text-white border border-slate-700'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
+                className={`ashan-seg-option ${viewMode === 'backend' ? 'is-active' : ''}`}
               >
-                服务端运行日志 (vpn-probe.log)
+                服务端运行日志
               </button>
             </div>
 
@@ -182,10 +172,10 @@ export const ActivityConsoleDrawer: React.FC = () => {
                       key={lvl}
                       type="button"
                       onClick={() => setLevelFilter(lvl)}
-                      className={`px-2 py-0.5 rounded font-mono uppercase ${
+                      className={`h-7 px-2 rounded-md font-mono uppercase border text-[11px] font-semibold transition ${
                         levelFilter === lvl
-                          ? 'bg-blue-600 text-white'
-                          : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
+                          ? 'bg-[#0f172a] text-white border-[#0f172a]'
+                          : 'bg-white text-slate-600 border-slate-300 hover:text-[#0f172a] hover:bg-slate-50'
                       }`}
                     >
                       {lvl}
@@ -194,10 +184,10 @@ export const ActivityConsoleDrawer: React.FC = () => {
                   <button
                     type="button"
                     onClick={clearLogs}
-                    className="inline-flex items-center px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-rose-300 border border-slate-800 ml-1"
+                    className="ashan-btn ashan-btn-secondary h-7 px-2 text-[11px] ml-1 hover:text-red-700"
                   >
-                    <Trash2 className="w-3 h-3 mr-1" />
-                    清空
+                    <Trash2 className="w-3 h-3" />
+                    <span>清空</span>
                   </button>
                 </>
               ) : (
@@ -205,52 +195,50 @@ export const ActivityConsoleDrawer: React.FC = () => {
                   type="button"
                   onClick={loadBackendLogs}
                   disabled={loadingBackend}
-                  className="inline-flex items-center px-2.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800"
+                  className="ashan-btn ashan-btn-secondary h-7 px-2.5 text-[11px]"
                 >
-                  <RefreshCw className={`w-3 h-3 mr-1 ${loadingBackend ? 'animate-spin' : ''}`} />
-                  刷新后端日志
+                  <RefreshCw className={`w-3 h-3 ${loadingBackend ? 'animate-spin' : ''}`} />
+                  <span>刷新后端日志</span>
                 </button>
               )}
             </div>
           </div>
 
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-56 overflow-y-auto py-2 font-mono text-[11px] space-y-1">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-56 overflow-y-auto py-2 font-mono text-xs space-y-1">
             {viewMode === 'station' ? (
               filteredLogs.length === 0 ? (
-                <div className="text-slate-500 py-8 text-center">
+                <div className="text-slate-500 py-8 text-center text-xs">
                   当前筛选条件下暂无台位操作记录。
                 </div>
               ) : (
                 filteredLogs.map((entry) => (
                   <div
                     key={entry.id}
-                    className="flex items-start justify-between gap-3 py-1 px-2 rounded hover:bg-slate-900/90 border border-transparent hover:border-slate-800"
+                    className="flex items-start justify-between gap-3 py-1 px-2 rounded-md bg-white border border-slate-200/80 hover:border-slate-300"
                   >
                     <div className="flex items-start gap-2 min-w-0">
-                      <span className="text-slate-500 shrink-0">{entry.timestamp}</span>
-                      <span
-                        className={`px-1.5 py-0.2 rounded border text-[10px] shrink-0 ${badgeClass(
-                          entry.level
-                        )}`}
-                      >
+                      <span className="text-slate-500 shrink-0 tabular-nums text-[11px] mt-0.5">
+                        {entry.timestamp}
+                      </span>
+                      <span className={`${badgeClass(entry.level)} shrink-0`}>
                         {entry.source}
                       </span>
                       <div className="min-w-0 break-all">
                         <span
                           className={
                             entry.level === 'error'
-                              ? 'text-rose-300 font-semibold'
+                              ? 'text-red-700 font-semibold'
                               : entry.level === 'warn'
-                              ? 'text-amber-300 font-semibold'
+                              ? 'text-amber-700 font-semibold'
                               : entry.level === 'success'
-                              ? 'text-emerald-300 font-semibold'
-                              : 'text-slate-200 font-semibold'
+                              ? 'text-emerald-700 font-semibold'
+                              : 'text-slate-900 font-semibold'
                           }
                         >
                           {entry.title}
                         </span>
                         {entry.detail && (
-                          <span className="text-slate-400 ml-2">{entry.detail}</span>
+                          <span className="text-slate-600 ml-2">{entry.detail}</span>
                         )}
                       </div>
                     </div>
@@ -258,27 +246,27 @@ export const ActivityConsoleDrawer: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => navigateTo(entry.action!.tab, entry.action!.focusSection)}
-                        className="shrink-0 inline-flex items-center px-2 py-0.5 rounded bg-blue-600/80 hover:bg-blue-500 text-white text-[10px]"
+                        className="ashan-btn ashan-btn-ghost h-6 px-2 text-[11px] shrink-0"
                       >
-                        {entry.action.label}
-                        <ArrowRight className="w-3 h-3 ml-1" />
+                        <span>{entry.action.label}</span>
+                        <ArrowRight className="w-3 h-3" />
                       </button>
                     )}
                   </div>
                 ))
               )
             ) : backendLines.length === 0 ? (
-              <div className="text-slate-500 py-8 text-center">暂无后端日志文件记录。</div>
+              <div className="text-slate-500 py-8 text-center text-xs">暂无后端日志文件记录。</div>
             ) : (
               backendLines.map((line, idx) => (
                 <div
                   key={idx}
-                  className={`whitespace-pre-wrap break-all leading-relaxed ${
+                  className={`whitespace-pre-wrap break-all leading-relaxed px-2 py-0.5 rounded text-[11px] ${
                     line.includes('ERROR') || line.includes('FAIL')
-                      ? 'text-rose-300'
+                      ? 'bg-red-50/70 text-red-800'
                       : line.includes('WARN')
-                      ? 'text-amber-300'
-                      : 'text-slate-300'
+                      ? 'bg-amber-50/70 text-amber-800'
+                      : 'text-slate-700'
                   }`}
                 >
                   {line}

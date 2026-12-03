@@ -85,6 +85,15 @@ func (s *APIServer) handlePreviewTab(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "database store not initialized"})
 	}
 
+	reveal := c.QueryBool("reveal", false)
+	if reveal {
+		role, _ := c.Locals("role").(Role)
+		if role != RoleAdmin {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "admin privilege required to reveal unmasked urls"})
+		}
+		customlog.Audit("reveal_nodes", c.IP(), "/api/orchestration/tabs/preview", "success", "Caller retrieved unmasked tab preview node URLs")
+	}
+
 	id := c.Params("id")
 	if id == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "tab id is required"})
@@ -102,8 +111,8 @@ func (s *APIServer) handlePreviewTab(c *fiber.Ctx) error {
 
 	// 收集当前系统活跃原子节点
 	var allAtoms []model.AtomNode
-	if s.orchestrator != nil {
-		allAtoms = s.orchestrator.QueryAtoms(monitor.AtomQueryFilter{})
+	if orch := s.getOrchestrator(); orch != nil {
+		allAtoms = orch.QueryAtoms(monitor.AtomQueryFilter{})
 	}
 
 	// 执行匹配
@@ -143,8 +152,14 @@ func (s *APIServer) handlePreviewTab(c *fiber.Ctx) error {
 		}
 
 		if hit {
+			if !reveal {
+				atom.URL = MaskNodeURL(atom.URL)
+			}
 			matched = append(matched, atom)
 		}
+	}
+	if matched == nil {
+		matched = []model.AtomNode{}
 	}
 
 	return c.JSON(fiber.Map{
@@ -212,7 +227,7 @@ func (s *APIServer) handleUpdateProfile(c *fiber.Ctx) error {
 
 	// 2. 同步至 SubStore 集合与文件
 	var boundFiles []string
-	if s.substoreClient != nil && s.cfg != nil && s.cfg.SubStore.Enabled {
+	if s.substoreClient != nil && s.isSubStoreEnabled() {
 		bound, syncErr := s.substoreClient.SyncProfileToSubStore(c.Context(), &req, s.store)
 		if syncErr != nil {
 			customlog.Errorf("[API] Sync profile '%s' to SubStore failed: %v", name, syncErr)
@@ -247,7 +262,7 @@ func (s *APIServer) handleResetProfiles(c *fiber.Ctx) error {
 
 	// 同步 Q 与 ashan 到 SubStore
 	var allBoundFiles []string
-	if s.substoreClient != nil && s.cfg != nil && s.cfg.SubStore.Enabled {
+	if s.substoreClient != nil && s.isSubStoreEnabled() {
 		for _, pName := range []string{"Q", "ashan"} {
 			p, err := s.store.GetProfile(c.Context(), pName)
 			if err == nil && p != nil {

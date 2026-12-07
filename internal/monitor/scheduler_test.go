@@ -644,6 +644,42 @@ func TestRefreshNodesFromSubStore_RekeysRenamedNode(t *testing.T) {
 	}
 }
 
+func TestRefreshNodesFromSubStore_StaticNodePortNotOverwrittenByStaleSubStore(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/subs" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"status":"success",
+				"data":[
+					{"name":"ashan-transit","displayName":"线路机","content":"vless://uuid@38.175.222.44:36563?pbk=OLD#US-ACCK-4837"}
+				]
+			}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	goodURL := "vless://uuid@38.175.222.44:36564?pbk=GOOD#US-ACCK-4837"
+	cfg := &config.Config{
+		Monitor: config.MonitorConfig{
+			Nodes: []config.MonitoredNode{
+				{Name: "US-ACCK-4837", URL: goodURL, IsSelf: true},
+			},
+		},
+		SubStore: config.SubStoreConfig{Enabled: true, URL: srv.URL},
+	}
+	s := NewScheduler(cfg, nil, nil, substore.NewClient(&cfg.SubStore))
+	if err := s.RefreshNodesFromSubStore(context.Background()); err != nil {
+		t.Fatalf("RefreshNodesFromSubStore failed: %v", err)
+	}
+
+	st := s.GetStatus()["US-ACCK-4837"]
+	if st == nil || st.Config.URL != goodURL || st.LastResult.OriginalURL != goodURL {
+		t.Fatalf("expected static config URL %q preserved against stale SubStore port 36563, got cfg=%+v res=%+v", goodURL, st.Config.URL, st.LastResult)
+	}
+}
+
 func TestScheduler_RunAllChecks_RespectsAutoSyncSubStoreFalse(t *testing.T) {
 	var patchCalled bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

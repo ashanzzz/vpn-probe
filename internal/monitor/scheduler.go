@@ -1133,6 +1133,15 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 		}
 	}
 
+	staticNodeURLSet := make(map[string]bool, len(cfg.Monitor.Nodes))
+	for _, sn := range cfg.Monitor.Nodes {
+		if sn.IsSelf && strings.TrimSpace(sn.URL) != "" {
+			if sep := getEndpoint(sn.URL); sep != "" {
+				staticNodeURLSet[sep] = true
+			}
+		}
+	}
+
 	validSelfSet := make(map[string]bool)
 	for _, n := range dynamicNodes {
 		n.Name = resolveNodeDisplayName(n)
@@ -1150,6 +1159,13 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 		}
 
 		if matchedKey != "" && st != nil {
+			// 静态 config.yaml 中显式配置的主力线路机以其本地配置端口/凭据为准，
+			// 禁止启动后被 SubStore 中的历史旧端口副本反向覆盖。
+			if stSep := getEndpoint(st.Config.URL); stSep != "" && staticNodeURLSet[stSep] && ep != "" && ep != stSep {
+				logger.Warnf("[MONITOR] Preserving static config URL for %s (%s), ignoring stale SubStore URL (%s)", st.Config.Name, stSep, ep)
+				validSelfSet[matchedKey] = true
+				continue
+			}
 			targetKey := s.uniqueStateKeyLocked(n, matchedKey)
 			if matchedKey != targetKey {
 				delete(s.nodeStates, matchedKey)

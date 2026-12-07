@@ -1487,19 +1487,23 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 				Now:             time.Now(),
 				ChainFreshness:  ChainResultFreshness,
 			})
+			prevMut := s.substoreClient.MutationCount()
 			s.syncMu.Lock()
 			err := s.substoreClient.SyncFiveGroups(ctx, fiveGroups)
 			s.syncMu.Unlock()
 			if err != nil {
 				logger.Event(logger.LevelWarn, "substore", "sync_failed", fmt.Sprintf("error=%v", err))
 			} else {
+				mutated := s.substoreClient.MutationCount() > prevMut
 				logger.Event(logger.LevelInfo, "substore", "sync_done",
-					fmt.Sprintf("transit=%d resi=%d chains=%d five_groups=synced", len(fiveGroups.TransitNodes), len(uniqueResis), len(chainLinks)))
-				s.mu.RLock()
-				hook := s.onSubStoreSync
-				s.mu.RUnlock()
-				if hook != nil {
-					go hook()
+					fmt.Sprintf("transit=%d resi=%d chains=%d five_groups=synced mutated=%v", len(fiveGroups.TransitNodes), len(uniqueResis), len(chainLinks), mutated))
+				if mutated {
+					s.mu.RLock()
+					hook := s.onSubStoreSync
+					s.mu.RUnlock()
+					if hook != nil {
+						go hook()
+					}
 				}
 			}
 		}

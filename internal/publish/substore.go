@@ -155,7 +155,7 @@ func (p Publisher) ApplyDifferentiated(
 
 	rollback := func(cause error) error {
 		var problems []string
-		rbCtx, rbCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer rbCancel()
 		for i := len(updated) - 1; i >= 0; i-- {
 			old := updated[i]

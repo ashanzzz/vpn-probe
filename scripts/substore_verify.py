@@ -32,7 +32,7 @@ from urllib.parse import quote
 
 CFG = "/mnt/cache/appdata/vpn-probe/config.yaml"
 UA = "Go-http-client/1.1"
-SUB_NAME = "ashan's vps"
+SUB_NAME = "ashan-transit"
 CTR = "metacubexd"
 HOME = "/tmp/mihomo-verify"
 
@@ -57,7 +57,7 @@ def load_substore(path=CFG):
     return sub
 
 
-def fetch(url, headers, timeout=45, attempts=3):
+def fetch(url, headers, timeout=90, attempts=3):
     """带重试的 GET：Sub-Store 走 Cloudflare，源站 TTFB 会抖到 30s+，单次请求不可靠。"""
     last = None
     for i in range(attempts):
@@ -82,6 +82,7 @@ def sh(cmd, timeout=120):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--sub", default=SUB_NAME, help="要校验的 Sub-Store 订阅名（默认 ashan-transit）")
     ap.add_argument("--egress", action="store_true", help="用分享链接做 provider 真出网")
     ap.add_argument("--node", default="HK-HKG3-NAT", help="出网要走的节点名（默认 HK-HKG3-NAT）")
     ap.add_argument("--target-http", default="https://www.gstatic.com/generate_204")
@@ -91,7 +92,7 @@ def main():
     base = c["url"].rstrip("/")
     auth = {"Authorization": "Basic " + base64.b64encode(
         f"{c['username']}:{c['password']}".encode()).decode()}
-    enc = quote(SUB_NAME)
+    enc = quote(args.sub)
     ok = True
 
     try:
@@ -131,23 +132,25 @@ def main():
 
     os.makedirs(HOME, exist_ok=True)
     open(HOME + "/ashan.yaml", "wb").write(body2)
+    open(HOME + "/live.yaml", "wb").write(body2)
     port = random.randint(18400, 18599)
-    share = f"{base}/download/{enc}?target=mihomo"
     open(HOME + "/config.yaml", "w").write(
         f"mixed-port: {port}\nallow-lan: false\nmode: rule\nlog-level: info\n"
-        "proxy-providers:\n  live:\n    type: http\n"
-        f"    url: \"{share}\"\n    interval: 3600\n    path: {HOME}/live.yaml\n"
-        "    header:\n      Authorization:\n"
-        f"        - \"{auth['Authorization']}\"\n"
+        "proxy-providers:\n  live:\n    type: file\n"
+        f"    path: {HOME}/live.yaml\n"
         "proxy-groups:\n"
         f"  - name: OUT\n    type: select\n    use:\n      - live\n    filter: \"{args.node}\"\n"
         "rules:\n  - MATCH,OUT\n")
 
     sh(f"docker exec {CTR} mkdir -p {HOME}")
     sh(f"docker exec {CTR} sh -c 'pkill -f {HOME}/config.yaml || true; sleep 1'")
+    rc, o, e = sh(f"docker cp {HOME}/live.yaml {CTR}:{HOME}/live.yaml")
+    if rc != 0:
+        print("docker cp live.yaml failed:", e[:200])
+        return 1
     rc, o, e = sh(f"docker cp {HOME}/config.yaml {CTR}:{HOME}/config.yaml")
     if rc != 0:
-        print("docker cp failed:", e[:200])
+        print("docker cp config.yaml failed:", e[:200])
         return 1
 
     rc, out, err = sh(f"docker exec {CTR} /usr/local/bin/mihomo -t -f {HOME}/config.yaml -d {HOME}")
@@ -159,8 +162,21 @@ def main():
         ok = False
 
     if args.egress:
+        sh(f"docker exec {CTR} rm -f {HOME}/run.log")
         sh(f"docker exec -d {CTR} sh -c '/usr/local/bin/mihomo -f {HOME}/config.yaml -d {HOME} > {HOME}/run.log 2>&1'")
-        time.sleep(9)
+        deadline = time.time() + 30
+        ready = False
+        while time.time() < deadline:
+            rc_chk, out_chk, _ = sh(
+                f"docker exec {CTR} sh -c 'grep -q \"Initial configuration complete\" {HOME}/run.log 2>/dev/null && echo READY'"
+            )
+            if rc_chk == 0 and "READY" in out_chk:
+                ready = True
+                break
+            time.sleep(0.5)
+        if not ready:
+            print("[4] egress FAIL mihomo did not finish starting within 30s")
+            ok = False
         rc, out, _ = sh(
             f"docker exec {CTR} sh -c 'http_proxy=http://127.0.0.1:{port} https_proxy=http://127.0.0.1:{port} "
             f"wget -q -O - --timeout=12 --tries=1 {args.target_http} -S 2>&1 | head -3'")
@@ -170,6 +186,9 @@ def main():
         rc, ip, _ = sh(f"docker exec {CTR} sh -c 'http_proxy=http://127.0.0.1:{port} "
                        f"wget -q -O - --timeout=12 --tries=1 http://ip-api.com/json 2>/dev/null | head -c 200'")
         print("[5] exit-ip:", ip[:200])
+        if not ip.strip() or '"countryCode":"CN"' in ip or '"status":"success"' not in ip:
+            print("   FAIL invalid or direct CN exit-ip")
+            ok = False
         _, log, _ = sh(f"docker exec {CTR} sh -c 'cat {HOME}/run.log'")
         errs = [l for l in log.splitlines() if re.search(r"level=(error|fatal)", l)]
         print(f"[6] mihomo runtime errors={len(errs)}")

@@ -365,11 +365,13 @@ func (d *Detector) InspectVPS(ctx context.Context, inst *VPSInstance) *SoftwareI
 		return info
 	}
 
-	// 3. 选择主展示软件: sing-box > 3x-ui > xray > sub-store
+	// 3. 选择主展示软件: sing-box > 3x-ui > xray > sub-store（同类多容器优先选择 sb-* 业务容器而非 ss1 临时转发容器）
 	priority := map[string]int{"sing-box": 1, "3x-ui": 2, "xray": 3, "sub-store": 4}
 	primarySpec := specs[0]
 	for _, sp := range specs[1:] {
-		if priority[sp.appType] < priority[primarySpec.appType] {
+		if priority[sp.appType] < priority[primarySpec.appType] ||
+			(priority[sp.appType] == priority[primarySpec.appType] &&
+				strings.HasPrefix(sp.containerName, "sb-") && !strings.HasPrefix(primarySpec.containerName, "sb-")) {
 			primarySpec = sp
 		}
 	}
@@ -513,11 +515,11 @@ func (d *Detector) extractProxyInbounds(ctx context.Context, inst *VPSInstance, 
 		case "sing-box":
 			if sp.deployMode == "docker" && sp.containerName != "" {
 				cmdParts = append(cmdParts, fmt.Sprintf(
-					`echo "=== SB_CFG ==="; (cat /opt/%s/config.json 2>/dev/null || docker exec %s cat /etc/sing-box/config.json 2>/dev/null || docker exec %s cat /cfg.json 2>/dev/null || true)`,
+					`echo ""; echo "=== SB_CFG ==="; (cat /opt/%s/config.json 2>/dev/null || docker exec %s cat /etc/sing-box/config.json 2>/dev/null || docker exec %s cat /cfg.json 2>/dev/null || true); echo ""`,
 					sp.containerName, sp.containerName, sp.containerName,
 				))
 			} else {
-				cmdParts = append(cmdParts, `echo "=== SB_CFG ==="; cat /etc/sing-box/config.json 2>/dev/null || true`)
+				cmdParts = append(cmdParts, `echo ""; echo "=== SB_CFG ==="; (cat /etc/sing-box/config.json 2>/dev/null || true); echo ""`)
 			}
 		case "3x-ui":
 			cName := sp.containerName
@@ -525,17 +527,17 @@ func (d *Detector) extractProxyInbounds(ctx context.Context, inst *VPSInstance, 
 				cName = "3x-ui"
 			}
 			cmdParts = append(cmdParts, fmt.Sprintf(
-				`echo "=== XUI_DB ==="; DB_PATH=""; for p in /opt/1panel/apps/3x-ui/db/x-ui.db /etc/x-ui/x-ui.db /usr/local/x-ui/db/x-ui.db; do if [ -f "$p" ]; then DB_PATH="$p"; break; fi; done; if [ -n "$DB_PATH" ]; then sqlite3 -json "$DB_PATH" "SELECT id, port, protocol, settings, stream_settings, enable, remark FROM inbounds WHERE enable=1;" 2>/dev/null || sqlite3 "$DB_PATH" "SELECT id, port, protocol, replace(replace(settings, char(10), ''), char(13), ''), replace(replace(stream_settings, char(10), ''), char(13), ''), enable, remark FROM inbounds WHERE enable=1;" 2>/dev/null || true; fi; if command -v docker >/dev/null 2>&1; then docker exec %s sqlite3 -json /etc/x-ui/x-ui.db "SELECT id, port, protocol, settings, stream_settings, enable, remark FROM inbounds WHERE enable=1;" 2>/dev/null || true; fi`,
+				`echo ""; echo "=== XUI_DB ==="; DB_PATH=""; for p in /opt/1panel/apps/3x-ui/db/x-ui.db /etc/x-ui/x-ui.db /usr/local/x-ui/db/x-ui.db; do if [ -f "$p" ]; then DB_PATH="$p"; break; fi; done; if [ -n "$DB_PATH" ]; then sqlite3 -json "$DB_PATH" "SELECT id, port, protocol, settings, stream_settings, enable, remark FROM inbounds WHERE enable=1;" 2>/dev/null || sqlite3 "$DB_PATH" "SELECT id, port, protocol, replace(replace(settings, char(10), ''), char(13), ''), replace(replace(stream_settings, char(10), ''), char(13), ''), enable, remark FROM inbounds WHERE enable=1;" 2>/dev/null || true; fi; if command -v docker >/dev/null 2>&1; then docker exec %s sqlite3 -json /etc/x-ui/x-ui.db "SELECT id, port, protocol, settings, stream_settings, enable, remark FROM inbounds WHERE enable=1;" 2>/dev/null || true; fi; echo ""`,
 				cName,
 			))
 		case "xray":
 			if sp.deployMode == "docker" && sp.containerName != "" {
 				cmdParts = append(cmdParts, fmt.Sprintf(
-					`echo "=== XRAY_CFG ==="; (cat /etc/v2ray-agent/docker/config.json 2>/dev/null || docker exec %s cat /etc/xray/config.json 2>/dev/null || true)`,
+					`echo ""; echo "=== XRAY_CFG ==="; (cat /etc/v2ray-agent/docker/config.json 2>/dev/null || docker exec %s cat /etc/xray/config.json 2>/dev/null || true); echo ""`,
 					sp.containerName,
 				))
 			} else {
-				cmdParts = append(cmdParts, `echo "=== XRAY_CFG ==="; for xp in /etc/xray/config.json /usr/local/etc/xray/config.json /etc/v2ray-agent/docker/config.json /etc/xray/sb-relay.json; do if [ -f "$xp" ]; then cat "$xp"; break; fi; done || true`)
+				cmdParts = append(cmdParts, `echo ""; echo "=== XRAY_CFG ==="; (for xp in /etc/xray/config.json /usr/local/etc/xray/config.json /etc/v2ray-agent/docker/config.json /etc/xray/sb-relay.json; do if [ -f "$xp" ]; then cat "$xp"; break; fi; done || true); echo ""`)
 			}
 		}
 	}
@@ -657,6 +659,18 @@ func splitConfigSections(output string) map[string][]string {
 	}
 	for _, line := range strings.Split(strings.ReplaceAll(output, "\r", ""), "\n") {
 		trimmed := strings.TrimSpace(line)
+		// 即使前一段 JSON 文件缺少结尾换行（例如 "}=== XUI_DB ==="），也要拆分出分隔标记，避免吞并后续区块。
+		if !strings.HasPrefix(trimmed, "=== ") && strings.Contains(trimmed, "=== ") && strings.HasSuffix(trimmed, " ===") {
+			if idx := strings.LastIndex(line, "=== "); idx > 0 {
+				if currentName != "" && strings.TrimSpace(line[:idx]) != "" {
+					currentLines = append(currentLines, line[:idx])
+				}
+				flush()
+				currentName = strings.Trim(strings.TrimSpace(line[idx:]), "= ")
+				currentLines = nil
+				continue
+			}
+		}
 		if strings.HasPrefix(trimmed, "=== ") && strings.HasSuffix(trimmed, " ===") {
 			flush()
 			currentName = strings.Trim(trimmed, "= ")

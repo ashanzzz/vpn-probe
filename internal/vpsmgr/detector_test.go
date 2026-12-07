@@ -272,3 +272,15 @@ func TestDetector_InspectVPS_HubProxiesFallbackAndLazyCatNAT(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitConfigSections_HandlesMissingTrailingNewline(t *testing.T) {
+	raw := "=== SB_CFG ===\n{\"inbounds\":[{\"type\":\"vless\",\"listen\":\"::\",\"listen_port\":36564,\"users\":[{\"uuid\":\"11111111-1111-1111-1111-111111111111\"}]}]}=== XUI_DB ===\n[]"
+	sections := splitConfigSections(raw)
+	if len(sections["SB_CFG"]) != 1 || len(sections["XUI_DB"]) != 1 {
+		t.Fatalf("expected 1 SB_CFG and 1 XUI_DB block, got %+v", sections)
+	}
+	proxies := parseSingBoxExtractedProxies(sections["SB_CFG"][0])
+	if len(proxies) != 1 || proxies[0].Port != 36564 {
+		t.Fatalf("expected port 36564 from SB_CFG, got %+v", proxies)
+	}
+}

@@ -250,3 +250,57 @@ func TestVerifyEndpoint_ResidentialFallbackNameMatch(t *testing.T) {
 		t.Errorf("expected self_nodes_residential_chained == 1, got %v", chainedCount)
 	}
 }
+
+func TestAuditEndpoint_UsesSnapshotFirstAndSupportsLiveOverride(t *testing.T) {
+	ResetAuthTracker()
+	cleanupDomains := substore.SetShareDomainsForTest(nil)
+	defer cleanupDomains()
+	tmpDir := t.TempDir()
+	t.Setenv("VPN_PROBE_POLICY_STATE", tmpDir+"/policy_sync_state.json")
+	t.Setenv("VPN_PROBE_PUBLISH_JOBS", tmpDir+"/publish_jobs.json")
+	t.Setenv("VPN_PROBE_SNAPSHOT_DIR", tmpDir+"/snapshots")
+
+	liveHits := 0
+	mockSubStore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		liveHits++
+		w.Header().Set("Content-Type", "application/x-yaml")
+		_, _ = w.Write([]byte("proxies:\n  - name: N1\n    type: vless\nproxy-groups:\n  - name: G1\n    type: select\n    proxies: [N1]\n"))
+	}))
+	defer mockSubStore.Close()
+
+	cfg := &config.Config{
+		Monitor:  config.MonitorConfig{ResidentialSource: config.ResidentialSourceConfig{CachePath: tmpDir + "/resi.json"}},
+		Server:   config.ServerConfig{AuthToken: "admin-token-123"},
+		SubStore: config.SubStoreConfig{Enabled: true, URL: mockSubStore.URL},
+	}
+	sc := substore.NewClient(&cfg.SubStore)
+	sch := monitor.NewScheduler(cfg, nil, nil, sc)
+	server := NewAPIServer(cfg, nil, nil, sc, nil, sch, nil)
+	defer server.Shutdown(2 * time.Second)
+
+	// Pre-bake snapshot once so cached audit avoids hitting live Sub-Store
+	if _, err := server.snapshotMgr.WarmupOne(t.Context(), "Q"); err != nil {
+		t.Fatalf("warmup failed: %v", err)
+	}
+	hitsBefore := liveHits
+
+	reqCached := httptest.NewRequest("GET", "/api/substore/audit?file=Q", nil)
+	reqCached.Header.Set("Authorization", "Bearer admin-token-123")
+	respCached, err := server.app.Test(reqCached, 5000)
+	if err != nil || respCached.StatusCode != http.StatusOK {
+		t.Fatalf("cached audit failed: resp=%v err=%v", respCached, err)
+	}
+	if liveHits != hitsBefore {
+		t.Fatalf("expected /api/substore/audit to use snapshot without live SubStore hit (before=%d after=%d)", hitsBefore, liveHits)
+	}
+
+	reqLive := httptest.NewRequest("GET", "/api/substore/audit?file=Q&live=true", nil)
+	reqLive.Header.Set("Authorization", "Bearer admin-token-123")
+	respLive, err := server.app.Test(reqLive, 5000)
+	if err != nil || respLive.StatusCode != http.StatusOK {
+		t.Fatalf("live audit failed: resp=%v err=%v", respLive, err)
+	}
+	if liveHits != hitsBefore+1 {
+		t.Fatalf("expected ?live=true to query live SubStore (want %d hits, got %d)", hitsBefore+1, liveHits)
+	}
+}

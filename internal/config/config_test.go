@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -136,11 +135,7 @@ func TestSaveConfigAtomicAndBackup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat after failed: %v", err)
 	}
-	if st1, ok1 := statBefore.Sys().(*syscall.Stat_t); ok1 {
-		if st2, ok2 := statAfter.Sys().(*syscall.Stat_t); ok2 && st1.Ino != st2.Ino {
-			t.Errorf("expected in-place write to preserve inode (bind-mount compatibility), before=%d after=%d", st1.Ino, st2.Ino)
-		}
-	}
+	assertSameInodeIfSupported(t, statBefore, statAfter)
 	reloaded, err := LoadConfig(cfgPath)
 	if err != nil || reloaded.Server.Port != 8888 {
 		t.Fatalf("expected updated port 8888, got %+v (err=%v)", reloaded, err)

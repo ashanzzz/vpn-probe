@@ -871,14 +871,24 @@ func (s *APIServer) setupRoutes() {
 		})
 	})
 
-	// 5.1.5 审计指定 File 生成配置的策略组引用完整性 (检查空引用与双域名连通性)
+	// 5.1.5 审计指定 File 生成配置的策略组引用完整性 (默认优先使用内存快照毫秒级审计，?live=true 时实时拉取 SubStore)
 	s.app.Get("/api/substore/audit", func(c *fiber.Ctx) error {
 		if !s.requireSubStore(c) {
 			return nil
 		}
 		fileName := c.Query("file", "Q")
 		token := c.Query("token", s.shareToken())
-		audit, err := s.substoreClient.AuditFileGroups(c.Context(), fileName)
+		live := c.QueryBool("live", false) || c.QueryBool("fresh", false)
+		var audit *substore.GroupAuditResult
+		var err error
+		if !live && s.snapshotMgr != nil {
+			if raw, _, exists := s.snapshotMgr.GetSnapshot(fileName); exists && len(raw) > 0 {
+				audit, err = substore.AuditFileYAML(raw, fileName)
+			}
+		}
+		if audit == nil {
+			audit, err = s.substoreClient.AuditFileGroups(c.Context(), fileName)
+		}
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}

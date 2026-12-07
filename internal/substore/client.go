@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"vpn-probe/internal/config"
@@ -26,12 +27,13 @@ type SocksLivenessChecker func(ctx context.Context, link string) (alive bool, er
 
 // Client SubStore REST API 客户端
 type Client struct {
-	mu              sync.RWMutex
-	cfg             *config.SubStoreConfig
-	httpClient      *http.Client
-	socksChecker    SocksLivenessChecker
-	syncDigestMu    sync.Mutex
-	lastSyncDigests map[string]string
+	mu                sync.RWMutex
+	cfg               *config.SubStoreConfig
+	httpClient        *http.Client
+	socksChecker      SocksLivenessChecker
+	syncDigestMu      sync.Mutex
+	lastSyncDigests   map[string]string
+	syncMutationCount atomic.Uint64
 }
 
 func cloneSubStoreConfig(cfg *config.SubStoreConfig) *config.SubStoreConfig {
@@ -67,11 +69,20 @@ func (c *Client) recordSyncDigest(key, digest string) {
 		return
 	}
 	c.syncDigestMu.Lock()
-	defer c.syncDigestMu.Unlock()
 	if c.lastSyncDigests == nil {
 		c.lastSyncDigests = make(map[string]string)
 	}
 	c.lastSyncDigests[key] = digest
+	c.syncDigestMu.Unlock()
+	c.syncMutationCount.Add(1)
+}
+
+// MutationCount 返回自启动以来实际向 Sub-Store 写入变更的次数，用于抑制无变更轮次的重复预热风暴。
+func (c *Client) MutationCount() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.syncMutationCount.Load()
 }
 
 func NewClient(cfg *config.SubStoreConfig) *Client {

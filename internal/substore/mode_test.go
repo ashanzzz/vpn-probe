@@ -274,3 +274,31 @@ func TestCheckShareDomains_ReportsFailureOnErrorOr500(t *testing.T) {
 		t.Errorf("expected dial-error domain to report Reachable=false StatusCode=0, got %+v", statuses[1])
 	}
 }
+
+func TestMutationCount_TracksActualSubStoreWrites(t *testing.T) {
+	patchCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		patchCount++
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"status":"success"}`)
+	}))
+	defer srv.Close()
+
+	client := NewClient(&config.SubStoreConfig{
+		Enabled: true,
+		URL:     srv.URL,
+	})
+	if err := client.UpdateSubscriptionNodes(context.Background(), "ashan-transit", []string{"vless://a@1.1.1.1:443#A"}); err != nil {
+		t.Fatalf("first update failed: %v", err)
+	}
+	if got := client.MutationCount(); got != 1 {
+		t.Fatalf("want MutationCount=1 after first write, got %d", got)
+	}
+	// Identical payload must skip PATCH and NOT increment MutationCount.
+	if err := client.UpdateSubscriptionNodes(context.Background(), "ashan-transit", []string{"vless://a@1.1.1.1:443#A"}); err != nil {
+		t.Fatalf("second update failed: %v", err)
+	}
+	if got := client.MutationCount(); got != 1 || patchCount != 1 {
+		t.Fatalf("unchanged sync must not mutate or PATCH (mut=%d patch=%d)", got, patchCount)
+	}
+}

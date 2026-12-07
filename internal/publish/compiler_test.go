@@ -689,8 +689,8 @@ func TestCompileScript_BusinessPureSelfIsolationAndCustomGroupProtection(t *test
 	if processed.Rules[1] != "DOMAIN-SUFFIX,truthsocial.com,选择代理" {
 		t.Errorf("expected dangling Truth Social rule to remap to 选择代理, got: %s", processed.Rules[1])
 	}
-	if processed.Rules[2] != "RULE-SET,StaticResources,全球直连" {
-		t.Errorf("expected dangling 静态资源 rule to remap to 全球直连, got: %s", processed.Rules[2])
+	if processed.Rules[2] != "RULE-SET,StaticResources,选择代理" {
+		t.Errorf("expected dangling 静态资源 rule to remap to 选择代理, got: %s", processed.Rules[2])
 	}
 	if processed.Rules[3] != "MATCH,全球直连" {
 		t.Errorf("MATCH rule mutated unexpectedly: %s", processed.Rules[3])
@@ -1116,6 +1116,93 @@ func TestCompileScript_QExcludesTopTierAndEntrySelectsAuto(t *testing.T) {
 			if len(g.Proxies) == 0 || g.Proxies[0] == "DIRECT" {
 				t.Fatalf("business 自动选择 must populate self-built clean groups rather than DIRECT, got %v", g.Proxies)
 			}
+		}
+	}
+}
+
+func TestCompileScript_BusinessRuleFallbacksAndStrictNonChainDialer(t *testing.T) {
+	atoms := []model.AtomNode{
+		{Name: "HK-HKG3-NAT", Kind: "transit", Country: "HK", Tier: "S", IsSelf: true},
+		{Name: "JP-ACCK-SB", Kind: "transit", Country: "JP", Tier: "A", IsSelf: true},
+	}
+
+	scriptBiz, err := CompileScript(model.DefaultCustomGroups("business"), atoms, "business")
+	if err != nil {
+		t.Fatalf("CompileScript business: %v", err)
+	}
+	bizInput := map[string]any{
+		"proxies": []map[string]any{
+			{"name": "HK-HKG3-NAT"},
+			{"name": "JP-ACCK-SB"},
+			{"name": "机场-普通节点", "dialer-proxy": "机场-JP-SB-中转"},
+			{"name": "JP-ACCK-SB ➔ 🇯🇵 日本-SoftBank动态家宽", "dialer-proxy": "SB-Relay"},
+		},
+		"proxy-groups": []map[string]any{
+			{"name": "选择代理", "type": "select", "proxies": []string{"自动选择"}},
+			{"name": "自动选择", "type": "url-test", "proxies": []string{"DIRECT"}},
+			{"name": "全球直连", "type": "select", "proxies": []string{"DIRECT"}},
+			{"name": "静态资源", "type": "select", "proxies": []string{"选择代理"}},
+			{"name": "金融服务", "type": "select", "proxies": []string{"DIRECT"}},
+		},
+		"rules": []string{
+			"GEOSITE,category-finance,金融服务",
+			"RULE-SET,StaticResources,静态资源",
+			"RULE-SET,CDNResources,静态资源",
+			"GEOSITE,category-ai-!cn,AI服务",
+			"MATCH,选择代理",
+		},
+	}
+	bizBytes, _ := json.Marshal(bizInput)
+	outBiz, err := exec.Command("node", "-e", scriptBiz+"\nconsole.log(JSON.stringify(processConfig("+string(bizBytes)+")));\n").CombinedOutput()
+	if err != nil {
+		t.Fatalf("node biz execution failed: %v, out: %s", err, string(outBiz))
+	}
+	var procBiz struct {
+		Proxies []map[string]any `json:"proxies"`
+		Rules   []string         `json:"rules"`
+	}
+	if err := json.Unmarshal(outBiz, &procBiz); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	ruleMap := map[string]string{}
+	for _, r := range procBiz.Rules {
+		parts := strings.Split(r, ",")
+		if len(parts) >= 3 {
+			ruleMap[parts[1]] = parts[2]
+		}
+	}
+	if got := ruleMap["category-finance"]; got != "全球直连" && got != "DIRECT" {
+		t.Fatalf("expected business category-finance -> 全球直连/DIRECT, got %q (rules=%v)", got, procBiz.Rules)
+	}
+	if got := ruleMap["StaticResources"]; got != "选择代理" {
+		t.Fatalf("expected business StaticResources -> 选择代理, got %q (rules=%v)", got, procBiz.Rules)
+	}
+	if got := ruleMap["CDNResources"]; got != "选择代理" {
+		t.Fatalf("expected business CDNResources -> 选择代理, got %q (rules=%v)", got, procBiz.Rules)
+	}
+
+	// Verify non-chain dialer-proxy is NOT hijacked by fuzzy transit substring match, while chain node IS aligned.
+	scriptAshan, err := CompileScript(model.DefaultCustomGroups("ashan"), atoms, "ashan")
+	if err != nil {
+		t.Fatalf("CompileScript ashan: %v", err)
+	}
+	outAshan, err := exec.Command("node", "-e", scriptAshan+"\nconsole.log(JSON.stringify(processConfig("+string(bizBytes)+")));\n").CombinedOutput()
+	if err != nil {
+		t.Fatalf("node ashan execution failed: %v, out: %s", err, string(outAshan))
+	}
+	var procAshan struct {
+		Proxies []map[string]any `json:"proxies"`
+	}
+	if err := json.Unmarshal(outAshan, &procAshan); err != nil {
+		t.Fatalf("unmarshal ashan: %v", err)
+	}
+	for _, p := range procAshan.Proxies {
+		name, _ := p["name"].(string)
+		if name == "机场-普通节点" && p["dialer-proxy"] != "机场-JP-SB-中转" {
+			t.Fatalf("non-chain dialer-proxy was hijacked: got %v, want 机场-JP-SB-中转", p["dialer-proxy"])
+		}
+		if strings.Contains(name, "➔") && p["dialer-proxy"] != "JP-ACCK-SB" {
+			t.Fatalf("chain dialer-proxy was not aligned to JP-ACCK-SB: got %v", p["dialer-proxy"])
 		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"vpn-probe/internal/model"
 )
 
 // ANSI Color Codes
@@ -160,7 +161,7 @@ func main() {
 	token := flag.String("token", defaultToken, "Sub-Store / API Token (or env VPN_PROBE_SUBSTORE_TOKEN)")
 	customMihomo := flag.String("mihomo", "", "Path to mihomo binary (auto-detects if empty)")
 	skipKernel := flag.Bool("skip-kernel", false, "Skip Mihomo kernel compilation check")
-	profileFlag := flag.String("profile", "", "Profile to verify (ashan or q; auto-detected if empty)")
+	profileFlag := flag.String("profile", "", "Profile to verify (ashan, q, or business; auto-detected if empty)")
 	flag.Parse()
 
 	fmt.Println()
@@ -592,6 +593,142 @@ func main() {
 		report.Pass("【巴哈姆特】业务分流符合 Q 轻量骨干规范 (0 住宅/链式隔离)")
 	} else if len(bahaGroup.Proxies) > 0 {
 		report.Warn(fmt.Sprintf("【巴哈姆特】未挂载台湾分组: %v", bahaGroup.Proxies[:1]))
+	}
+
+	fmt.Println()
+
+	// =========================================================================
+	// 验证板块 1.5: 默认路由策略、防跳直连红线、S/A 分级与轨道规则验收
+	// =========================================================================
+	fmt.Printf("%s【模块 1.5: 默认路由策略、防跳直连红线与 S/A 分级验收】%s\n", Bold, Reset)
+
+	// 1. 选择代理必须为 select，且默认首位为 自动选择
+	if !strings.EqualFold(selectGroup.Type, "select") || selectGroup.URL != "" || selectGroup.Interval != 0 {
+		report.Fail(fmt.Sprintf("【选择代理】类型/探活配置错误: type=%s url=%q interval=%d (必须为 select 且无 url/interval)", selectGroup.Type, selectGroup.URL, selectGroup.Interval))
+	} else if len(selectGroup.Proxies) == 0 || selectGroup.Proxies[0] != "自动选择" {
+		report.Fail(fmt.Sprintf("【选择代理】默认首位错误: proxies=%v (必须以 自动选择 为首位)", selectGroup.Proxies))
+	} else {
+		report.Pass("【选择代理】合规: type=select 且默认首位为 自动选择")
+	}
+
+	// 2. 海外与系统应用策略组必须全部保持 select 且默认首位为 选择代理
+	expectedAppSelectGroups := []string{
+		"静态资源", "AI服务", "加密货币", "谷歌服务", "Xbox", "Github", "巴哈姆特",
+		"Youtube", "Twitch", "Netflix", "TikTok", "Spotify", "Telegram", "Twitter",
+		"Truth Social", "E-Hentai", "PikPak网盘", "苹果服务", "微软服务", "Final",
+	}
+	if isBusiness {
+		expectedAppSelectGroups = []string{"苹果服务", "微软服务", "Final"}
+	}
+	appGroupBad := 0
+	appGroupChecked := 0
+	for _, gName := range expectedAppSelectGroups {
+		g, ok := groupMap[gName]
+		if !ok {
+			appGroupBad++
+			report.Fail(fmt.Sprintf("缺少应用/兜底策略组【%s】", gName))
+			continue
+		}
+		appGroupChecked++
+		if !strings.EqualFold(g.Type, "select") || g.URL != "" || g.Interval != 0 {
+			appGroupBad++
+			report.Fail(fmt.Sprintf("应用策略组【%s】存在 fallback/url-test 回归风险: type=%s url=%q interval=%d", gName, g.Type, g.URL, g.Interval))
+		} else if len(g.Proxies) == 0 || g.Proxies[0] != "选择代理" {
+			appGroupBad++
+			report.Fail(fmt.Sprintf("应用策略组【%s】默认首位不是【选择代理】: proxies=%v", gName, g.Proxies))
+		}
+	}
+	if appGroupBad == 0 && appGroupChecked > 0 {
+		report.Pass(fmt.Sprintf("全部 %d 个海外/系统应用策略组均保持 type=select 且默认首位为【选择代理】(杜绝自动跳直连)", appGroupChecked))
+	}
+
+	// 3. 严禁任何非 select 自动组(除 自建-送中 空占位)包含 DIRECT
+	nonSelectDirectLeaks := 0
+	for _, g := range config.ProxyGroups {
+		if strings.EqualFold(g.Type, "select") || g.Name == "自建-送中" || g.Name == "自建-送中分组" {
+			continue
+		}
+		for _, px := range g.Proxies {
+			if px == "DIRECT" {
+				nonSelectDirectLeaks++
+				report.Fail(fmt.Sprintf("自动策略组【%s】(type=%s) 成员中包含 DIRECT，存在自动切直连风险: %v", g.Name, g.Type, g.Proxies))
+				break
+			}
+		}
+	}
+	if nonSelectDirectLeaks == 0 {
+		report.Pass("自动策略组防跳直连红线通过 (所有 url-test/fallback 均不含 DIRECT)")
+	}
+
+	// 4. S/A 分级与 Q 顶级线路隔离校验
+	if isQ {
+		sLeakCount := 0
+		for _, p := range config.Proxies {
+			name, _ := p["name"].(string)
+			if model.IsTopTierTransitName(name) {
+				sLeakCount++
+				report.Fail(fmt.Sprintf("Q 订阅违规混入顶级(S)自建线路节点: %s", name))
+			}
+		}
+		for _, g := range config.ProxyGroups {
+			for _, m := range g.Proxies {
+				if model.IsTopTierTransitName(m) {
+					sLeakCount++
+					report.Fail(fmt.Sprintf("Q 订阅策略组【%s】违规引用顶级(S)线路: %s", g.Name, m))
+				}
+			}
+		}
+		if sLeakCount == 0 {
+			report.Pass("Q 订阅 S/A 隔离合规: 完全排除所有顶级(S)香港自建线路")
+		}
+	} else {
+		if sGrp, ok := groupMap["自建-顶级线路(S)"]; ok {
+			badS := 0
+			for _, m := range sGrp.Proxies {
+				if m != "DIRECT" && !model.IsTopTierTransitName(m) {
+					badS++
+					report.Fail(fmt.Sprintf("【自建-顶级线路(S)】混入非 S 级节点: %s", m))
+				}
+			}
+			if badS == 0 && len(sGrp.Proxies) > 0 {
+				report.Pass(fmt.Sprintf("【自建-顶级线路(S)】合规: %v", sGrp.Proxies))
+			}
+		} else {
+			report.Warn("未找到【自建-顶级线路(S)】分组")
+		}
+		if aGrp, ok := groupMap["自建-一般线路(A)"]; ok {
+			badA := 0
+			for _, m := range aGrp.Proxies {
+				if model.IsTopTierTransitName(m) {
+					badA++
+					report.Fail(fmt.Sprintf("【自建-一般线路(A)】违规混入 S 级节点: %s", m))
+				}
+			}
+			if badA == 0 && len(aGrp.Proxies) > 0 {
+				report.Pass(fmt.Sprintf("【自建-一般线路(A)】合规: %v", aGrp.Proxies))
+			}
+		} else {
+			report.Warn("未找到【自建-一般线路(A)】分组")
+		}
+	}
+
+	// 5. Business 轨道 rule 语义校验: category-finance -> DIRECT/全球直连, StaticResources -> 选择代理
+	if isBusiness {
+		bizRuleBad := 0
+		for _, r := range config.Rules {
+			target := extractRuleTarget(r)
+			if strings.Contains(r, "category-finance") && target != "DIRECT" && target != "全球直连" {
+				bizRuleBad++
+				report.Fail(fmt.Sprintf("Business 金融规则误走代理: %s", r))
+			}
+			if (strings.Contains(r, "StaticResources") || strings.Contains(r, "CDNResources")) && target != "选择代理" {
+				bizRuleBad++
+				report.Fail(fmt.Sprintf("Business 静态资源规则误走直连: %s", r))
+			}
+		}
+		if bizRuleBad == 0 {
+			report.Pass("Business 规则降级语义校验通过 (金融直连 / 静态资源走选择代理)")
+		}
 	}
 
 	fmt.Println()

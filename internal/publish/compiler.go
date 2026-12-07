@@ -239,7 +239,7 @@ function transitMatchesCandidate(candidate, query) {
   return false;
 }
 
-function resolveTransitProxyName(rawTransit, nonChainNames) {
+function resolveTransitProxyName(rawTransit, nonChainNames, allowFuzzy = true) {
   const t = String(rawTransit || '').trim();
   if (!t) return null;
   for (const name of nonChainNames) {
@@ -249,8 +249,10 @@ function resolveTransitProxyName(rawTransit, nonChainNames) {
   for (const name of nonChainNames) {
     if (stripLeadingSymbols(name).toLowerCase() === tClean) return name;
   }
-  for (const name of nonChainNames) {
-    if (transitMatchesCandidate(name, t)) return name;
+  if (allowFuzzy) {
+    for (const name of nonChainNames) {
+      if (transitMatchesCandidate(name, t)) return name;
+    }
   }
   return null;
 }
@@ -408,7 +410,7 @@ function processConfig(vpnCfg) {
         p['dialer-proxy'] = resolvedDialer;
       }
     } else if (existingDialer) {
-      const resolvedDialer = resolveTransitProxyName(existingDialer, nonChainNames);
+      const resolvedDialer = resolveTransitProxyName(existingDialer, nonChainNames, false);
       if (resolvedDialer && resolvedDialer !== pName) {
         p['dialer-proxy'] = resolvedDialer;
       }
@@ -540,7 +542,7 @@ function processConfig(vpnCfg) {
         if (targetIdx === -1) return rule;
         const target = String(parts[targetIdx] || '').trim();
         if (!target || validRuleTargets.has(target)) return rule;
-        if (/国内|直连|静态资源|哔哩哔哩|新浪微博/i.test(target)) {
+        if (/国内|直连|金融|哔哩哔哩|新浪微博/i.test(target)) {
           parts[targetIdx] = fallbackDirectTarget;
         } else if (/广告|拦截|reject/i.test(target)) {
           parts[targetIdx] = fallbackRejectTarget;

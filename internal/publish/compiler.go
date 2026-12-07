@@ -495,6 +495,7 @@ function processConfig(vpnCfg) {
     '全球直连', '国内网站', '国内媒体', '国内直连', '漏网之鱼',
     '苹果服务', '微软服务', '谷歌FCM', 'Direct'
   ]);
+  const systemProxyAppGroups = new Set(['苹果服务', '微软服务', '谷歌FCM', 'Final', '漏网之鱼']);
 
   const builtinControls = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', '选择代理', '自动选择', '手动选择', '故障转移', '负载均衡']);
 
@@ -581,9 +582,9 @@ function processConfig(vpnCfg) {
       // Region node pool: strictly purge any self group or nested group names
       g.proxies = g.proxies.filter(p => !isSelfName(p) && (!existingGroupNames.has(p) || p === 'DIRECT' || p === 'REJECT') && !isDirtyLeakName(p));
     } else if (g.name !== '选择代理' && g.name !== '手动选择') {
-      const isSpecialPool = isDirectFirst || g.name.endsWith('分组') || g.type === 'url-test' || g.type === 'fallback' || g.type === 'load-balance' || nonAppGroupNames.has(g.name);
+      const isSpecialPool = isDirectFirst || g.name.endsWith('分组') || g.type === 'url-test' || g.type === 'fallback' || g.type === 'load-balance' || (nonAppGroupNames.has(g.name) && !systemProxyAppGroups.has(g.name));
       if (!isSpecialPool) {
-        // External application policy group (TikTok, Spotify, AI服务, etc.)
+        // External & system application policy groups (TikTok, Spotify, AI服务, 苹果服务, 微软服务, Final, etc.)
         const externalMembers = g.proxies.filter(p => !isSelfName(p) && !vpnDefined.has(p) && p !== '自动选择' && p !== '选择代理' && p !== '故障转移' && !isDirtyLeakName(p));
         const prefix = [];
         if (existingGroupNames.has('选择代理')) prefix.push('选择代理');
@@ -605,6 +606,14 @@ function processConfig(vpnCfg) {
         g.type = 'select';
         delete g.url;
         delete g.interval;
+      } else if (isDirectFirst && !nonAppGroupNames.has(g.name) && g.proxies.some(p => p !== 'DIRECT' && p !== 'REJECT' && p !== 'REJECT-DROP')) {
+        // Domestic DIRECT-first groups that already expose proxy region options (e.g. 金融服务, 哔哩哔哩, 新浪微博):
+        // preserve DIRECT at index 0 and select type, while appending clean self/residential groups at tail.
+        for (const sa of activeSelfNames) {
+          if (sa !== g.name && !isDirtyLeakName(sa) && !g.proxies.includes(sa)) {
+            g.proxies.push(sa);
+          }
+        }
       }
     }
 

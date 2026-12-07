@@ -1206,3 +1206,123 @@ func TestCompileScript_BusinessRuleFallbacksAndStrictNonChainDialer(t *testing.T
 		}
 	}
 }
+
+func TestCompileScript_SystemAndDomesticGroupsIncludeResidentialInAshanAndBusiness(t *testing.T) {
+	atoms := []model.AtomNode{
+		{Name: "HK-HKG3-NAT", Kind: "transit", Country: "HK", Tier: "S", IsSelf: true},
+		{Name: "JP-ACCK-SB", Kind: "transit", Country: "JP", Tier: "A", IsSelf: true},
+		{Name: "🇺🇸 美国-Verizon家宽", Kind: "residential", Country: "US", IsSelf: true},
+	}
+
+	input := map[string]any{
+		"proxies": []map[string]any{
+			{"name": "HK-HKG3-NAT"},
+			{"name": "JP-ACCK-SB"},
+			{"name": "🇺🇸 美国-Verizon家宽"},
+			{"name": "CDN|HK 香港01|推荐"},
+		},
+		"proxy-groups": []map[string]any{
+			{"name": "选择代理", "type": "select", "proxies": []string{"自动选择", "CDN|HK 香港01|推荐"}},
+			{"name": "自动选择", "type": "url-test", "proxies": []string{"CDN|HK 香港01|推荐"}},
+			{"name": "故障转移", "type": "fallback", "proxies": []string{"CDN|HK 香港01|推荐"}},
+			{"name": "苹果服务", "type": "select", "proxies": []string{"选择代理", "CDN|HK 香港01|推荐", "DIRECT"}},
+			{"name": "微软服务", "type": "select", "proxies": []string{"选择代理", "CDN|HK 香港01|推荐", "DIRECT"}},
+			{"name": "Final", "type": "select", "proxies": []string{"选择代理", "DIRECT"}},
+			{"name": "金融服务", "type": "select", "proxies": []string{"DIRECT", "CDN|HK 香港01|推荐"}},
+			{"name": "哔哩哔哩", "type": "select", "proxies": []string{"DIRECT", "CDN|HK 香港01|推荐"}},
+			{"name": "搜狗输入法", "type": "select", "proxies": []string{"DIRECT", "REJECT"}},
+			{"name": "广告拦截", "type": "select", "proxies": []string{"REJECT", "DIRECT"}},
+		},
+		"rules": []string{"MATCH,Final"},
+	}
+	inBytes, _ := json.Marshal(input)
+
+	// Check ashan
+	scriptAshan, err := CompileScript(model.DefaultCustomGroups("ashan"), atoms, "ashan")
+	if err != nil {
+		t.Fatalf("CompileScript ashan: %v", err)
+	}
+	outAshan, err := exec.Command("node", "-e", scriptAshan+"\nconsole.log(JSON.stringify(processConfig("+string(inBytes)+")));\n").CombinedOutput()
+	if err != nil {
+		t.Fatalf("node ashan failed: %v, out: %s", err, string(outAshan))
+	}
+	var proc struct {
+		Groups []struct {
+			Name    string   `json:"name"`
+			Type    string   `json:"type"`
+			Proxies []string `json:"proxies"`
+		} `json:"proxy-groups"`
+	}
+	if err := json.Unmarshal(outAshan, &proc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	has := func(list []string, target string) bool {
+		for _, x := range list {
+			if x == target {
+				return true
+			}
+		}
+		return false
+	}
+	gmap := map[string]struct {
+		Type    string
+		Proxies []string
+	}{}
+	for _, g := range proc.Groups {
+		gmap[g.Name] = struct {
+			Type    string
+			Proxies []string
+		}{g.Type, g.Proxies}
+	}
+	for _, sysName := range []string{"苹果服务", "微软服务", "Final"} {
+		g := gmap[sysName]
+		if g.Type != "select" || len(g.Proxies) == 0 || g.Proxies[0] != "选择代理" {
+			t.Fatalf("expected %s type=select p0=选择代理, got type=%s proxies=%v", sysName, g.Type, g.Proxies)
+		}
+		if !has(g.Proxies, "自建-美国家宽") || !has(g.Proxies, "自建-家宽分组") || !has(g.Proxies, "自建-线路机") {
+			t.Fatalf("expected %s to include residential & transit groups, got %v", sysName, g.Proxies)
+		}
+	}
+	for _, domName := range []string{"金融服务", "哔哩哔哩"} {
+		g := gmap[domName]
+		if g.Type != "select" || len(g.Proxies) == 0 || g.Proxies[0] != "DIRECT" {
+			t.Fatalf("expected %s to keep DIRECT first, got %v", domName, g.Proxies)
+		}
+		if !has(g.Proxies, "自建-美国家宽") || !has(g.Proxies, "自建-家宽分组") {
+			t.Fatalf("expected %s to also expose residential groups at tail, got %v", domName, g.Proxies)
+		}
+	}
+	if has(gmap["搜狗输入法"].Proxies, "自建-家宽分组") || has(gmap["广告拦截"].Proxies, "自建-家宽分组") {
+		t.Fatalf("搜狗输入法/广告拦截 should NOT contain self residential groups")
+	}
+
+	// Check business also exposes residential groups in 苹果服务, 微软服务, Final
+	scriptBiz, err := CompileScript(model.DefaultCustomGroups("business"), atoms, "business")
+	if err != nil {
+		t.Fatalf("CompileScript business: %v", err)
+	}
+	outBiz, err := exec.Command("node", "-e", scriptBiz+"\nconsole.log(JSON.stringify(processConfig("+string(inBytes)+")));\n").CombinedOutput()
+	if err != nil {
+		t.Fatalf("node biz failed: %v, out: %s", err, string(outBiz))
+	}
+	var procBiz struct {
+		Groups []struct {
+			Name    string   `json:"name"`
+			Type    string   `json:"type"`
+			Proxies []string `json:"proxies"`
+		} `json:"proxy-groups"`
+	}
+	if err := json.Unmarshal(outBiz, &procBiz); err != nil {
+		t.Fatalf("unmarshal biz: %v", err)
+	}
+	for _, g := range procBiz.Groups {
+		if g.Name == "苹果服务" || g.Name == "微软服务" || g.Name == "Final" {
+			if g.Type != "select" || len(g.Proxies) == 0 || g.Proxies[0] != "选择代理" {
+				t.Fatalf("business %s expected select p0=选择代理, got %s %v", g.Name, g.Type, g.Proxies)
+			}
+			if !has(g.Proxies, "自建-美国家宽") || !has(g.Proxies, "自建-家宽分组") {
+				t.Fatalf("business %s expected residential groups, got %v", g.Name, g.Proxies)
+			}
+		}
+	}
+}

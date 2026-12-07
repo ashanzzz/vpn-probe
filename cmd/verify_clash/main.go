@@ -636,10 +636,46 @@ func main() {
 		} else if len(g.Proxies) == 0 || g.Proxies[0] != "选择代理" {
 			appGroupBad++
 			report.Fail(fmt.Sprintf("应用策略组【%s】默认首位不是【选择代理】: proxies=%v", gName, g.Proxies))
+		} else if !isQ {
+			hasResi, hasTransit := false, false
+			for _, m := range g.Proxies {
+				if m == "自建-家宽分组" || m == "自建-美国家宽" {
+					hasResi = true
+				}
+				if m == "自建-线路机" {
+					hasTransit = true
+				}
+			}
+			if !hasResi || !hasTransit {
+				appGroupBad++
+				report.Fail(fmt.Sprintf("应用策略组【%s】缺少自建家宽或线路机分组 (hasResi=%v, hasTransit=%v)", gName, hasResi, hasTransit))
+			}
 		}
 	}
 	if appGroupBad == 0 && appGroupChecked > 0 {
-		report.Pass(fmt.Sprintf("全部 %d 个海外/系统应用策略组均保持 type=select 且默认首位为【选择代理】(杜绝自动跳直连)", appGroupChecked))
+		if isQ {
+			report.Pass(fmt.Sprintf("全部 %d 个海外/系统应用策略组均保持 type=select 且默认首位为【选择代理】(杜绝自动跳直连)", appGroupChecked))
+		} else {
+			report.Pass(fmt.Sprintf("全部 %d 个海外/系统应用策略组均保持 type=select、默认首位【选择代理】且完整包含家宽与线路机分组", appGroupChecked))
+		}
+	}
+	if !isQ && !isBusiness {
+		for _, domName := range []string{"金融服务", "哔哩哔哩", "新浪微博"} {
+			if g, ok := groupMap[domName]; ok {
+				hasResi := false
+				for _, m := range g.Proxies {
+					if m == "自建-家宽分组" || m == "自建-美国家宽" || m == "自建-台湾家宽" {
+						hasResi = true
+						break
+					}
+				}
+				if !strings.EqualFold(g.Type, "select") || len(g.Proxies) == 0 || g.Proxies[0] != "DIRECT" || !hasResi {
+					report.Fail(fmt.Sprintf("国内直连优先组【%s】必须保持 DIRECT 首位且附带家宽可选分组: type=%s p0=%v hasResi=%v", domName, g.Type, g.Proxies[:1], hasResi))
+				} else {
+					report.Pass(fmt.Sprintf("【%s】保持 DIRECT 首位并已挂载自建家宽可选分组", domName))
+				}
+			}
+		}
 	}
 
 	// 3. 严禁任何非 select 自动组(除 自建-送中 空占位)包含 DIRECT

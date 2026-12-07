@@ -278,10 +278,12 @@ type HubPortMapping struct {
 
 // HubPortsResponse :3338 GET /api/lazycat/ports 响应。
 type HubPortsResponse struct {
-	PortLimit int              `json:"port_limit"`
-	PortCount int              `json:"port_count"`
-	Total     int              `json:"total"`
-	Ports     []HubPortMapping `json:"ports"`
+	HostPublicIP string           `json:"host_public_ip,omitempty"`
+	SSHPort      int              `json:"ssh_port,omitempty"`
+	PortLimit    int              `json:"port_limit"`
+	PortCount    int              `json:"port_count"`
+	Total        int              `json:"total"`
+	Ports        []HubPortMapping `json:"ports"`
 }
 
 // HubSingBoxHealth :3338 GET /api/lazycat/singbox/health 响应。
@@ -289,6 +291,7 @@ type HubSingBoxHealth struct {
 	Installed      bool   `json:"Installed"`
 	Running        bool   `json:"Running"`
 	Version        string `json:"Version"`
+	Mode           string `json:"mode,omitempty"`
 	ServiceStatus  string `json:"ServiceStatus"`
 	ListeningPorts []int  `json:"ListeningPorts"`
 }
@@ -502,6 +505,21 @@ func (d *Detector) GetLazyCatSingBoxHealthViaHub(ctx context.Context, instanceID
 		return nil, errors.New("vps-hub client not configured")
 	}
 	return client.GetLazyCatSingBoxHealth(ctx, instanceID)
+}
+
+// ExecInstanceViaHub 经 :3338 统一执行端点（SSH 优先、WS 兜底）在实例上执行只读/管理命令。
+func (d *Detector) ExecInstanceViaHub(ctx context.Context, instanceID, cmd string, timeout time.Duration) (string, error) {
+	d.mu.RLock()
+	client := d.hubClient
+	fn := d.hubExec
+	d.mu.RUnlock()
+	if fn != nil {
+		return fn(ctx, instanceID, cmd, timeout)
+	}
+	if client != nil {
+		return client.ExecInstance(ctx, instanceID, cmd, timeout)
+	}
+	return "", errors.New("vps-hub executor/client not configured")
 }
 
 // DeployLazyCatSingBoxViaHub 经 :3338 在懒猫云 NAT 机上部署原生 sing-box 并映射公网端口。

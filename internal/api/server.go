@@ -1137,6 +1137,65 @@ func (s *APIServer) setupRoutes() {
 		})
 	})
 
+	s.app.Get("/api/monitor/residential/gateway", func(c *fiber.Ctx) error {
+		if s.scheduler == nil {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "scheduler not initialized"})
+		}
+		syncStatus := s.scheduler.GetResidentialSyncStatus()
+		instanceID := strings.TrimSpace(c.Query("instance_id"))
+		if instanceID == "" {
+			instanceID = strings.TrimSpace(syncStatus.InstanceID)
+		}
+		if instanceID == "" {
+			instanceID = "11433"
+		}
+
+		out := fiber.Map{
+			"status":         "ok",
+			"instance_id":    instanceID,
+			"host_public_ip": syncStatus.HostPublicIP,
+			"sync_status":    syncStatus,
+		}
+		if s.vpsMgr == nil {
+			out["status"] = "degraded"
+			out["hub_warning"] = "vps manager not configured"
+			return c.JSON(out)
+		}
+
+		out["heal_status"] = s.vpsMgr.GetResidentialHealStatus()
+
+		hCtx, cancel := context.WithTimeout(c.Context(), 12*time.Second)
+		defer cancel()
+		health, ports, err := s.vpsMgr.GetLazyCatGatewayHealth(hCtx, instanceID)
+		if health != nil {
+			out["singbox_health"] = health
+		}
+		if ports != nil {
+			out["port_limit"] = ports.PortLimit
+			out["port_count"] = ports.Total
+			if ports.Total == 0 && len(ports.Ports) > 0 {
+				out["port_count"] = len(ports.Ports)
+			}
+			out["ssh_port"] = ports.SSHPort
+			if ports.HostPublicIP != "" {
+				out["host_public_ip"] = ports.HostPublicIP
+			}
+			out["ports"] = ports.Ports
+			for _, p := range ports.Ports {
+				if p.PrivatePort == 10020 || strings.Contains(strings.ToLower(p.Remark), "multi-egress") {
+					out["private_port"] = p.PrivatePort
+					out["public_port"] = p.PublicPort
+					break
+				}
+			}
+		}
+		if err != nil {
+			out["status"] = "degraded"
+			out["hub_warning"] = err.Error()
+		}
+		return c.JSON(out)
+	})
+
 	s.app.Post("/api/monitor/residential/refresh", func(c *fiber.Ctx) error {
 		if s.scheduler == nil {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "scheduler not initialized"})
@@ -1831,6 +1890,16 @@ func (s *APIServer) setupRoutes() {
 	s.app.Post("/api/vps/restore", s.handleVPSRestore)
 	s.app.Post("/api/vps/upgrade/safe", s.handleVPSSafeUpgrade)
 	s.app.Post("/api/vps/repair", s.handleVPSRepair)
+
+	// LazyCat 管控面属于 personal-vps-monitor (:3338)；对误发至 vpn-probe (:33335) 的 /api/lazycat/* 返回结构化 JSON 404 指引。
+	s.app.All("/api/lazycat/*", func(c *fiber.Ctx) error {
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
+			"error":            "not_found",
+			"detail":           "LazyCat control-plane endpoints live on personal-vps-monitor (:3338), not vpn-probe (:33335).",
+			"vps_hub_endpoint": c.Path(),
+			"gateway_health":   "/api/monitor/residential/gateway",
+		})
+	})
 
 	// 8. 挂载 React 前端单页应用静态资源 (支持 //go:embed 编译内嵌与 SPA 回退)
 	subFS, err := fs.Sub(web.DistFS, "dist")

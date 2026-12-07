@@ -841,7 +841,7 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 	defer s.residentialMu.Unlock()
 
 	cachePath := s.residentialCachePath()
-	fetched, err := FetchResidentialNodes(ctx, cfg.Monitor.ResidentialSource)
+	fetched, instanceID, hostPublicIP, err := FetchResidentialNodesWithMeta(ctx, cfg.Monitor.ResidentialSource)
 	now := time.Now()
 	if err != nil {
 		s.mu.Lock()
@@ -878,6 +878,12 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 		s.residentialSyncStatus.LastError = ""
 		s.residentialSyncStatus.UsingCacheFallback = false
 		s.residentialSyncStatus.NodeCount = len(fetched)
+		if instanceID != "" {
+			s.residentialSyncStatus.InstanceID = instanceID
+		}
+		if hostPublicIP != "" {
+			s.residentialSyncStatus.HostPublicIP = hostPublicIP
+		}
 		s.mu.Unlock()
 		logger.Debugf("[RESIDENTIAL-SYNC] No changes in residential_nodes (%d nodes), skipping update", len(fetched))
 		return false, nil
@@ -999,6 +1005,12 @@ func (s *Scheduler) RefreshResidentialNodes(ctx context.Context) (bool, error) {
 	s.residentialNodes = append([]config.MonitoredNode(nil), fetched...)
 	s.residentialSyncStatus.Enabled = true
 	s.residentialSyncStatus.SourceURL = cfg.Monitor.ResidentialSource.URL
+	if instanceID != "" {
+		s.residentialSyncStatus.InstanceID = instanceID
+	}
+	if hostPublicIP != "" {
+		s.residentialSyncStatus.HostPublicIP = hostPublicIP
+	}
 	s.residentialSyncStatus.CachePath = cachePath
 	s.residentialSyncStatus.RefreshInterval = cfg.Monitor.ResidentialSource.RefreshInterval
 	s.residentialSyncStatus.UsingCacheFallback = false
@@ -1512,7 +1524,54 @@ func (s *Scheduler) RunAllChecks(ctx context.Context, checkSplit bool) *model.Ba
 		s.incQuota(false, true)
 	}
 
+	s.maybeScheduleResidentialGatewayHeal(resp.Results, len(healthyTransits))
+
 	return resp
+}
+
+// maybeScheduleResidentialGatewayHeal schedules residential shared-gateway NAT port healing asynchronously
+// outside s.checkMu so RunAllChecks never blocks on SSH/hub calls and AutoHealer remains isolated.
+func (s *Scheduler) maybeScheduleResidentialGatewayHeal(results []*model.NodeProbeResult, healthyTransits int) {
+	if s == nil || len(results) == 0 || healthyTransits < 1 {
+		return
+	}
+	s.mu.RLock()
+	mgr := s.vpsMgr
+	instID := s.residentialSyncStatus.InstanceID
+	s.mu.RUnlock()
+	if mgr == nil {
+		return
+	}
+
+	snapshot := make([]*model.NodeProbeResult, 0, len(results))
+	for _, r := range results {
+		if r != nil {
+			snapshot = append(snapshot, r.Clone())
+		}
+	}
+
+	go func(m *vpsmgr.Manager, instanceID string, resSnap []*model.NodeProbeResult, transits int) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		var probeFn func(context.Context, string) *model.NodeProbeResult
+		if s.engine != nil {
+			probeFn = func(pctx context.Context, link string) *model.NodeProbeResult {
+				return s.engine.ProbeOne(pctx, link, true, false, 8)
+			}
+		}
+
+		m.EvaluateResidentialGatewayHeal(ctx, vpsmgr.ResidentialGatewayHealInput{
+			InstanceID:          instanceID,
+			Results:             resSnap,
+			HealthyTransitCount: transits,
+		}, probeFn, func(hctx context.Context) {
+			refreshCtx, rCancel := context.WithTimeout(hctx, 25*time.Second)
+			_, _ = s.RefreshResidentialNodes(refreshCtx)
+			rCancel()
+			s.RunAllChecks(hctx, false)
+		})
+	}(mgr, instID, snapshot, healthyTransits)
 }
 
 // RunSpeedTestOne 仅对指定的单个节点执行测速，避免全局重测浪费带宽与配额

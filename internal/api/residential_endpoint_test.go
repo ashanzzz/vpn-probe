@@ -24,6 +24,8 @@ func TestMonitorResidentialEndpoints(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
+			"instance_id": "11433",
+			"host_public_ip": "167.104.167.151",
 			"nodes": [
 				{
 					"id": 5,
@@ -136,5 +138,50 @@ func TestMonitorResidentialEndpoints(t *testing.T) {
 	respFail, _ := app.Test(reqFail, 5000)
 	if respFail.StatusCode != http.StatusBadGateway {
 		t.Fatalf("expected 502 on upstream failure fallback, got %d", respFail.StatusCode)
+	}
+
+	// 6. Gateway status captures instance_id cleanly without setting identical VPSID on residential nodes
+	reqGW := httptest.NewRequest(http.MethodGet, "/api/monitor/residential/gateway", nil)
+	reqGW.Header.Set("Authorization", "Bearer read-tok")
+	respGW, err := app.Test(reqGW, 5000)
+	if err != nil {
+		t.Fatalf("app.Test gateway: %v", err)
+	}
+	if respGW.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on gateway, got %d", respGW.StatusCode)
+	}
+	var gwBody struct {
+		InstanceID string `json:"instance_id"`
+		HostIP     string `json:"host_public_ip"`
+		Status     string `json:"status"`
+	}
+	if err := json.NewDecoder(respGW.Body).Decode(&gwBody); err != nil {
+		t.Fatalf("decode gateway body: %v", err)
+	}
+	if gwBody.InstanceID != "11433" || gwBody.HostIP != "167.104.167.151" {
+		t.Fatalf("expected instance_id=11433 & host_public_ip=167.104.167.151, got %+v", gwBody)
+	}
+	for _, n := range sched.GetResidentialNodes() {
+		if n.VPSID != "" {
+			t.Fatalf("residential node must NOT carry shared VPSID to prevent identity collapse, got %q", n.VPSID)
+		}
+	}
+
+	// 7. /api/lazycat/* on vpn-probe returns JSON 404 guidance instead of HTML SPA
+	reqLZ := httptest.NewRequest(http.MethodGet, "/api/lazycat/ports", nil)
+	reqLZ.Header.Set("Authorization", "Bearer read-tok")
+	respLZ, err := app.Test(reqLZ, 5000)
+	if err != nil {
+		t.Fatalf("app.Test /api/lazycat/*: %v", err)
+	}
+	if respLZ.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for /api/lazycat/*, got %d", respLZ.StatusCode)
+	}
+	var lzBody map[string]any
+	if err := json.NewDecoder(respLZ.Body).Decode(&lzBody); err != nil {
+		t.Fatalf("expected JSON body on /api/lazycat/* 404, decode err: %v", err)
+	}
+	if lzBody["vps_hub_endpoint"] != "/api/lazycat/ports" {
+		t.Fatalf("unexpected 404 guidance payload: %+v", lzBody)
 	}
 }

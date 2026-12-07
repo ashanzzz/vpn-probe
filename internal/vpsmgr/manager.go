@@ -58,6 +58,11 @@ type Manager struct {
 	autoProvisionLastTry  map[string]time.Time
 	// 可注入的部署函数，便于单测不触达真实机器
 	autoProvisionFn func(ctx context.Context, vpsID string) (*DeployVLESSResponse, error)
+
+	// 家宽总网关异步单飞自愈状态（与线路机 AutoHealer 物理隔离）
+	resiHealMu     sync.Mutex
+	resiHealStatus ResidentialHealStatus
+	resiHealLastAt map[string]time.Time
 }
 
 // SetSubStoreSmokeFunc 注册 Sub-Store 升级后的真实健康校验函数。

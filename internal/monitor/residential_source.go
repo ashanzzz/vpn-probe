@@ -23,6 +23,8 @@ const defaultResidentialCachePath = "./data/residential_nodes.json"
 type ResidentialSyncStatus struct {
 	Enabled            bool      `json:"enabled"`
 	SourceURL          string    `json:"source_url,omitempty"`
+	InstanceID         string    `json:"instance_id,omitempty"`
+	HostPublicIP       string    `json:"host_public_ip,omitempty"`
 	CachePath          string    `json:"cache_path"`
 	RefreshInterval    string    `json:"refresh_interval,omitempty"`
 	NodeCount          int       `json:"node_count"`
@@ -85,14 +87,21 @@ func newResidentialHTTPClient(rawURL string, timeout time.Duration) *http.Client
 // FetchResidentialNodes pulls dynamic LazyCat residential egress nodes from personal-vps-monitor.
 // Supports both structured JSON (format=json) and plain-text VLESS URI list (format=uri).
 func FetchResidentialNodes(ctx context.Context, src config.ResidentialSourceConfig) ([]config.MonitoredNode, error) {
+	nodes, _, _, err := FetchResidentialNodesWithMeta(ctx, src)
+	return nodes, err
+}
+
+// FetchResidentialNodesWithMeta pulls dynamic LazyCat residential egress nodes and returns gateway metadata
+// (instance_id, host_public_ip) without populating VPSID on individual nodes.
+func FetchResidentialNodesWithMeta(ctx context.Context, src config.ResidentialSourceConfig) ([]config.MonitoredNode, string, string, error) {
 	endpoint := strings.TrimSpace(src.URL)
 	if endpoint == "" {
-		return nil, fmt.Errorf("residential_source.url is empty")
+		return nil, "", "", fmt.Errorf("residential_source.url is empty")
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		return nil, "", "", fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json, text/plain;q=0.9")
 
@@ -106,13 +115,13 @@ func FetchResidentialNodes(ctx context.Context, src config.ResidentialSourceConf
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("http get %s: %w", endpoint, err)
+		return nil, "", "", fmt.Errorf("http get %s: %w", endpoint, err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, "", "", fmt.Errorf("read response: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -120,29 +129,34 @@ func FetchResidentialNodes(ctx context.Context, src config.ResidentialSourceConf
 		if len(msg) > 256 {
 			msg = msg[:256] + "..."
 		}
-		return nil, fmt.Errorf("upstream status %d: %s", resp.StatusCode, msg)
+		return nil, "", "", fmt.Errorf("upstream status %d: %s", resp.StatusCode, msg)
 	}
 
-	nodes, err := parseResidentialResponse(body)
+	nodes, instanceID, hostPublicIP, err := parseResidentialResponseWithMeta(body)
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	if len(nodes) == 0 {
-		return nil, fmt.Errorf("upstream returned 0 valid residential nodes")
+		return nil, "", "", fmt.Errorf("upstream returned 0 valid residential nodes")
 	}
-	return nodes, nil
+	return nodes, instanceID, hostPublicIP, nil
 }
 
 func parseResidentialResponse(body []byte) ([]config.MonitoredNode, error) {
+	nodes, _, _, err := parseResidentialResponseWithMeta(body)
+	return nodes, err
+}
+
+func parseResidentialResponseWithMeta(body []byte) ([]config.MonitoredNode, string, string, error) {
 	trimmed := strings.TrimSpace(string(body))
 	if trimmed == "" {
-		return nil, fmt.Errorf("empty response body")
+		return nil, "", "", fmt.Errorf("empty response body")
 	}
 
 	if strings.HasPrefix(trimmed, "{") {
 		var bundle egressSubscriptionBundle
 		if err := json.Unmarshal([]byte(trimmed), &bundle); err != nil {
-			return nil, fmt.Errorf("decode egress json: %w", err)
+			return nil, "", "", fmt.Errorf("decode egress json: %w", err)
 		}
 		var out []config.MonitoredNode
 		seen := make(map[string]bool)
@@ -173,15 +187,16 @@ func parseResidentialResponse(body []byte) ([]config.MonitoredNode, error) {
 		}
 
 		if len(out) == 0 && len(bundle.URILinks) > 0 {
-			return parseResidentialURILines(strings.Join(bundle.URILinks, "\n"))
+			nodes, err := parseResidentialURILines(strings.Join(bundle.URILinks, "\n"))
+			return nodes, strings.TrimSpace(bundle.InstanceID), strings.TrimSpace(bundle.HostPublicIP), err
 		}
-		return out, nil
+		return out, strings.TrimSpace(bundle.InstanceID), strings.TrimSpace(bundle.HostPublicIP), nil
 	}
 
 	if strings.HasPrefix(trimmed, "[") {
 		var direct []config.MonitoredNode
 		if err := json.Unmarshal([]byte(trimmed), &direct); err != nil {
-			return nil, fmt.Errorf("decode residential array json: %w", err)
+			return nil, "", "", fmt.Errorf("decode residential array json: %w", err)
 		}
 		var out []config.MonitoredNode
 		seen := make(map[string]bool)
@@ -206,10 +221,11 @@ func parseResidentialResponse(body []byte) ([]config.MonitoredNode, error) {
 				PrivatePort: n.PrivatePort,
 			})
 		}
-		return out, nil
+		return out, "", "", nil
 	}
 
-	return parseResidentialURILines(trimmed)
+	nodes, err := parseResidentialURILines(trimmed)
+	return nodes, "", "", err
 }
 
 func parseResidentialURILines(raw string) ([]config.MonitoredNode, error) {

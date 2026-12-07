@@ -449,6 +449,9 @@ function processConfig(vpnCfg) {
         members.push(resolved);
       }
     }
+    if (members.length === 0 && spec.proxies.length === 0 && spec.name === '自建-其他线路机') {
+      continue;
+    }
     const group = {
       name: spec.name,
       type: spec.type,
@@ -641,7 +644,7 @@ function processConfig(vpnCfg) {
   // Configure 选择代理: type=select with 自动选择 strictly at index 0 (default), followed by external pools and trailing self-built groups
   const vpnEntry = vpnGroups.find(g => g.name === '选择代理');
   if (vpnEntry) {
-    const allowedAdditions = new Set(vpnUserGroups.filter(g => g.add_to_entry && !isDirtyLeakName(g.name)).map(g => g.name));
+    const allowedAdditions = new Set(vpnUserGroups.filter(g => g.add_to_entry && !isDirtyLeakName(g.name) && existingGroupNames.has(g.name)).map(g => g.name));
     const externalProxies = Array.isArray(vpnEntry.proxies) ? vpnEntry.proxies.filter(n => (!isSelfName(n) && !vpnDefined.has(n)) && n !== '自动选择' && !isDirtyLeakName(n) && !purgedNodeNames.has(n)) : [];
     const selfAdditions = Array.from(allowedAdditions);
     

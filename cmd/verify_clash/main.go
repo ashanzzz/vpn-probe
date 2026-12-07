@@ -461,18 +461,18 @@ func main() {
 			{"自建-送中", []string{"自建-送中分组"}},
 		}
 		// 严苛验证: Q 订阅绝不允许出现任何家宽策略组
-		for _, forbidden := range []string{"自建-美国家宽", "自建-美国和美国家宽", "自建-日本家宽", "自建-日本和日本家宽", "自建-其他", "自建-台湾家宽", "自建-台湾家宽分组", "自建-家宽分组"} {
+		for _, forbidden := range []string{"自建-美国家宽", "自建-美国和美国家宽", "自建-日本家宽", "自建-日本和日本家宽", "自建-其他家宽", "自建-其他", "自建-台湾家宽", "自建-台湾家宽分组", "自建-家宽分组"} {
 			if groupNameSet[forbidden] {
 				report.Fail(fmt.Sprintf("Q 订阅违背 0 住宅硬隔离规范: 包含家宽分组【%s】", forbidden))
 			}
 		}
 	} else if isBusiness {
-		// Business 订阅遵循纯自建全栈规范 (包含自建线路+美日台家宽+自建不送中+自建送中)
+		// Business 订阅遵循纯自建全栈规范 (包含自建线路+美日台其他家宽+自建不送中+自建送中)
 		requiredSpecs = []groupSpec{
 			{"自建-线路机", []string{"自建-线路分组"}},
 			{"自建-美国家宽", []string{"自建-美国和美国家宽", "自建-美国家宽分组"}},
 			{"自建-日本家宽", []string{"自建-日本和日本家宽", "自建-日本家宽分组"}},
-			{"自建-其他", []string{"自建-其他分组"}},
+			{"自建-其他家宽", []string{"自建-其他", "自建-其他分组"}},
 			{"自建-台湾家宽", []string{"自建-台湾家宽分组"}},
 			{"自建-家宽分组", []string{"自建-家宽"}},
 			{"自建-不送中", []string{"自建-不送中分组"}},
@@ -483,7 +483,7 @@ func main() {
 			{"自建-线路机", []string{"自建-线路分组"}},
 			{"自建-美国家宽", []string{"自建-美国和美国家宽", "自建-美国家宽分组"}},
 			{"自建-日本家宽", []string{"自建-日本和日本家宽", "自建-日本家宽分组"}},
-			{"自建-其他", []string{"自建-其他分组"}},
+			{"自建-其他家宽", []string{"自建-其他", "自建-其他分组"}},
 			{"自建-台湾家宽", []string{"自建-台湾家宽分组"}},
 			{"自建-家宽分组", []string{"自建-家宽"}},
 			{"自建-送中", []string{"自建-送中分组"}},
@@ -582,7 +582,7 @@ func main() {
 	bahaGroup := groupMap["巴哈姆特"]
 	hasTWInBaha := false
 	for _, p := range bahaGroup.Proxies {
-		if p == "自建-台湾家宽" || p == "自建-台湾家宽分组" || p == "自建-其他" || p == "自建-其他家宽分组" {
+		if p == "自建-台湾家宽" || p == "自建-台湾家宽分组" || p == "自建-其他家宽" || p == "自建-其他" || p == "自建-其他家宽分组" {
 			hasTWInBaha = true
 			break
 		}
@@ -790,6 +790,39 @@ func main() {
 	if dirtyInTransit == 0 && len(transitGroup.Proxies) > 0 {
 		report.Pass(fmt.Sprintf("【%s】内容纯净 (全为纯骨干直连专线: %v)", transitGroupName, transitGroup.Proxies))
 	}
+	if otherTransitGrp, ok := groupMap["自建-其他线路机"]; ok {
+		dirtyOtherTransit := 0
+		for _, p := range otherTransitGrp.Proxies {
+			if strings.Contains(p, "家宽") || strings.Contains(p, "➔") || p == "DIRECT" {
+				dirtyOtherTransit++
+				report.Fail(fmt.Sprintf("【自建-其他线路机】混入非骨干或直连节点: %s", p))
+			}
+		}
+		if dirtyOtherTransit == 0 && len(otherTransitGrp.Proxies) > 0 {
+			report.Pass(fmt.Sprintf("【自建-其他线路机】内容纯净 (非港美日骨干线路: %v)", otherTransitGrp.Proxies))
+		}
+	}
+	if !isQ {
+		otherResiName := "自建-其他家宽"
+		if _, ok := groupMap[otherResiName]; !ok {
+			otherResiName = "自建-其他"
+		}
+		if otherResiGrp, ok := groupMap[otherResiName]; ok {
+			badOtherResi := 0
+			for _, p := range otherResiGrp.Proxies {
+				if p == "DIRECT" {
+					badOtherResi++
+					report.Fail(fmt.Sprintf("【%s】含 DIRECT 占位", otherResiName))
+				} else if !strings.Contains(p, "家宽") && !strings.Contains(p, "动态") && !strings.Contains(p, "➔") {
+					badOtherResi++
+					report.Fail(fmt.Sprintf("【%s】混入非家宽节点: %s", otherResiName, p))
+				}
+			}
+			if badOtherResi == 0 && len(otherResiGrp.Proxies) > 0 {
+				report.Pass(fmt.Sprintf("【%s】100%% 纯净其他区家宽 (共 %d 个节点, 与线路机清晰隔离)", otherResiName, len(otherResiGrp.Proxies)))
+			}
+		}
+	}
 
 	if !isQ {
 		// 2. 全量家宽总池校验
@@ -921,7 +954,7 @@ func main() {
 	// 6. 送中隔离性校验
 	cleanGroupNames := []string{"自建-线路机", "自建-送中"}
 	if !isQ {
-		cleanGroupNames = append(cleanGroupNames, "自建-美国和美国家宽", "自建-日本和日本家宽", "自建-其他", "自建-家宽分组", "自建-台湾家宽分组", "不送中", "自建-不送中")
+		cleanGroupNames = append(cleanGroupNames, "自建-美国和美国家宽", "自建-日本和日本家宽", "自建-其他家宽", "自建-其他", "自建-家宽分组", "自建-台湾家宽分组", "不送中", "自建-不送中", "自建-其他线路机")
 	}
 	leakCount := 0
 	for _, gName := range cleanGroupNames {

@@ -97,8 +97,11 @@ func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) er
 	requiredAshan := map[string][]string{}
 	for _, g := range groupsAshan {
 		if g.Enabled {
-			expectedAshan = append(expectedAshan, g.DisplayName)
 			matched := orch.EvaluateGroupAtoms(g.Filter)
+			if g.DisplayName == "自建-其他线路机" && len(matched) == 0 {
+				continue
+			}
+			expectedAshan = append(expectedAshan, g.DisplayName)
 			for _, a := range matched {
 				requiredAshan[g.DisplayName] = append(requiredAshan[g.DisplayName], a.Name)
 			}
@@ -109,13 +112,18 @@ func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) er
 	requiredQ := map[string][]string{}
 	for _, g := range groupsQ {
 		if g.Enabled {
-			expectedQ = append(expectedQ, g.DisplayName)
 			matched := orch.EvaluateGroupAtoms(g.Filter)
+			qCount := 0
 			for _, a := range matched {
 				if a.Kind == "transit" && model.ResolveTransitTier(a) != "S" && !strings.Contains(a.Name, "家宽") && !strings.Contains(strings.ToLower(a.Name), "resi") {
 					requiredQ[g.DisplayName] = append(requiredQ[g.DisplayName], a.Name)
+					qCount++
 				}
 			}
+			if g.DisplayName == "自建-其他线路机" && qCount == 0 {
+				continue
+			}
+			expectedQ = append(expectedQ, g.DisplayName)
 		}
 	}
 
@@ -123,13 +131,18 @@ func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) er
 	requiredBusiness := map[string][]string{}
 	for _, g := range groupsBusiness {
 		if g.Enabled {
-			expectedBusiness = append(expectedBusiness, g.DisplayName)
 			matched := orch.EvaluateGroupAtoms(g.Filter)
+			bCount := 0
 			for _, a := range matched {
 				if businessAtomSet[a.Name] {
 					requiredBusiness[g.DisplayName] = append(requiredBusiness[g.DisplayName], a.Name)
+					bCount++
 				}
 			}
+			if g.DisplayName == "自建-其他线路机" && bCount == 0 {
+				continue
+			}
+			expectedBusiness = append(expectedBusiness, g.DisplayName)
 		}
 	}
 

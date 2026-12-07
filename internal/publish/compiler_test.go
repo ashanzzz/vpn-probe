@@ -1326,3 +1326,91 @@ func TestCompileScript_SystemAndDomesticGroupsIncludeResidentialInAshanAndBusine
 		}
 	}
 }
+
+func TestCompileScript_OtherResiVsOtherTransitSeparation(t *testing.T) {
+	baseAtoms := []model.AtomNode{
+		{Name: "HK-HKG3-NAT", Kind: "transit", Country: "HK", Tier: "S", IsSelf: true},
+		{Name: "JP-ACCK-SB", Kind: "transit", Country: "JP", Tier: "A", IsSelf: true},
+		{Name: "🇭🇰 中国香港-HKT动态家宽", Kind: "residential", Country: "HK", IsSelf: true},
+		{Name: "🇵🇭 菲律宾-DITO动态家宽", Kind: "residential", Country: "PH", IsSelf: true},
+		{Name: "🇸🇬 新加坡-StarHub动态家宽", Kind: "residential", Country: "SG", IsSelf: true},
+	}
+	inputNoOtherTransit := map[string]any{
+		"proxies": []map[string]any{
+			{"name": "HK-HKG3-NAT"},
+			{"name": "JP-ACCK-SB"},
+			{"name": "🇭🇰 中国香港-HKT动态家宽"},
+			{"name": "🇵🇭 菲律宾-DITO动态家宽"},
+			{"name": "🇸🇬 新加坡-StarHub动态家宽"},
+			{"name": "DE-Transit-01"},
+		},
+		"proxy-groups": []map[string]any{
+			{"name": "选择代理", "type": "select", "proxies": []string{"自动选择", "HK-HKG3-NAT"}},
+			{"name": "自动选择", "type": "url-test", "proxies": []string{"HK-HKG3-NAT"}},
+		},
+		"rules": []string{"MATCH,选择代理"},
+	}
+	b, _ := json.Marshal(inputNoOtherTransit)
+
+	// 1. When 0 other-region transit nodes exist, 自建-其他线路机 is omitted (no empty DIRECT leak, no dangling ref in 选择代理),
+	//    while 自建-其他家宽 collects HK, PH, SG residential nodes.
+	s1, err := CompileScript(model.DefaultCustomGroups("ashan"), baseAtoms, "ashan")
+	if err != nil {
+		t.Fatalf("CompileScript: %v", err)
+	}
+	out1, err := exec.Command("node", "-e", s1+"\nconsole.log(JSON.stringify(processConfig("+string(b)+")));\n").CombinedOutput()
+	if err != nil {
+		t.Fatalf("node s1 failed: %v, out: %s", err, string(out1))
+	}
+	var p1 struct {
+		Groups []struct {
+			Name    string   `json:"name"`
+			Proxies []string `json:"proxies"`
+		} `json:"proxy-groups"`
+	}
+	if err := json.Unmarshal(out1, &p1); err != nil {
+		t.Fatalf("unmarshal p1: %v", err)
+	}
+	gm1 := map[string][]string{}
+	for _, g := range p1.Groups {
+		gm1[g.Name] = g.Proxies
+	}
+	if _, exists := gm1["自建-其他线路机"]; exists {
+		t.Fatalf("expected 自建-其他线路机 omitted when 0 other-region transit nodes exist, got %v", gm1["自建-其他线路机"])
+	}
+	for _, ref := range gm1["选择代理"] {
+		if ref == "自建-其他线路机" {
+			t.Fatalf("选择代理 has dangling ref 自建-其他线路机")
+		}
+	}
+	otherResi := gm1["自建-其他家宽"]
+	if len(otherResi) != 3 {
+		t.Fatalf("expected 自建-其他家宽 to include HK, PH, SG residential (3), got %v", otherResi)
+	}
+
+	// 2. When a DE transit node is added, 自建-其他线路机 appears with ONLY DE-Transit-01 (no residential nodes).
+	withOtherTransit := append(append([]model.AtomNode(nil), baseAtoms...), model.AtomNode{Name: "DE-Transit-01", Kind: "transit", Country: "DE", Tier: "A", IsSelf: true})
+	s2, err := CompileScript(model.DefaultCustomGroups("ashan"), withOtherTransit, "ashan")
+	if err != nil {
+		t.Fatalf("CompileScript s2: %v", err)
+	}
+	out2, err := exec.Command("node", "-e", s2+"\nconsole.log(JSON.stringify(processConfig("+string(b)+")));\n").CombinedOutput()
+	if err != nil {
+		t.Fatalf("node s2 failed: %v, out: %s", err, string(out2))
+	}
+	var p2 struct {
+		Groups []struct {
+			Name    string   `json:"name"`
+			Proxies []string `json:"proxies"`
+		} `json:"proxy-groups"`
+	}
+	_ = json.Unmarshal(out2, &p2)
+	gm2 := map[string][]string{}
+	for _, g := range p2.Groups {
+		gm2[g.Name] = g.Proxies
+	}
+	ot := gm2["自建-其他线路机"]
+	if len(ot) != 1 || ot[0] != "DE-Transit-01" {
+		t.Fatalf("expected 自建-其他线路机 to contain only [DE-Transit-01], got %v", ot)
+	}
+}

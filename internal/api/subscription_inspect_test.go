@@ -58,9 +58,12 @@ proxy-groups:
   - name: "自建-不送中"
     type: select
     proxies: ["JP--ACCK-SB"]
-  - name: "自建-其他"
+  - name: "自建-其他家宽"
     type: select
     proxies: ["LZ-US-Pavlov-家宽"]
+  - name: "自建-其他线路机"
+    type: url-test
+    proxies: ["SG-Transit-01"]
   - name: "外部-节点"
     type: select
     proxies: ["ext-provider-a-us01"]
@@ -152,8 +155,8 @@ rule-providers:
 	if out.TotalProxies != 6 {
 		t.Errorf("expected 6 proxies, got %d", out.TotalProxies)
 	}
-	if out.TotalGroups != 5 {
-		t.Errorf("expected 5 groups, got %d", out.TotalGroups)
+	if out.TotalGroups != 6 {
+		t.Errorf("expected 6 groups, got %d", out.TotalGroups)
 	}
 	if len(out.Rules) != 3 {
 		t.Errorf("expected 3 rules, got %d", len(out.Rules))
@@ -196,13 +199,13 @@ rule-providers:
 				}
 			}
 		}
-		if g.Name == "自建-其他" {
+		if g.Name == "自建-其他家宽" {
 			foundOther = true
 			if g.IsExternal {
-				t.Errorf("expected 自建-其他 to have IsExternal=false")
+				t.Errorf("expected 自建-其他家宽 to have IsExternal=false")
 			}
 			if g.Category != "self_resi" {
-				t.Errorf("expected 自建-其他 to have Category='self_resi', got %q", g.Category)
+				t.Errorf("expected 自建-其他家宽 to have Category='self_resi', got %q", g.Category)
 			}
 			hasTag := false
 			for _, tag := range g.Tags {
@@ -212,7 +215,12 @@ rule-providers:
 				}
 			}
 			if !hasTag {
-				t.Errorf("expected 自建-其他 to have tag '自建·其他家宽', got %v", g.Tags)
+				t.Errorf("expected 自建-其他家宽 to have tag '自建·其他家宽', got %v", g.Tags)
+			}
+		}
+		if g.Name == "自建-其他线路机" {
+			if g.IsExternal || g.Category != "self_backbone" {
+				t.Errorf("expected 自建-其他线路机 to be self_backbone, got ext=%v cat=%q", g.IsExternal, g.Category)
 			}
 		}
 		if g.Name == "自建-美国家宽" {

@@ -21,16 +21,17 @@ func TestCustomGroupValidate(t *testing.T) {
 func TestDefaultCustomGroups_Ashan(t *testing.T) {
 	groups := DefaultCustomGroups("ashan")
 	expectedNames := map[string]string{
-		"ashan-transit":     "自建-线路机",
-		"ashan-transit-s":   "自建-顶级线路(S)",
-		"ashan-transit-a":   "自建-一般线路(A)",
-		"ashan-us-resi":     "自建-美国家宽",
-		"ashan-jp-resi":     "自建-日本家宽",
-		"ashan-tw-resi":     "自建-台湾家宽",
-		"ashan-other":       "自建-其他",
-		"ashan-residential": "自建-家宽分组",
-		"ashan-clean":       "自建-不送中",
-		"ashan-china-leak":  "自建-送中",
+		"ashan-transit":       "自建-线路机",
+		"ashan-transit-s":     "自建-顶级线路(S)",
+		"ashan-transit-a":     "自建-一般线路(A)",
+		"ashan-transit-other": "自建-其他线路机",
+		"ashan-us-resi":       "自建-美国家宽",
+		"ashan-jp-resi":       "自建-日本家宽",
+		"ashan-tw-resi":       "自建-台湾家宽",
+		"ashan-other":         "自建-其他家宽",
+		"ashan-residential":   "自建-家宽分组",
+		"ashan-clean":         "自建-不送中",
+		"ashan-china-leak":    "自建-送中",
 	}
 
 	for _, g := range groups {
@@ -42,11 +43,20 @@ func TestDefaultCustomGroups_Ashan(t *testing.T) {
 		if g.DisplayName != expectedDisplayName {
 			t.Errorf("group %s: expected DisplayName %q, got %q", g.Name, expectedDisplayName, g.DisplayName)
 		}
-		if g.Name == "ashan-us-resi" || g.Name == "ashan-jp-resi" || g.Name == "ashan-tw-resi" {
+		if g.Name == "ashan-us-resi" || g.Name == "ashan-jp-resi" || g.Name == "ashan-tw-resi" || g.Name == "ashan-other" {
 			for _, kind := range g.Filter.Kinds {
 				if kind == "transit" {
 					t.Errorf("group %s should NOT contain 'transit' kind in kinds filter: %v", g.Name, g.Filter.Kinds)
 				}
+			}
+		}
+		if g.Name == "ashan-other" {
+			want := map[string]bool{"HK": true, "PH": true, "SG": true, "KR": true}
+			for _, c := range g.Filter.Countries {
+				delete(want, c)
+			}
+			if len(want) > 0 {
+				t.Errorf("ashan-other missing countries %v in %v", want, g.Filter.Countries)
 			}
 		}
 	}

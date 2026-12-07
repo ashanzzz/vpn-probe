@@ -420,7 +420,7 @@ func (s *Scheduler) uniqueStateKeyLocked(n config.MonitoredNode, currentKey stri
 			}
 		}
 	}
-	ep := model.NodeEndpointKey(n.URL)
+	ep := nodeIdentityKey(n.URL)
 	if vpsID := strings.TrimSpace(n.VPSID); vpsID != "" {
 		cand := base + "#vps:" + vpsID
 		if existing, ok := s.nodeStates[cand]; !ok || existing == nil || cand == currentKey || monitoredNodeSameIdentity(existing.Config, n) {
@@ -448,7 +448,7 @@ func (s *Scheduler) canonicalNodeIDFor(n config.MonitoredNode, stateKey string) 
 		return model.StableNodeID(tmp)
 	}
 	if stateKey != "" && n.Name != "" && stateKey != n.Name {
-		if ep := model.NodeEndpointKey(n.URL); ep != "" {
+		if ep := nodeIdentityKey(n.URL); ep != "" {
 			return n.Name + "|" + ep
 		}
 		return stateKey
@@ -475,12 +475,17 @@ func (s *Scheduler) findStateByProbeResultLocked(res *model.NodeProbeResult) (st
 		}
 		rh, rp, rs := parseEndpoint(res.OriginalURL)
 		if rh != "" && rp > 0 {
+			ru := parseURLUser(res.OriginalURL)
 			for key, st := range s.nodeStates {
 				if st == nil {
 					continue
 				}
 				sh, sp, ss := parseEndpoint(st.Config.URL)
 				if sh == rh && sp == rp && (rs == "" || ss == "" || rs == ss) {
+					su := parseURLUser(st.Config.URL)
+					if ru != "" && su != "" && ru != su {
+						continue
+					}
 					return key, st
 				}
 			}
@@ -519,12 +524,20 @@ func (s *Scheduler) findStateByQueryDetailedLocked(target string) (string, *Node
 	if st, ok := s.nodeStates[target]; ok && st != nil {
 		return target, st, false
 	}
+	tu := parseURLUser(target)
 	epTarget := model.NodeEndpointKey(target)
 	for key, st := range s.nodeStates {
 		if st == nil {
 			continue
 		}
-		if st.Config.URL == target || (epTarget != "" && model.NodeEndpointKey(st.Config.URL) == epTarget) {
+		if st.Config.URL == target {
+			return key, st, false
+		}
+		if epTarget != "" && model.NodeEndpointKey(st.Config.URL) == epTarget {
+			su := parseURLUser(st.Config.URL)
+			if tu != "" && su != "" && tu != su {
+				continue
+			}
 			return key, st, false
 		}
 	}

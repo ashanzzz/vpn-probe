@@ -36,6 +36,15 @@ func (s *Scheduler) GetRateSnapshots() map[string]model.OfflineRateSnapshot {
 	return out
 }
 
+// nodeURLRemovalKey 返回用于离线率剔除匹配的规范化 URL 端点键：
+// 携带用户凭据/UUID 的节点（如单端口多 UUID 家宽）保留完整 identity key，防止单个 UUID 剔除连坐同端口全部出口。
+func nodeURLRemovalKey(rawURL string) string {
+	if parseURLUser(rawURL) != "" {
+		return nodeIdentityKey(rawURL)
+	}
+	return model.NodeEndpointKey(rawURL)
+}
+
 // IsNodeRemoved 判断节点当前是否被离线率规则剔除发布（优先精确匹配 node_id，其次匹配 URL/端点；不再把名称当全局唯一键）。
 func (s *Scheduler) IsNodeRemoved(nodeID, name, rawURL string) bool {
 	s.mu.RLock()
@@ -46,7 +55,7 @@ func (s *Scheduler) IsNodeRemoved(nodeID, name, rawURL string) bool {
 	if rawURL != "" && s.removedNodeURLs != nil && s.removedNodeURLs[rawURL] {
 		return true
 	}
-	if ep := model.NodeEndpointKey(rawURL); ep != "" && s.removedNodeURLs != nil && s.removedNodeURLs[ep] {
+	if ep := nodeURLRemovalKey(rawURL); ep != "" && s.removedNodeURLs != nil && s.removedNodeURLs[ep] {
 		return true
 	}
 	if nodeID == "" && rawURL == "" && name != "" && s.removedNodeIDs[name] {
@@ -184,7 +193,7 @@ func (s *Scheduler) evaluateOfflineRates(ctx context.Context, runID string, engi
 			removedIDs[ni.nodeID] = true
 			if ni.url != "" {
 				removedURLs[ni.url] = true
-				if ep := model.NodeEndpointKey(ni.url); ep != "" {
+				if ep := nodeURLRemovalKey(ni.url); ep != "" {
 					removedURLs[ep] = true
 				}
 			}
@@ -423,7 +432,7 @@ func (pol FiveGroupPolicy) nodeRemoved(r *model.NodeProbeResult) bool {
 	if pol.RemovedURLs != nil && pol.RemovedURLs[r.OriginalURL] {
 		return true
 	}
-	if ep := model.NodeEndpointKey(r.OriginalURL); ep != "" && pol.RemovedURLs != nil && pol.RemovedURLs[ep] {
+	if ep := nodeURLRemovalKey(r.OriginalURL); ep != "" && pol.RemovedURLs != nil && pol.RemovedURLs[ep] {
 		return true
 	}
 	if pol.RemovedNames != nil && pol.RemovedNames[r.Name] {

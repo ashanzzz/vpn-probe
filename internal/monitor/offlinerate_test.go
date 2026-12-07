@@ -426,3 +426,22 @@ func TestSchedulerMultiNATIsolationAndOfflineRate(t *testing.T) {
 		t.Fatalf("expected 10919 and duplicate-named 10920 to stay published while 10674 removed, got %v", payload.TransitNodes)
 	}
 }
+
+func TestFiveGroupPolicy_SinglePortMultiUUIDRemovalIsolated(t *testing.T) {
+	u1 := "vless://11111111-1111-1111-1111-111111111111@142.91.108.251:32394#US-Resi-1"
+	u2 := "vless://22222222-2222-2222-2222-222222222222@142.91.108.251:32394#JP-Resi-2"
+	r1 := &model.NodeProbeResult{Name: "US-Resi-1", OriginalURL: u1, ExitCountry: "US", Online: true, IsSelf: true}
+	r2 := &model.NodeProbeResult{Name: "JP-Resi-2", OriginalURL: u2, ExitCountry: "JP", Online: true, IsSelf: true}
+
+	pol := FiveGroupPolicy{
+		RemovedIDs:  map[string]bool{model.StableNodeID(r1): true},
+		RemovedURLs: map[string]bool{u1: true, nodeURLRemovalKey(u1): true},
+	}
+	payload := ClassifyIntoFiveGroupsWithPolicy(nil, []*model.NodeProbeResult{r1, r2}, nil, pol)
+	if len(payload.USResiNodes) != 0 {
+		t.Fatalf("expected removed UUID 1 to be excluded, got us=%v", payload.USResiNodes)
+	}
+	if len(payload.JPResiNodes) != 1 || payload.JPResiNodes[0] != u2 {
+		t.Fatalf("expected sibling UUID 2 on same single-port endpoint to stay published, got jp=%v", payload.JPResiNodes)
+	}
+}

@@ -231,3 +231,17 @@ func TestManager_ReconcileAndBackfill_SyncsUpdatedCredentials(t *testing.T) {
 		t.Fatalf("config.yaml not synced with extracted VLESS URL: got %q, want %q", updatedCfg.Monitor.Nodes[0].URL, infos[0].VLESSUrl)
 	}
 }
+
+func TestSelectMatchingExtractedLink_PreservesExplicitPortAgainstFallback(t *testing.T) {
+	info := &SoftwareInfo{
+		IP: "38.175.222.44",
+		Proxies: []*ExtractedProxy{
+			{Port: 36563, PublicPort: 36563, Protocol: "vless", Security: "reality", Network: "tcp", Link: "vless://u@38.175.222.44:36563?security=reality&pbk=BAD#US-ACCK-4837"},
+		},
+		VLESSUrl: "vless://u@38.175.222.44:36563?security=reality&pbk=BAD#US-ACCK-4837",
+	}
+	existing := "vless://u@38.175.222.44:36564?security=reality&pbk=GOOD#US-ACCK-4837"
+	if got := selectMatchingExtractedLink(info, existing, 36564, 0); got != "" {
+		t.Fatalf("expected mismatching fallback port 36563 not to overwrite explicit port 36564, got %q", got)
+	}
+}

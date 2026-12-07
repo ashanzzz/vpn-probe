@@ -762,6 +762,15 @@ func selectMatchingExtractedLink(info *SoftwareInfo, existingURL string, cfgPubP
 		}
 	}
 	if strings.HasPrefix(info.VLESSUrl, "vless://") {
+		wantPort := cfgPubPort
+		if _, ep, ok := parseHostPortFromURL(existingURL); ok && ep > 0 {
+			wantPort = ep
+		}
+		if _, lp, ok := parseHostPortFromURL(info.VLESSUrl); ok && lp > 0 && wantPort > 0 && lp != wantPort {
+			// 多代理软件共存场景（例如 sing-box 与 3x-ui xray 分别监听不同端口），
+			// 未匹配到现有配置端口时禁止用另一端口的回退链接覆盖现有端口。
+			return ""
+		}
 		if wantTransport != "" || wantSecurity != "" {
 			if lu, err := url.Parse(info.VLESSUrl); err == nil {
 				lt := strings.ToLower(lu.Query().Get("type"))

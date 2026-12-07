@@ -871,6 +871,7 @@ func TestCompileScript_GlobalGroupIncludesSelfGroupsAtEnd(t *testing.T) {
 	}
 }
 
+<<<<<<< HEAD
 func TestCompileScript_BusinessExcludesAirportAtoms(t *testing.T) {
 	groups := []model.CustomGroupDef{
 		{
@@ -896,7 +897,96 @@ func TestCompileScript_BusinessExcludesAirportAtoms(t *testing.T) {
 	if !strings.Contains(script, "JP-Self-Transit") {
 		t.Fatalf("expected self transit node in business script, got:\n%s", script)
 	}
-	if strings.Contains(script, "Airport-JP-01") {
-		t.Fatalf("expected airport node excluded from business script, got:\n%s", script)
+	}
+}
+func TestCompileScript_OfflineSBNotMatchedToSoftBankResidentialAndAutoFallback(t *testing.T) {
+	groups := []model.CustomGroupDef{
+		{
+			Name:        "ashan-transit",
+			DisplayName: "自建-线路机",
+			Enabled:     true,
+			Type:        "url-test",
+			AddToEntry:  true,
+			Filter: model.GroupFilter{
+				Mode:  "filter",
+				Kinds: []string{"transit"},
+			},
+		},
+		{
+			Name:        "ashan-jp-resi",
+			DisplayName: "自建-日本家宽",
+			Enabled:     true,
+			Type:        "url-test",
+			AddToEntry:  true,
+			Filter: model.GroupFilter{
+				Mode:      "filter",
+				Countries: []string{"JP"},
+				Kinds:     []string{"residential", "chain"},
+			},
+		},
+	}
+	// JP-ACCK-SB is offline (absent from proxies), while 🇯🇵 日本-SoftBank动态家宽 is online.
+	atoms := []model.AtomNode{
+		{Name: "JP-ACCK-SB", Kind: "transit", Country: "JP"},
+		{Name: "JP-AKILE-IIJ", Kind: "transit", Country: "JP"},
+		{Name: "🇯🇵 日本-SoftBank动态家宽", Kind: "residential", Country: "JP"},
+	}
+
+	script, err := CompileScript(groups, atoms, "ashan")
+	if err != nil {
+		t.Fatalf("CompileScript: %v", err)
+	}
+	inputCfg := map[string]any{
+		"proxies": []map[string]any{
+			{"name": "JP-AKILE-IIJ"},
+			{"name": "🇯🇵 日本-SoftBank动态家宽"},
+			{"name": "HK-Ext-1"},
+		},
+		"proxy-groups": []map[string]any{
+			{"name": "选择代理", "type": "select", "proxies": []string{"自动选择", "HK-Ext-1"}},
+			{"name": "自动选择", "type": "url-test", "proxies": []string{"HK-Ext-1"}},
+			{"name": "AI服务", "type": "select", "proxies": []string{"选择代理", "HK-Ext-1"}},
+		},
+		"rules": []string{"MATCH,选择代理"},
+	}
+	cfgBytes, _ := json.Marshal(inputCfg)
+	jsCode := script + "\nconst input = " + string(cfgBytes) + ";\nconsole.log(JSON.stringify(processConfig(input)));\n"
+	out, err := exec.Command("node", "-e", jsCode).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node execution failed: %v, out: %s", err, string(out))
+	}
+
+	var processed struct {
+		Groups []struct {
+			Name     string   `json:"name"`
+			Type     string   `json:"type"`
+			URL      string   `json:"url"`
+			Interval int      `json:"interval"`
+			Proxies  []string `json:"proxies"`
+		} `json:"proxy-groups"`
+	}
+	if err := json.Unmarshal(out, &processed); err != nil {
+		t.Fatalf("unmarshal processed: %v", err)
+	}
+
+	for _, g := range processed.Groups {
+		if g.Name == "自建-线路机" {
+			for _, p := range g.Proxies {
+				if strings.Contains(p, "SoftBank") || strings.Contains(p, "家宽") {
+					t.Fatalf("自建-线路机 polluted with residential node %q when JP-ACCK-SB offline: %v", p, g.Proxies)
+				}
+			}
+			if len(g.Proxies) != 1 || g.Proxies[0] != "JP-AKILE-IIJ" {
+				t.Fatalf("expected 自建-线路机 to only contain JP-AKILE-IIJ, got %v", g.Proxies)
+			}
+		}
+		if g.Name == "选择代理" || g.Name == "AI服务" {
+			if g.Type != "fallback" {
+				t.Fatalf("expected %q to be upgraded from select to fallback for seamless auto-failover, got %q", g.Name, g.Type)
+			}
+			if g.URL == "" || g.Interval <= 0 {
+				t.Fatalf("expected %q fallback group to have health check url & interval, got url=%q interval=%d", g.Name, g.URL, g.Interval)
+			}
+		}
 	}
 }

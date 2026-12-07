@@ -193,7 +193,13 @@ function normalizeChainName(name) {
   return left + ' ➔ ' + right;
 }
 
+function isResidentialCandidateName(name) {
+  const s = String(name || '');
+  return s.includes('家宽') || s.includes('住宅') || s.includes('动态') || /\b(Native|Residential)\b/i.test(s);
+}
+
 function transitMatchesCandidate(candidate, query) {
+  if (isResidentialCandidateName(candidate) || isResidentialCandidateName(query)) return false;
   const cClean = stripLeadingSymbols(candidate).toLowerCase();
   const qClean = stripLeadingSymbols(query).toLowerCase();
   if (!cClean || !qClean) return false;
@@ -568,6 +574,11 @@ function processConfig(vpnCfg) {
           }
         }
         g.proxies = finalProxies;
+        if (g.type === 'select') {
+          g.type = 'fallback';
+          if (!g.url) g.url = 'http://www.gstatic.com/generate_204';
+          if (!g.interval) g.interval = 300;
+        }
       }
     }
 
@@ -596,6 +607,11 @@ function processConfig(vpnCfg) {
     vpnEntry.proxies = finalEntryProxies;
     if (!Array.isArray(vpnEntry.proxies) || vpnEntry.proxies.length === 0) {
       vpnEntry.proxies = ['DIRECT'];
+    }
+    if (vpnEntry.type === 'select') {
+      vpnEntry.type = 'fallback';
+      if (!vpnEntry.url) vpnEntry.url = 'http://www.gstatic.com/generate_204';
+      if (!vpnEntry.interval) vpnEntry.interval = 300;
     }
   }
 

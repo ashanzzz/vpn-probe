@@ -224,10 +224,10 @@ func (h *Healer) BuildFullMeshRegionalChains(transitNodes []*model.NodeProbeResu
 		return chains
 	}
 
-	// 1. 提取所有健康的线路机 (忽略静默待命的救活节点，排除送中节点)
+	// 1. 提取所有非送中、非待命救活的主力线路机（无论此刻探针是否在线，全部下发给 Clash 由 url-test/fallback 原生切换）
 	var activeTransits []*model.NodeProbeResult
 	for _, t := range transitNodes {
-		if t == nil || !t.Online || t.ChinaExit {
+		if t == nil || t.ChinaExit {
 			continue
 		}
 		// 忽略处于静默待命的救活节点
@@ -241,10 +241,10 @@ func (h *Healer) BuildFullMeshRegionalChains(transitNodes []*model.NodeProbeResu
 		return chains
 	}
 
-	// 2. 遍历家宽，每一个自有中转机全量把所有家宽链式代理
+	// 2. 遍历家宽，每一个自有中转机全量把所有非送中家宽链式代理（不再因离线剔除）
 	seen := make(map[string]bool)
 	for _, r := range resiNodes {
-		if r == nil || (!r.Online && r.Diagnostic != nil && r.Diagnostic.FaultType == model.FaultMachineDown) || r.ChinaExit {
+		if r == nil || r.ChinaExit {
 			continue
 		}
 

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"vpn-probe/internal/config"
+	"vpn-probe/internal/model"
 	"vpn-probe/internal/substore"
 )
 
@@ -280,5 +281,76 @@ func TestRefreshResidentialNodes_PlainTextURIAndSubStorePreservation(t *testing.
 	if !strings.Contains(st["🇺🇸 美国-Pavlov动态家宽"].Config.URL, ":49040") {
 		t.Fatalf("expected dynamic residential URL (:49040) not to be overwritten by stale SubStore (:11111), got %s",
 			st["🇺🇸 美国-Pavlov动态家宽"].Config.URL)
+	}
+}
+
+func TestRefreshResidentialNodes_SinglePortMultiUUIDPreservesAllNodes(t *testing.T) {
+	tmpDir := t.TempDir()
+	cachePath := filepath.Join(tmpDir, "residential_nodes.json")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"instance_id": "11433",
+			"host_public_ip": "142.91.108.251",
+			"nodes": [
+				{
+					"id": 1,
+					"name": "日本-SoftBank动态家宽",
+					"flag_emoji": "🇯🇵",
+					"public_port": 32394,
+					"mapped": true,
+					"vless_url": "vless://11111111-1111-1111-1111-111111111111@142.91.108.251:32394?encryption=none&security=reality#%F0%9F%87%AF%F0%9F%87%B5%20%E6%97%A5%E6%9C%AC-SoftBank%E5%8A%A8%E6%80%81%E5%AE%B6%E5%AE%BD"
+				},
+				{
+					"id": 5,
+					"name": "美国-Pavlov动态家宽",
+					"flag_emoji": "🇺🇸",
+					"public_port": 32394,
+					"mapped": true,
+					"vless_url": "vless://22222222-2222-2222-2222-222222222222@142.91.108.251:32394?encryption=none&security=reality#%F0%9F%87%BA%F0%9F%87%B8%20%E7%BE%8E%E5%9B%BD-Pavlov%E5%8A%A8%E6%80%81%E5%AE%B6%E5%AE%BD"
+				},
+				{
+					"id": 8,
+					"name": "中国香港-HKT动态家宽",
+					"flag_emoji": "🇭🇰",
+					"public_port": 32394,
+					"mapped": true,
+					"vless_url": "vless://33333333-3333-3333-3333-333333333333@142.91.108.251:32394?encryption=none&security=reality#%F0%9F%87%AD%F0%9F%87%B0%20%E4%B8%AD%E5%9B%BD%E9%A6%99%E6%B8%AF-HKT%E5%8A%A8%E6%80%81%E5%AE%B6%E5%AE%BD"
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		Monitor: config.MonitorConfig{
+			Enabled: true,
+			ResidentialSource: config.ResidentialSourceConfig{
+				Enabled:   true,
+				URL:       srv.URL,
+				CachePath: cachePath,
+			},
+		},
+	}
+
+	s := NewScheduler(cfg, nil, nil, nil)
+	changed, err := s.RefreshResidentialNodes(context.Background())
+	if err != nil || !changed {
+		t.Fatalf("RefreshResidentialNodes failed (changed=%v, err=%v)", changed, err)
+	}
+
+	st := s.GetStatus()
+	if len(st) != 3 {
+		t.Fatalf("expected all 3 single-port multi-UUID residential nodes preserved, got %d: %+v", len(st), st)
+	}
+
+	var results []*model.NodeProbeResult
+	for _, state := range st {
+		results = append(results, state.LastResult)
+	}
+	deduped := deduplicateNodeResults(results)
+	if len(deduped) != 3 {
+		t.Fatalf("expected deduplicateNodeResults to keep all 3 multi-UUID nodes, got %d", len(deduped))
 	}
 }

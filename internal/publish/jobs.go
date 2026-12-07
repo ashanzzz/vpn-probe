@@ -55,7 +55,7 @@ func NewManager(file string, fn func(context.Context, func(string)) error) (*Man
 		return nil, err
 	}
 	for i := range m.jobs {
-		if m.jobs[i].Status == "running" || m.jobs[i].Status == "verifying" {
+		if st := m.jobs[i].Status; st != "" && st != "queued" && st != "succeeded" && st != "failed" && st != "superseded" {
 			m.jobs[i].Status = "queued"
 		}
 	}
@@ -81,7 +81,7 @@ func (m *Manager) pruneOldJobsLocked() {
 	var active []Job
 	var terminal []Job
 	for _, j := range m.jobs {
-		if j.Status == "queued" || j.Status == "running" || j.Status == "verifying" {
+		if j.Status != "" && j.Status != "succeeded" && j.Status != "failed" && j.Status != "superseded" {
 			active = append(active, j)
 		} else {
 			terminal = append(terminal, j)
@@ -231,7 +231,7 @@ func (m *Manager) run() {
 				default:
 				}
 				m.set(selected.ID, "running", "", attempt)
-				ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 360*time.Second)
 				done := make(chan struct{})
 				go func() {
 					select {

@@ -173,6 +173,13 @@ func (c *Client) UpdateCollection(ctx context.Context, name string, payload map[
 		return err
 	}
 
+	digestKey := "col:" + endpoint
+	digest, matched := c.syncDigestMatch(digestKey, bodyBytes)
+	if matched {
+		logger.Debugf("[SUBSTORE] Collection '%s' unchanged, skipping redundant PATCH", name)
+		return nil
+	}
+
 	var resp *http.Response
 	var lastErr error
 	for attempt := 1; attempt <= 2; attempt++ {
@@ -217,6 +224,7 @@ func (c *Client) UpdateCollection(ctx context.Context, name string, payload map[
 		if postErr == nil {
 			defer postResp.Body.Close()
 			if postResp.StatusCode >= 200 && postResp.StatusCode < 300 {
+				c.recordSyncDigest(digestKey, digest)
 				return nil
 			}
 			postBody, _ := io.ReadAll(postResp.Body)
@@ -230,6 +238,7 @@ func (c *Client) UpdateCollection(ctx context.Context, name string, payload map[
 		body, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("status %d: %s", resp.StatusCode, string(body))
 	}
+	c.recordSyncDigest(digestKey, digest)
 	return nil
 }
 

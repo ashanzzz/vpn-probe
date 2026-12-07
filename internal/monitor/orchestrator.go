@@ -96,7 +96,6 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 
 	snap := o.scheduler.SnapshotForOrchestrator()
 	allTransits := snap.AllTransits
-	activeTransits := snap.ActiveTransits
 	resis := snap.Resis
 	chainProbedMap := snap.ChainProbedMap
 	rates := snap.RateSnapshots
@@ -171,10 +170,10 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 		atoms = append(atoms, atom)
 	}
 
-	// 3. 线路拉家宽链式中继原子 (方案B通用区域池化 + 显式定制绑定)
+	// 3. 线路拉家宽链式中继原子 (全量非送中线路机 x 家宽，不再因离线隐藏)
 	// 严禁在链实测缺失或超期（>ChainResultFreshness）时回退为合成“链在线”，与 ClassifyIntoFiveGroupsWithPolicy 对齐。
 	if o.scheduler.healer != nil {
-		fullMesh := o.scheduler.healer.BuildFullMeshRegionalChains(activeTransits, uniqueResis)
+		fullMesh := o.scheduler.healer.BuildFullMeshRegionalChains(uniqueTransits, uniqueResis)
 		chains := mergeCustomChains(fullMesh)
 		now := time.Now()
 

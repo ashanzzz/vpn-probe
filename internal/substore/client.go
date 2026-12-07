@@ -3,6 +3,8 @@ package substore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,10 +26,12 @@ type SocksLivenessChecker func(ctx context.Context, link string) (alive bool, er
 
 // Client SubStore REST API 客户端
 type Client struct {
-	mu           sync.RWMutex
-	cfg          *config.SubStoreConfig
-	httpClient   *http.Client
-	socksChecker SocksLivenessChecker
+	mu              sync.RWMutex
+	cfg             *config.SubStoreConfig
+	httpClient      *http.Client
+	socksChecker    SocksLivenessChecker
+	syncDigestMu    sync.Mutex
+	lastSyncDigests map[string]string
 }
 
 func cloneSubStoreConfig(cfg *config.SubStoreConfig) *config.SubStoreConfig {
@@ -45,6 +49,29 @@ func cloneSubStoreConfig(cfg *config.SubStoreConfig) *config.SubStoreConfig {
 		cp.ShareDomains = append([]string(nil), cfg.ShareDomains...)
 	}
 	return &cp
+}
+
+func (c *Client) syncDigestMatch(key string, payload []byte) (string, bool) {
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	c.syncDigestMu.Lock()
+	defer c.syncDigestMu.Unlock()
+	if c.lastSyncDigests != nil && c.lastSyncDigests[key] == digest {
+		return digest, true
+	}
+	return digest, false
+}
+
+func (c *Client) recordSyncDigest(key, digest string) {
+	if digest == "" {
+		return
+	}
+	c.syncDigestMu.Lock()
+	defer c.syncDigestMu.Unlock()
+	if c.lastSyncDigests == nil {
+		c.lastSyncDigests = make(map[string]string)
+	}
+	c.lastSyncDigests[key] = digest
 }
 
 func NewClient(cfg *config.SubStoreConfig) *Client {
@@ -331,6 +358,13 @@ func (c *Client) updateSubStoreSubscription(ctx context.Context, subName string,
 		return err
 	}
 
+	digestKey := "sub:" + endpoint
+	digest, matched := c.syncDigestMatch(digestKey, bodyBytes)
+	if matched {
+		logger.Debugf("[SUBSTORE] Subscription '%s' unchanged, skipping redundant PATCH", subName)
+		return nil
+	}
+
 	var resp *http.Response
 	var lastErr error
 	for attempt := 1; attempt <= 2; attempt++ {
@@ -395,6 +429,7 @@ func (c *Client) updateSubStoreSubscription(ctx context.Context, subName string,
 		if postErr == nil {
 			defer postResp.Body.Close()
 			if postResp.StatusCode >= 200 && postResp.StatusCode < 300 {
+				c.recordSyncDigest(digestKey, digest)
 				return nil
 			}
 			postBody, _ := io.ReadAll(io.LimitReader(postResp.Body, 1024*1024))
@@ -409,6 +444,7 @@ func (c *Client) updateSubStoreSubscription(ctx context.Context, subName string,
 		return fmt.Errorf("status %d: %s", resp.StatusCode, string(respBody))
 	}
 
+	c.recordSyncDigest(digestKey, digest)
 	return nil
 }
 

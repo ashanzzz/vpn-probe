@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"vpn-probe/internal/logger"
@@ -50,11 +51,14 @@ func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) er
 	if err != nil {
 		return err
 	}
-	if s.scheduler != nil && s.isSubStoreEnabled() {
+	if s.scheduler != nil && s.isSubStoreEnabled() && (s.cfg == nil || !s.cfg.Monitor.AutoSyncSubStore) {
 		if step != nil {
 			step("syncing_substore_groups")
 		}
-		if syncErr := s.scheduler.SyncFiveGroupsNow(ctx); syncErr != nil {
+		syncCtx, syncCancel := context.WithTimeout(ctx, 120*time.Second)
+		syncErr := s.scheduler.SyncFiveGroupsNow(syncCtx)
+		syncCancel()
+		if syncErr != nil {
 			logger.Warnf("[POLICY-PUBLISH] Pre-publish SyncFiveGroupsNow failed (continuing with existing Sub-Store collections): %v", syncErr)
 		}
 	}

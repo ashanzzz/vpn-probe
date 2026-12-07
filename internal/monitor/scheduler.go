@@ -259,6 +259,15 @@ func NewScheduler(
 	return s
 }
 
+// parseURLUser 提取代理 URL 中的用户凭据/UUID，用于区分同 IP+同端口下的多 UUID 出口节点（如懒猫单端口多出口）。
+func parseURLUser(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.User == nil {
+		return ""
+	}
+	return u.User.String()
+}
+
 // monitoredNodeSameIdentity 判定两条节点配置是否指向同一物理/协议实体。
 // 优先级：1) 双方都有 VPSID 时必须同 VPSID 且主机/协议/私网端口不冲突；
 // 2) 否则按 (host, port, scheme) 复合网络端点精确匹配（禁止裸 IP 碰撞同 IP 多 NAT）；
@@ -286,6 +295,10 @@ func monitoredNodeSameIdentity(a, b config.MonitoredNode) bool {
 	}
 
 	if ah != "" && ap > 0 && bh != "" && bp > 0 {
+		au, bu := parseURLUser(a.URL), parseURLUser(b.URL)
+		if au != "" && bu != "" && au != bu {
+			return false
+		}
 		return ah == bh && ap == bp && (as == "" || bs == "" || as == bs)
 	}
 
@@ -344,6 +357,10 @@ func (s *Scheduler) findMatchingStateLocked(n config.MonitoredNode) (string, *No
 			}
 			sh, sp, ss := parseEndpoint(st.Config.URL)
 			if sh == nh && sp == np && (ns == "" || ss == "" || ns == ss) {
+				nu, su := parseURLUser(n.URL), parseURLUser(st.Config.URL)
+				if nu != "" && su != "" && nu != su {
+					continue
+				}
 				return key, st
 			}
 		}
@@ -1063,12 +1080,7 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 				continue
 			}
 
-			ep := parsed.Tag
-			if h, p, s := parseEndpoint(trimmed); h != "" {
-				ep = fmt.Sprintf("%s:%d:%s", h, p, s)
-			} else {
-				ep = trimmed
-			}
+			ep := nodeIdentityKey(trimmed)
 			if seenEndpoints[ep] {
 				continue
 			}
@@ -1093,13 +1105,7 @@ func (s *Scheduler) RefreshNodesFromSubStore(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	getEndpoint := func(rawURL string) string {
-		h, p, s := parseEndpoint(rawURL)
-		if h != "" {
-			return fmt.Sprintf("%s:%d:%s", h, p, s)
-		}
-		return rawURL
-	}
+	getEndpoint := nodeIdentityKey
 
 	dynamicResiByName := make(map[string]bool, len(s.residentialNodes))
 	dynamicResiByEndpoint := make(map[string]bool, len(s.residentialNodes))
@@ -1873,9 +1879,9 @@ func filterActiveTransitNodes(transits []*model.NodeProbeResult) []string {
 		grp := groups[gid]
 		hasDirectOnline := false
 		for _, d := range grp.DirectNodes {
+			activeTransitLinks = append(activeTransitLinks, d.OriginalURL)
 			if d.Online {
 				hasDirectOnline = true
-				activeTransitLinks = append(activeTransitLinks, d.OriginalURL)
 			}
 		}
 
@@ -1909,9 +1915,9 @@ func filterActiveTransitNodes(transits []*model.NodeProbeResult) []string {
 				}
 
 				if len(grp.RescueNodes) == 0 {
-					logger.Warnf("[TRANSIT-OFFLINE] VPS主机 [%s] 主力直连节点离线且未配置CF救活备用节点！", gid)
+					logger.Debugf("[TRANSIT-OFFLINE] ⚠️ VPS主机 [%s] 主力直连节点当前离线且未配置CF救活备用节点（已保留直连节点由 Clash 原生切换）", gid)
 				} else {
-					logger.Warnf("[RESCUE-FAILED] VPS主机 [%s] 直连与CF救活节点均不可用！", gid)
+					logger.Debugf("[RESCUE-FAILED] ⚠️ VPS主机 [%s] 直连与CF救活节点均不可用（已保留直连节点由 Clash 原生切换）", gid)
 				}
 			}
 		}
@@ -1934,7 +1940,29 @@ func parseEndpoint(rawURL string) (string, int, string) {
 	return host, port, u.Scheme
 }
 
-// deduplicateNodeResults 按网络端点 (Server:Port:Scheme) 彻底剔除重复节点
+// nodeIdentityKey 提取包含用户凭据/UUID 在内的节点唯一端点标识 (host:port:scheme:user)，
+// 避免单端口多 UUID（如懒猫云单端口多出口）被误判为同一节点。
+func nodeIdentityKey(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	host := u.Hostname()
+	if host == "" {
+		return rawURL
+	}
+	port := u.Port()
+	if port == "" {
+		port = "0"
+	}
+	user := ""
+	if u.User != nil {
+		user = u.User.String()
+	}
+	return fmt.Sprintf("%s:%s:%s:%s", host, port, u.Scheme, user)
+}
+
+// deduplicateNodeResults 按节点唯一标识 (host:port:scheme:user) 剔除重复节点，同时保留单端口多 UUID 节点。
 func deduplicateNodeResults(nodes []*model.NodeProbeResult) []*model.NodeProbeResult {
 	seen := make(map[string]bool)
 	var unique []*model.NodeProbeResult
@@ -1942,13 +1970,7 @@ func deduplicateNodeResults(nodes []*model.NodeProbeResult) []*model.NodeProbeRe
 		if n == nil {
 			continue
 		}
-		h, p, s := parseEndpoint(n.OriginalURL)
-		endpoint := ""
-		if h != "" {
-			endpoint = fmt.Sprintf("%s:%d:%s", h, p, s)
-		} else {
-			endpoint = n.OriginalURL
-		}
+		endpoint := nodeIdentityKey(n.OriginalURL)
 		if seen[endpoint] {
 			continue
 		}
@@ -2343,7 +2365,6 @@ func (s *Scheduler) probeChains(ctx context.Context, chainLinks []string, transi
 }
 
 // ClassifyIntoFiveGroups 将自建线路机、家宽机与链式代理编排为五维自建策略组 (方案B)
-// 兼容旧调用：不校验链实测结果，但已修复离线家宽进可用组的问题。
 func ClassifyIntoFiveGroups(transits []*model.NodeProbeResult, resis []*model.NodeProbeResult, chains []string) model.FiveGroupPayload {
 	return ClassifyIntoFiveGroupsWithPolicy(transits, resis, chains, FiveGroupPolicy{})
 }

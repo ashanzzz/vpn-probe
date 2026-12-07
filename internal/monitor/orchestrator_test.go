@@ -1050,7 +1050,11 @@ func TestOrchestrator_ChainLiveness_OfflineOrMissingRelay(t *testing.T) {
 	}
 
 	// 1. 中转专线掉线的链式代理必须判定为离线
-	if c1, ok := atomMap["链式|US-LAX-Offline ➔ LZ-US-Pavlov-家宽"]; !ok || c1.Online {
+	c1, ok1 := atomMap["US-LAX-Offline ➔ LZ-US-Pavlov-家宽"]
+	if !ok1 {
+		c1, ok1 = atomMap["链式|US-LAX-Offline ➔ LZ-US-Pavlov-家宽"]
+	}
+	if !ok1 || c1.Online {
 		t.Errorf("expected chain with offline transit relay to be Online=false, got: %+v", c1)
 	}
 

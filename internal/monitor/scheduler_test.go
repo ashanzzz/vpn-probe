@@ -229,9 +229,10 @@ func TestCFRescueStandbyAndFailover(t *testing.T) {
 		t.Fatalf("expected tokyo CF rescue node to be PROMOTED when direct nodes are down, but it was missing!")
 	}
 
-	// 校验 4: activeLinks 总数应为 3 (LAX Reality, LAX SS, Tokyo CF-Rescue，未配置救活且离线的软银被正确排除)
-	if len(activeLinks) != 3 {
-		t.Fatalf("expected exactly 3 active links, got %d: %v", len(activeLinks), activeLinks)
+	// 校验 4: activeLinks 总数应为 4 (LAX Reality, LAX SS, Tokyo CF-Rescue, 以及保留供 Clash 原生切换的软银/IIJ 直连节点)
+	// 注：节点 156.231.113.91 含 2 个离线直连 + 1 个在线 CF-Rescue；45.192.242.72 含 1 个离线直连 -> 总计 6 条
+	if len(activeLinks) != 6 {
+		t.Fatalf("expected 6 active links (all direct transit nodes + promoted Tokyo CF-Rescue), got %d: %v", len(activeLinks), activeLinks)
 	}
 }
 
@@ -258,8 +259,8 @@ func TestScheduler_FilterActiveTransitNodes_NoRescueAndAllDown(t *testing.T) {
 	}
 
 	activeLinks := filterActiveTransitNodes(nodes)
-	if len(activeLinks) != 0 {
-		t.Fatalf("expected 0 active links when all nodes are down, got %d: %v", len(activeLinks), activeLinks)
+	if len(activeLinks) != 2 {
+		t.Fatalf("expected 2 direct transit links preserved even when offline (for Clash native failover), got %d: %v", len(activeLinks), activeLinks)
 	}
 }
 

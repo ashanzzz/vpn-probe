@@ -990,11 +990,14 @@ func TestCompileScript_OfflineSBNotMatchedToSoftBankResidentialAndAutoFallback(t
 			}
 		}
 		if g.Name == "AI服务" {
-			if g.Type != "fallback" {
-				t.Fatalf("expected %q to be upgraded from select to fallback for seamless auto-failover, got %q", g.Name, g.Type)
+			if g.Type != "select" {
+				t.Fatalf("expected %q to remain type=select defaulting to 选择代理, got %q", g.Name, g.Type)
 			}
-			if g.URL == "" || g.Interval <= 0 {
-				t.Fatalf("expected %q fallback group to have health check url & interval, got url=%q interval=%d", g.Name, g.URL, g.Interval)
+			if len(g.Proxies) == 0 || g.Proxies[0] != "选择代理" {
+				t.Fatalf("expected %q first/default proxy to be 选择代理, got %v", g.Name, g.Proxies)
+			}
+			if g.URL != "" || g.Interval != 0 {
+				t.Fatalf("expected %q select group to clear fallback url/interval, got url=%q interval=%d", g.Name, g.URL, g.Interval)
 			}
 		}
 	}

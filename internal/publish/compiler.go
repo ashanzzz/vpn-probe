@@ -599,11 +599,10 @@ function processConfig(vpnCfg) {
           }
         }
         g.proxies = finalProxies;
-        if (g.type === 'select') {
-          g.type = 'fallback';
-          if (!g.url) g.url = 'http://www.gstatic.com/generate_204';
-          if (!g.interval) g.interval = 300;
-        }
+        // Keep application groups as select (do NOT auto-convert to fallback, which can jump to DIRECT on transient generate_204 timeouts)
+        g.type = 'select';
+        delete g.url;
+        delete g.interval;
       }
     }
 
@@ -612,16 +611,18 @@ function processConfig(vpnCfg) {
     }
   }
 
-  // Ensure 自动选择 never degenerates into empty/['DIRECT'] when clean self-built groups exist (e.g. business track)
-  const autoGroup = vpnGroups.find(g => g.name === '自动选择');
-  if (autoGroup) {
-    const cleanAuto = Array.isArray(autoGroup.proxies)
-      ? autoGroup.proxies.filter(p => p && p !== 'DIRECT' && p !== 'REJECT' && !isDirtyLeakName(p) && !purgedNodeNames.has(p))
-      : [];
-    if (cleanAuto.length === 0) {
-      const selfFallbacks = activeSelfNames.filter(n => !isDirtyLeakName(n) && n !== '自动选择');
-      if (selfFallbacks.length > 0) {
-        autoGroup.proxies = selfFallbacks;
+  // Ensure 自动选择 & 故障转移 never degenerate into empty/['DIRECT'] when clean self-built groups exist (e.g. business track)
+  for (const sysName of ['自动选择', '故障转移']) {
+    const sysGroup = vpnGroups.find(g => g.name === sysName);
+    if (sysGroup) {
+      const cleanMembers = Array.isArray(sysGroup.proxies)
+        ? sysGroup.proxies.filter(p => p && p !== 'DIRECT' && p !== 'REJECT' && !isDirtyLeakName(p) && !purgedNodeNames.has(p))
+        : [];
+      if (cleanMembers.length === 0) {
+        const selfFallbacks = activeSelfNames.filter(n => !isDirtyLeakName(n) && n !== sysName);
+        if (selfFallbacks.length > 0) {
+          sysGroup.proxies = selfFallbacks;
+        }
       }
     }
   }

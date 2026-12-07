@@ -131,6 +131,18 @@ func TestResolveCountry(t *testing.T) {
 			nodeName:    "DE-PROJEKT-01",
 			expected:    "DE",
 		},
+		{
+			name:        "Chain to PH broadband with US transit prefix",
+			exitCountry: "",
+			nodeName:    "US-ACCK-4837 ➔ 🇵🇭 菲律宾-DITO动态家宽",
+			expected:    "PH",
+		},
+		{
+			name:        "Chain to unknown target falls back to JP transit prefix",
+			exitCountry: "",
+			nodeName:    "JP-ACCK-SB ➔ 未知家宽01",
+			expected:    "JP",
+		},
 	}
 
 	for _, tc := range tests {

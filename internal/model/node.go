@@ -237,6 +237,8 @@ func resolveRegionText(nodeName string) string {
 		return "SG"
 	case HasRegionToken(upper, "KR") || strings.Contains(upper, "韩国") || strings.Contains(upper, "首尔") || HasRegionToken(upper, "ICN") || HasRegionToken(upper, "KT"):
 		return "KR"
+	case HasRegionToken(upper, "PH") || strings.Contains(upper, "菲律宾") || strings.Contains(upper, "DITO") || HasRegionToken(upper, "MNL"):
+		return "PH"
 	case HasRegionToken(upper, "DE") || strings.Contains(upper, "德国") || strings.Contains(upper, "法兰克福") || HasRegionToken(upper, "FRA"):
 		return "DE"
 	case HasRegionToken(upper, "UK") || HasRegionToken(upper, "GB") || strings.Contains(upper, "英国") || strings.Contains(upper, "伦敦") || HasRegionToken(upper, "LHR"):

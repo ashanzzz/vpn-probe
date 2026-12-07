@@ -60,10 +60,10 @@ func CompileScript(groups []model.CustomGroupDef, atoms []model.AtomNode, target
 
 		matches := monitor.MatchAtoms(atoms, filter)
 		if isQ {
-			// For Q: strictly enforce backbone transit only across all filter modes (including manual selection)
+			// For Q: strictly enforce A-tier backbone transit only (exclude residential, chains, and S-tier top lines)
 			cleanMatches := make([]model.AtomNode, 0, len(matches))
 			for _, a := range matches {
-				if a.Kind == "transit" {
+				if a.Kind == "transit" && model.ResolveTransitTier(a) != "S" {
 					cleanMatches = append(cleanMatches, a)
 				}
 			}
@@ -123,11 +123,25 @@ func CompileScript(groups []model.CustomGroupDef, atoms []model.AtomNode, target
 		isBusinessJS = "true"
 	}
 
+	topTransitSet := map[string]bool{}
+	var topTransitNames []string
+	for _, a := range atoms {
+		if a.Kind == "transit" && model.ResolveTransitTier(a) == "S" && strings.TrimSpace(a.Name) != "" {
+			if !topTransitSet[a.Name] {
+				topTransitSet[a.Name] = true
+				topTransitNames = append(topTransitNames, a.Name)
+			}
+		}
+	}
+	sort.Strings(topTransitNames)
+	topTransitJSON, _ := json.Marshal(topTransitNames)
+
 	// Embedded JS with Alias Resolver (resolving R2: 链式|Transit ➔ Resi <-> IIJ-美宽-Pavlov)
 	return `// vpn-probe-managed user groups with dynamic alias resolution.
 const vpnUserGroups = ` + string(encoded) + `;
 const vpnIsQ = ` + isQJS + `;
 const vpnIsBusiness = ` + isBusinessJS + `;
+const vpnPurgedTopTransit = new Set(` + string(topTransitJSON) + `);
 
 function getYamlLib() {
   if (typeof yaml !== 'undefined' && yaml) return yaml;
@@ -162,10 +176,21 @@ function isSelfName(n) {
   return typeof n === 'string' && (n.startsWith('自建-') || n.startsWith('自建·') || n === '不送中');
 }
 
+function isSelfTopTransitName(name) {
+  if (!name) return false;
+  const s = String(name).trim();
+  if (vpnPurgedTopTransit.has(s)) return true;
+  const clean = stripLeadingSymbols(s);
+  if (vpnPurgedTopTransit.has(clean)) return true;
+  if (/CDN\||IEPL\||推荐|通用/i.test(s)) return false;
+  return /^HK[-_]?HKG\d*-NAT(-\d+)?$/i.test(clean);
+}
+
 function isInformationalOrUnsupportedNode(p) {
   if (!p || !p.name) return true;
   const name = String(p.name);
   if (/剩余流量|到期时间|官网|群组|通知|公告|Traffic|Expire|Website|故障|飞行模式|恢复|客服|说明|提示|注意|规则|备用/i.test(name)) return true;
+  if (vpnIsQ && (isSelfTopTransitName(name) || isResidentialCandidateName(name))) return true;
   const pType = String(p.type || '').toLowerCase();
   const unsupportedTypes = ['anytls', 'unknown'];
   if (unsupportedTypes.includes(pType)) return true;
@@ -587,12 +612,26 @@ function processConfig(vpnCfg) {
     }
   }
 
-  // Configure 选择代理: external connections first with 自动选择 leading, self-built optional additions strictly trailing
+  // Ensure 自动选择 never degenerates into empty/['DIRECT'] when clean self-built groups exist (e.g. business track)
+  const autoGroup = vpnGroups.find(g => g.name === '自动选择');
+  if (autoGroup) {
+    const cleanAuto = Array.isArray(autoGroup.proxies)
+      ? autoGroup.proxies.filter(p => p && p !== 'DIRECT' && p !== 'REJECT' && !isDirtyLeakName(p) && !purgedNodeNames.has(p))
+      : [];
+    if (cleanAuto.length === 0) {
+      const selfFallbacks = activeSelfNames.filter(n => !isDirtyLeakName(n) && n !== '自动选择');
+      if (selfFallbacks.length > 0) {
+        autoGroup.proxies = selfFallbacks;
+      }
+    }
+  }
+
+  // Configure 选择代理: type=select with 自动选择 strictly at index 0 (default), followed by external pools and trailing self-built groups
   const vpnEntry = vpnGroups.find(g => g.name === '选择代理');
   if (vpnEntry) {
     const allowedAdditions = new Set(vpnUserGroups.filter(g => g.add_to_entry && !isDirtyLeakName(g.name)).map(g => g.name));
     const externalProxies = Array.isArray(vpnEntry.proxies) ? vpnEntry.proxies.filter(n => (!isSelfName(n) && !vpnDefined.has(n)) && n !== '自动选择' && !isDirtyLeakName(n) && !purgedNodeNames.has(n)) : [];
-    const selfAdditions = vpnUserGroups.filter(g => g.add_to_entry && !isDirtyLeakName(g.name)).map(g => g.name);
+    const selfAdditions = Array.from(allowedAdditions);
     
     const finalEntryProxies = [];
     if (existingGroupNames.has('自动选择')) {
@@ -608,11 +647,9 @@ function processConfig(vpnCfg) {
     if (!Array.isArray(vpnEntry.proxies) || vpnEntry.proxies.length === 0) {
       vpnEntry.proxies = ['DIRECT'];
     }
-    if (vpnEntry.type === 'select') {
-      vpnEntry.type = 'fallback';
-      if (!vpnEntry.url) vpnEntry.url = 'http://www.gstatic.com/generate_204';
-      if (!vpnEntry.interval) vpnEntry.interval = 300;
-    }
+    vpnEntry.type = 'select';
+    delete vpnEntry.url;
+    delete vpnEntry.interval;
   }
 
   // Deterministic Global Group Ordering:

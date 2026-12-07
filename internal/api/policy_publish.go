@@ -112,7 +112,7 @@ func (s *APIServer) applyPolicyGroups(ctx context.Context, step func(string)) er
 			expectedQ = append(expectedQ, g.DisplayName)
 			matched := orch.EvaluateGroupAtoms(g.Filter)
 			for _, a := range matched {
-				if a.Kind == "transit" && !strings.Contains(a.Name, "家宽") && !strings.Contains(strings.ToLower(a.Name), "resi") {
+				if a.Kind == "transit" && model.ResolveTransitTier(a) != "S" && !strings.Contains(a.Name, "家宽") && !strings.Contains(strings.ToLower(a.Name), "resi") {
 					requiredQ[g.DisplayName] = append(requiredQ[g.DisplayName], a.Name)
 				}
 			}
@@ -310,7 +310,7 @@ func (s *APIServer) handlePolicyGroupPreview(c *fiber.Ctx) error {
 	if isQ {
 		clean := make([]model.AtomNode, 0, len(matched))
 		for _, a := range matched {
-			if a.Kind == "transit" && !strings.Contains(a.Name, "家宽") && !strings.Contains(strings.ToLower(a.Name), "resi") {
+			if a.Kind == "transit" && model.ResolveTransitTier(a) != "S" && !strings.Contains(a.Name, "家宽") && !strings.Contains(strings.ToLower(a.Name), "resi") {
 				clean = append(clean, a)
 			}
 		}

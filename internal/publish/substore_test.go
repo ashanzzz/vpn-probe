@@ -309,3 +309,51 @@ rules:
 		t.Fatalf("expected valid rules YAML to pass, got: %v", err)
 	}
 }
+
+func TestValidateYAMLWithProfile_QRejectsTopTierHK(t *testing.T) {
+	badQYAML := []byte(`
+proxies:
+  - name: "HK-HKG3-NAT"
+    type: vless
+  - name: "JP-AKILE-IIJ"
+    type: vless
+proxy-groups:
+  - name: "选择代理"
+    type: select
+    proxies: ["自动选择", "自建-线路机"]
+  - name: "自动选择"
+    type: url-test
+    proxies: ["JP-AKILE-IIJ"]
+  - name: "自建-线路机"
+    type: select
+    proxies: ["JP-AKILE-IIJ"]
+rules:
+  - MATCH,选择代理
+`)
+	if err := ValidateYAMLWithProfile(badQYAML, []string{"选择代理"}, nil, "q"); err == nil {
+		t.Fatal("expected ValidateYAMLWithProfile(q) to reject HK-HKG3-NAT top-tier transit")
+	}
+
+	okQYAML := []byte(`
+proxies:
+  - name: "CDN|HK 香港01|推荐"
+    type: trojan
+  - name: "JP-AKILE-IIJ"
+    type: vless
+proxy-groups:
+  - name: "选择代理"
+    type: select
+    proxies: ["自动选择", "自建-线路机"]
+  - name: "自动选择"
+    type: url-test
+    proxies: ["CDN|HK 香港01|推荐", "JP-AKILE-IIJ"]
+  - name: "自建-线路机"
+    type: select
+    proxies: ["JP-AKILE-IIJ"]
+rules:
+  - MATCH,选择代理
+`)
+	if err := ValidateYAMLWithProfile(okQYAML, []string{"选择代理"}, nil, "q"); err != nil {
+		t.Fatalf("expected valid Q YAML with commercial HK & A-tier transit to pass, got %v", err)
+	}
+}

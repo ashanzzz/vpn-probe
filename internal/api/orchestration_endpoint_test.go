@@ -550,8 +550,8 @@ func TestPolicyGroupBatchAndDefaultsEndpoints(t *testing.T) {
 		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 			t.Fatalf("decode response: %v", err)
 		}
-		if body.Count != 8 || len(body.Groups) != 8 {
-			t.Errorf("expected 8 canonical default groups, got count=%d, len=%d", body.Count, len(body.Groups))
+		if body.Count != 10 || len(body.Groups) != 10 {
+			t.Errorf("expected 10 canonical default groups, got count=%d, len=%d", body.Count, len(body.Groups))
 		}
 	})
 

@@ -66,6 +66,15 @@ func MatchAtoms(atoms []model.AtomNode, f model.GroupFilter) []model.AtomNode {
 			if len(kinds) == 0 || !matchesString(kinds, a.Kind) {
 				continue
 			} // fail closed
+			if len(f.Tiers) > 0 {
+				tier := a.Tier
+				if tier == "" && a.Kind == "transit" {
+					tier = model.ResolveTransitTier(a)
+				}
+				if tier == "" || !matchesString(f.Tiers, tier) {
+					continue
+				}
+			}
 			if len(f.InfraTypes) > 0 {
 				match := false
 				for _, t := range f.InfraTypes {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"vpn-probe/internal/model"
 	"vpn-probe/internal/monitor"
 	"vpn-probe/internal/substore"
 )
@@ -388,11 +389,14 @@ func ValidateYAMLWithProfile(body []byte, wanted []string, required map[string][
 		}
 	}
 
-	// Q Strict verification: NO residential proxies allowed
+	// Q Strict verification: NO residential proxies and NO self-built top-tier (S) HK transit proxies allowed
 	if isQ {
 		for _, p := range cfg.Proxies {
 			if strings.Contains(p.Name, "家宽") || strings.Contains(strings.ToLower(p.Name), "resi") {
 				return fmt.Errorf("Q file violates dual-standard: contains residential proxy %q", p.Name)
+			}
+			if model.IsTopTierTransitName(p.Name) {
+				return fmt.Errorf("Q file violates tier isolation: contains top-tier S transit proxy %q", p.Name)
 			}
 		}
 	}

@@ -136,6 +136,7 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 			ProbeStatus: probeStatus,
 			TestedAt:    t.TestedAt,
 		}
+		atom.Tier = model.ResolveTransitTier(atom)
 		fillRateFieldsFromSnapshot(&atom, model.StableNodeID(t), rates, atom.IsSelf)
 		atoms = append(atoms, atom)
 	}
@@ -309,6 +310,9 @@ func (o *Orchestrator) CollectAtoms() []model.AtomNode {
 		if m, ok := meta[atoms[i].ID]; ok {
 			atoms[i].InfraType = m.InfraType
 			atoms[i].Tags = append([]string(nil), m.Tags...)
+		}
+		if atoms[i].Kind == "transit" {
+			atoms[i].Tier = model.ResolveTransitTier(atoms[i])
 		}
 	}
 	// A chain inherits its landing's manually configured NAT/VPS classification

@@ -981,12 +981,137 @@ func TestCompileScript_OfflineSBNotMatchedToSoftBankResidentialAndAutoFallback(t
 				t.Fatalf("expected 自建-线路机 to only contain JP-AKILE-IIJ, got %v", g.Proxies)
 			}
 		}
-		if g.Name == "选择代理" || g.Name == "AI服务" {
+		if g.Name == "选择代理" {
+			if g.Type != "select" {
+				t.Fatalf("expected 选择代理 to keep type=select defaulting to 自动选择, got %q", g.Type)
+			}
+			if len(g.Proxies) == 0 || g.Proxies[0] != "自动选择" {
+				t.Fatalf("expected 选择代理 first/default proxy to be 自动选择, got %v", g.Proxies)
+			}
+		}
+		if g.Name == "AI服务" {
 			if g.Type != "fallback" {
 				t.Fatalf("expected %q to be upgraded from select to fallback for seamless auto-failover, got %q", g.Name, g.Type)
 			}
 			if g.URL == "" || g.Interval <= 0 {
 				t.Fatalf("expected %q fallback group to have health check url & interval, got url=%q interval=%d", g.Name, g.URL, g.Interval)
+			}
+		}
+	}
+}
+
+func TestCompileScript_QExcludesTopTierAndEntrySelectsAuto(t *testing.T) {
+	atoms := []model.AtomNode{
+		{Name: "HK-HKG3-NAT", Kind: "transit", Country: "HK", Tier: "S", IsSelf: true},
+		{Name: "HK-HKG3-NAT-919", Kind: "transit", Country: "HK", Tier: "S", IsSelf: true},
+		{Name: "JP-AKILE-IIJ", Kind: "transit", Country: "JP", Tier: "A", IsSelf: true},
+		{Name: "JP-ACCK-SB", Kind: "transit", Country: "JP", Tier: "A", IsSelf: true},
+		{Name: "US-ACCK-4837", Kind: "transit", Country: "US", Tier: "A", IsSelf: true},
+	}
+
+	scriptQ, err := CompileScript(model.DefaultCustomGroups("q"), atoms, "q")
+	if err != nil {
+		t.Fatalf("CompileScript q: %v", err)
+	}
+
+	inputCfg := map[string]any{
+		"proxies": []map[string]any{
+			{"name": "HK-HKG3-NAT"},
+			{"name": "HK-HKG3-NAT-919"},
+			{"name": "JP-AKILE-IIJ"},
+			{"name": "JP-ACCK-SB"},
+			{"name": "US-ACCK-4837"},
+			{"name": "CDN|HK 香港01|推荐"},
+			{"name": "🇺🇸 美国-Pavlov动态家宽"},
+		},
+		"proxy-groups": []map[string]any{
+			{"name": "选择代理", "type": "fallback", "url": "http://www.gstatic.com/generate_204", "interval": 300, "proxies": []string{"香港节点", "自动选择"}},
+			{"name": "自动选择", "type": "url-test", "proxies": []string{"香港节点"}},
+			{"name": "手动选择", "type": "select", "proxies": []string{"HK-HKG3-NAT", "JP-AKILE-IIJ", "CDN|HK 香港01|推荐"}},
+			{"name": "香港节点", "type": "url-test", "proxies": []string{"HK-HKG3-NAT", "CDN|HK 香港01|推荐"}},
+		},
+		"rules": []string{"MATCH,选择代理"},
+	}
+	cfgBytes, _ := json.Marshal(inputCfg)
+	jsCode := scriptQ + "\nconsole.log(JSON.stringify(processConfig(" + string(cfgBytes) + ")));\n"
+	out, err := exec.Command("node", "-e", jsCode).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node execution failed: %v, out: %s", err, string(out))
+	}
+
+	var processed struct {
+		Proxies []struct {
+			Name string `json:"name"`
+		} `json:"proxies"`
+		Groups []struct {
+			Name    string   `json:"name"`
+			Type    string   `json:"type"`
+			URL     string   `json:"url"`
+			Proxies []string `json:"proxies"`
+		} `json:"proxy-groups"`
+	}
+	if err := json.Unmarshal(out, &processed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	seen := map[string]bool{}
+	for _, p := range processed.Proxies {
+		seen[p.Name] = true
+		if p.Name == "HK-HKG3-NAT" || p.Name == "HK-HKG3-NAT-919" || strings.Contains(p.Name, "家宽") {
+			t.Fatalf("Q must NOT include top-tier S HK transit or residential proxy, got %q", p.Name)
+		}
+	}
+	if !seen["JP-AKILE-IIJ"] || !seen["CDN|HK 香港01|推荐"] {
+		t.Fatalf("Q should retain A-tier transit & commercial HK node, got %+v", processed.Proxies)
+	}
+
+	for _, g := range processed.Groups {
+		for _, m := range g.Proxies {
+			if m == "HK-HKG3-NAT" || m == "HK-HKG3-NAT-919" {
+				t.Fatalf("Q group %s still references top-tier HK node %q", g.Name, m)
+			}
+		}
+		if g.Name == "选择代理" {
+			if g.Type != "select" || len(g.Proxies) == 0 || g.Proxies[0] != "自动选择" {
+				t.Fatalf("expected 选择代理 type=select with 自动选择 first, got type=%s proxies=%v", g.Type, g.Proxies)
+			}
+		}
+	}
+
+	// Verify business 自动选择 does not collapse to ['DIRECT']
+	scriptBiz, err := CompileScript(model.DefaultCustomGroups("business"), atoms, "business")
+	if err != nil {
+		t.Fatalf("CompileScript business: %v", err)
+	}
+	bizInput := map[string]any{
+		"proxies": []map[string]any{
+			{"name": "HK-HKG3-NAT"},
+			{"name": "JP-AKILE-IIJ"},
+			{"name": "CDN|HK 香港01|推荐"},
+		},
+		"proxy-groups": []map[string]any{
+			{"name": "选择代理", "type": "select", "proxies": []string{"自动选择", "香港节点"}},
+			{"name": "自动选择", "type": "url-test", "proxies": []string{"香港节点"}},
+			{"name": "香港节点", "type": "url-test", "proxies": []string{"CDN|HK 香港01|推荐"}},
+		},
+		"rules": []string{"MATCH,选择代理"},
+	}
+	bizBytes, _ := json.Marshal(bizInput)
+	outBiz, err := exec.Command("node", "-e", scriptBiz+"\nconsole.log(JSON.stringify(processConfig("+string(bizBytes)+")));\n").CombinedOutput()
+	if err != nil {
+		t.Fatalf("node biz execution failed: %v, out: %s", err, string(outBiz))
+	}
+	var procBiz struct {
+		Groups []struct {
+			Name    string   `json:"name"`
+			Proxies []string `json:"proxies"`
+		} `json:"proxy-groups"`
+	}
+	_ = json.Unmarshal(outBiz, &procBiz)
+	for _, g := range procBiz.Groups {
+		if g.Name == "自动选择" {
+			if len(g.Proxies) == 0 || g.Proxies[0] == "DIRECT" {
+				t.Fatalf("business 自动选择 must populate self-built clean groups rather than DIRECT, got %v", g.Proxies)
 			}
 		}
 	}

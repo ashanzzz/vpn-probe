@@ -22,6 +22,8 @@ func TestDefaultCustomGroups_Ashan(t *testing.T) {
 	groups := DefaultCustomGroups("ashan")
 	expectedNames := map[string]string{
 		"ashan-transit":     "自建-线路机",
+		"ashan-transit-s":   "自建-顶级线路(S)",
+		"ashan-transit-a":   "自建-一般线路(A)",
 		"ashan-us-resi":     "自建-美国家宽",
 		"ashan-jp-resi":     "自建-日本家宽",
 		"ashan-tw-resi":     "自建-台湾家宽",
@@ -46,6 +48,34 @@ func TestDefaultCustomGroups_Ashan(t *testing.T) {
 					t.Errorf("group %s should NOT contain 'transit' kind in kinds filter: %v", g.Name, g.Filter.Kinds)
 				}
 			}
+		}
+	}
+}
+
+func TestResolveTransitTier_And_QDefaults(t *testing.T) {
+	if tier := ResolveTransitTier(AtomNode{Name: "HK-HKG3-NAT", Country: "HK", Kind: "transit"}); tier != "S" {
+		t.Fatalf("expected HK-HKG3-NAT -> S, got %q", tier)
+	}
+	if tier := ResolveTransitTier(AtomNode{Name: "JP-AKILE-IIJ", Country: "JP", Kind: "transit"}); tier != "A" {
+		t.Fatalf("expected JP-AKILE-IIJ -> A, got %q", tier)
+	}
+	if tier := ResolveTransitTier(AtomNode{Name: "US-ACCK-4837", Country: "US", Kind: "transit"}); tier != "A" {
+		t.Fatalf("expected US-ACCK-4837 -> A, got %q", tier)
+	}
+	if tier := ResolveTransitTier(AtomNode{Name: "JP-AKILE-IIJ", Country: "JP", Kind: "transit", Tags: []string{"顶级"}}); tier != "S" {
+		t.Fatalf("expected explicit 顶级 tag override -> S, got %q", tier)
+	}
+	if IsTopTierTransitName("CDN|HK 香港01|推荐") || IsTopTierTransitName("IEPL|HK 香港02|通用") {
+		t.Fatal("commercial HK nodes must NOT match IsTopTierTransitName")
+	}
+	if !IsTopTierTransitName("HK-HKG3-NAT-919") {
+		t.Fatal("expected HK-HKG3-NAT-919 to match IsTopTierTransitName")
+	}
+
+	qGroups := DefaultCustomGroups("q")
+	for _, g := range qGroups {
+		if len(g.Filter.Tiers) != 1 || g.Filter.Tiers[0] != "A" {
+			t.Errorf("Q group %s must filter Tiers=[A], got %v", g.Name, g.Filter.Tiers)
 		}
 	}
 }

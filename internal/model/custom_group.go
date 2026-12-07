@@ -32,6 +32,7 @@ type AtomNode struct {
 	Protocol string `json:"protocol"`
 	Country  string `json:"country"`
 	Kind     string `json:"kind"`
+	Tier     string `json:"tier,omitempty"` // S (顶级线路, e.g. HK) | A (一般线路, e.g. IIJ/SB/4837)
 	// IsSelf 显式区分自建/外部导入，不再靠命名前缀猜测。
 	IsSelf    bool      `json:"is_self"`
 	InfraType InfraType `json:"infra_type,omitempty"`
@@ -56,6 +57,7 @@ type GroupFilter struct {
 	NodeIDs            []string    `json:"node_ids,omitempty"`
 	Countries          []string    `json:"countries,omitempty"`
 	Kinds              []string    `json:"kinds,omitempty"`
+	Tiers              []string    `json:"tiers,omitempty"` // S | A
 	InfraTypes         []InfraType `json:"infra_types,omitempty"`
 	TagsAny            []string    `json:"tags_any,omitempty"`
 	TagsAll            []string    `json:"tags_all,omitempty"`
@@ -111,6 +113,11 @@ func (g CustomGroupDef) Validate() error {
 			return fmt.Errorf("unsupported kind %q", k)
 		}
 	}
+	for _, tier := range f.Tiers {
+		if !strings.EqualFold(tier, "S") && !strings.EqualFold(tier, "A") {
+			return fmt.Errorf("unsupported tier %q (expected S or A)", tier)
+		}
+	}
 	for _, it := range f.InfraTypes {
 		switch it {
 		case InfraNATResidential, InfraVPSResidential, InfraNATLine, InfraVPSLine, InfraCommercial:
@@ -135,6 +142,41 @@ type FiveGroupPayload struct {
 	ChinaLeakNodes []string `json:"china_leak_nodes"`
 }
 
+// IsTopTierTransitName reports whether a self-built transit node name represents an S-tier (顶级) line (HK/HKG NAT, etc.).
+// It intentionally excludes external commercial airport names (e.g. "CDN|HK 香港01", "IEPL|HK 香港02").
+func IsTopTierTransitName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return false
+	}
+	upper := strings.ToUpper(trimmed)
+	if strings.Contains(upper, "CDN|") || strings.Contains(upper, "IEPL|") || strings.Contains(trimmed, "推荐") || strings.Contains(trimmed, "通用") {
+		return false
+	}
+	if strings.Contains(upper, "HK-HKG") || strings.Contains(upper, "HKG3") || strings.HasPrefix(upper, "HK-") || strings.HasPrefix(upper, "HK_") {
+		return true
+	}
+	return regexp.MustCompile(`(^|[^A-Z0-9])HK[-_]?HKG\d*`).MatchString(upper)
+}
+
+// ResolveTransitTier classifies a transit node into "S" (顶级线路: HK) or "A" (一般线路: IIJ/SB/4837).
+// Explicit user tags ("S"/"S级"/"顶级" or "A"/"A级"/"一般") override heuristic matching.
+func ResolveTransitTier(a AtomNode) string {
+	for _, t := range a.Tags {
+		u := strings.ToUpper(strings.TrimSpace(t))
+		switch u {
+		case "S", "S级", "顶级":
+			return "S"
+		case "A", "A级", "一般":
+			return "A"
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(a.Country), "HK") || IsTopTierTransitName(a.Name) {
+		return "S"
+	}
+	return "A"
+}
+
 // DefaultCustomGroups returns canonical baseline system policy groups for ashan, q, or business.
 func DefaultCustomGroups(profile ...string) []CustomGroupDef {
 	if len(profile) > 0 && strings.EqualFold(profile[0], "q") {
@@ -149,6 +191,7 @@ func DefaultCustomGroups(profile ...string) []CustomGroupDef {
 				Filter: GroupFilter{
 					Mode:      "filter",
 					Kinds:     []string{"transit"},
+					Tiers:     []string{"A"},
 					CleanOnly: false,
 				},
 			},
@@ -163,6 +206,7 @@ func DefaultCustomGroups(profile ...string) []CustomGroupDef {
 					Mode:      "filter",
 					Countries: []string{"US"},
 					Kinds:     []string{"transit"},
+					Tiers:     []string{"A"},
 					CleanOnly: true,
 				},
 			},
@@ -177,6 +221,7 @@ func DefaultCustomGroups(profile ...string) []CustomGroupDef {
 					Mode:      "filter",
 					Countries: []string{"JP"},
 					Kinds:     []string{"transit"},
+					Tiers:     []string{"A"},
 					CleanOnly: true,
 				},
 			},
@@ -190,6 +235,7 @@ func DefaultCustomGroups(profile ...string) []CustomGroupDef {
 				Filter: GroupFilter{
 					Mode:      "filter",
 					Kinds:     []string{"transit"},
+					Tiers:     []string{"A"},
 					CleanOnly: true,
 				},
 			},
@@ -203,6 +249,7 @@ func DefaultCustomGroups(profile ...string) []CustomGroupDef {
 				Filter: GroupFilter{
 					Mode:          "filter",
 					Kinds:         []string{"transit"},
+					Tiers:         []string{"A"},
 					ChinaLeakOnly: true,
 				},
 			},
@@ -222,6 +269,34 @@ func DefaultCustomGroups(profile ...string) []CustomGroupDef {
 					Mode:      "filter",
 					Kinds:     []string{"transit"},
 					CleanOnly: false,
+				},
+			},
+			{
+				Name:        "business-transit-s",
+				DisplayName: "自建-顶级线路(S)",
+				Enabled:     true,
+				Type:        "url-test",
+				Order:       11,
+				AddToEntry:  true,
+				Filter: GroupFilter{
+					Mode:      "filter",
+					Kinds:     []string{"transit"},
+					Tiers:     []string{"S"},
+					CleanOnly: true,
+				},
+			},
+			{
+				Name:        "business-transit-a",
+				DisplayName: "自建-一般线路(A)",
+				Enabled:     true,
+				Type:        "url-test",
+				Order:       12,
+				AddToEntry:  true,
+				Filter: GroupFilter{
+					Mode:      "filter",
+					Kinds:     []string{"transit"},
+					Tiers:     []string{"A"},
+					CleanOnly: true,
 				},
 			},
 			{
@@ -334,6 +409,34 @@ func DefaultCustomGroups(profile ...string) []CustomGroupDef {
 				Mode:      "filter",
 				Kinds:     []string{"transit"},
 				CleanOnly: false,
+			},
+		},
+		{
+			Name:        "ashan-transit-s",
+			DisplayName: "自建-顶级线路(S)",
+			Enabled:     true,
+			Type:        "url-test",
+			Order:       11,
+			AddToEntry:  true,
+			Filter: GroupFilter{
+				Mode:      "filter",
+				Kinds:     []string{"transit"},
+				Tiers:     []string{"S"},
+				CleanOnly: true,
+			},
+		},
+		{
+			Name:        "ashan-transit-a",
+			DisplayName: "自建-一般线路(A)",
+			Enabled:     true,
+			Type:        "url-test",
+			Order:       12,
+			AddToEntry:  true,
+			Filter: GroupFilter{
+				Mode:      "filter",
+				Kinds:     []string{"transit"},
+				Tiers:     []string{"A"},
+				CleanOnly: true,
 			},
 		},
 		{

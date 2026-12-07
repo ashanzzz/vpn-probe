@@ -180,20 +180,24 @@ func TestFiveGroupPolicyChainFreshnessAndOfflineResi(t *testing.T) {
 	onlineResi := &model.NodeProbeResult{Name: "JP-resi", OriginalURL: "socks5://u:p@3.3.3.3:1080#JP-resi", Online: true, IsSelf: true, ExitCountry: "JP", TestedAt: now}
 	chain := "socks5://u:p@3.3.3.3:1080?dialerProxy=T1#T1%20%E2%9E%94%20JP-resi"
 
-	// 离线家宽不进可用组
+	// 全量下发策略：暂离线的非送中家宽节点仍保留发布（由 Clash url-test/fallback 无感切换），仅显式 Removed 或 ChinaExit 被剔除
 	payload := ClassifyIntoFiveGroupsWithPolicy([]*model.NodeProbeResult{transit}, []*model.NodeProbeResult{offlineResi, onlineResi}, nil, FiveGroupPolicy{})
-	for _, u := range append(payload.USResiNodes, payload.OtherNodes...) {
-		if u == offlineResi.OriginalURL {
-			t.Fatalf("offline residential must not be published")
-		}
+	if len(payload.USResiNodes) != 1 || payload.USResiNodes[0] != offlineResi.OriginalURL {
+		t.Fatalf("expected offline residential to remain published in full-node mode, got us=%v", payload.USResiNodes)
+	}
+	payload = ClassifyIntoFiveGroupsWithPolicy([]*model.NodeProbeResult{transit}, []*model.NodeProbeResult{offlineResi, onlineResi}, nil, FiveGroupPolicy{
+		RemovedURLs: map[string]bool{offlineResi.OriginalURL: true},
+	})
+	if len(payload.USResiNodes) != 0 {
+		t.Fatalf("explicitly removed residential must not be published, us=%v", payload.USResiNodes)
 	}
 
-	// 链实测离线 -> 不发布；实测在线且新鲜 -> 发布；过期 -> 不发布
+	// 全量下发策略：链无论离线/在线/过期均保留发布，仅整链/端点显式 Removed 时剔除
 	chainOffline := &model.NodeProbeResult{Name: "T1 ➔ JP-resi", OriginalURL: chain, Online: false, TestedAt: now}
 	payload = ClassifyIntoFiveGroupsWithPolicy([]*model.NodeProbeResult{transit}, []*model.NodeProbeResult{onlineResi}, []string{chain},
 		FiveGroupPolicy{ChainResults: map[string]*model.NodeProbeResult{chain: chainOffline}, Now: now, ChainFreshness: 10 * time.Minute})
-	if len(payload.JPResiNodes) != 1 { // only direct resi
-		t.Fatalf("offline chain must not be published, jp=%v", payload.JPResiNodes)
+	if len(payload.JPResiNodes) != 2 {
+		t.Fatalf("full-node mode must still publish offline chain for Clash auto-failover, jp=%v", payload.JPResiNodes)
 	}
 	chainOnline := &model.NodeProbeResult{Name: "T1 ➔ JP-resi", OriginalURL: chain, Online: true, TestedAt: now}
 	payload = ClassifyIntoFiveGroupsWithPolicy([]*model.NodeProbeResult{transit}, []*model.NodeProbeResult{onlineResi}, []string{chain},
@@ -204,8 +208,13 @@ func TestFiveGroupPolicyChainFreshnessAndOfflineResi(t *testing.T) {
 	chainStale := &model.NodeProbeResult{Name: "T1 ➔ JP-resi", OriginalURL: chain, Online: true, TestedAt: now.Add(-time.Hour)}
 	payload = ClassifyIntoFiveGroupsWithPolicy([]*model.NodeProbeResult{transit}, []*model.NodeProbeResult{onlineResi}, []string{chain},
 		FiveGroupPolicy{ChainResults: map[string]*model.NodeProbeResult{chain: chainStale}, Now: now, ChainFreshness: 10 * time.Minute})
+	if len(payload.JPResiNodes) != 2 {
+		t.Fatalf("full-node mode must keep stale chain published for Clash auto-failover, jp=%v", payload.JPResiNodes)
+	}
+	payload = ClassifyIntoFiveGroupsWithPolicy([]*model.NodeProbeResult{transit}, []*model.NodeProbeResult{onlineResi}, []string{chain},
+		FiveGroupPolicy{RemovedChainIDs: map[string]bool{chain: true}})
 	if len(payload.JPResiNodes) != 1 {
-		t.Fatalf("stale chain result must not be published, jp=%v", payload.JPResiNodes)
+		t.Fatalf("explicitly removed chain must not be published, jp=%v", payload.JPResiNodes)
 	}
 }
 

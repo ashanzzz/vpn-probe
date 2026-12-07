@@ -2213,9 +2213,6 @@ func (s *Scheduler) SnapshotForOrchestrator() OrchestratorSnapshot {
 		}
 		res := state.LastResult.Clone()
 		if res.NodeType == "residential" {
-			if res.Diagnostic != nil && res.Diagnostic.FaultType == model.FaultMachineDown {
-				continue
-			}
 			snap.Resis = append(snap.Resis, res)
 		} else {
 			snap.AllTransits = append(snap.AllTransits, res)

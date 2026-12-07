@@ -1631,7 +1631,8 @@ func TestCollectAtoms_BlocksStaleAndMissingChainFallbackAlignedWithFiveGroupPoli
 		t.Fatalf("fresh chain must be online/measured with latency 234, got %+v", freshAtom)
 	}
 
-	// 4. 与 ClassifyIntoFiveGroupsWithPolicy 完全对齐：仅新鲜且在线的链可发布
+	// 4. 全量下发策略：缺失/超期/在线的非送中链均保留进订阅（由 Clash url-test/fallback 原生测速切换），
+	// 而 CollectAtoms 对外依然如实展示 unknown/stale/measured 状态
 	payload := ClassifyIntoFiveGroupsWithPolicy(
 		[]*model.NodeProbeResult{transit},
 		[]*model.NodeProbeResult{resiMissing, resiStale, resiFresh},
@@ -1644,17 +1645,11 @@ func TestCollectAtoms_BlocksStaleAndMissingChainFallbackAlignedWithFiveGroupPoli
 	)
 	publishedChains := 0
 	for _, u := range payload.USResiNodes {
-		if !strings.Contains(u, "dialerProxy=") {
-			continue
-		}
-		if strings.Contains(u, "MissingChain") || strings.Contains(u, "StaleChain") {
-			t.Fatalf("missing/stale chain leaked into USResiNodes: %s", u)
-		}
-		if strings.Contains(u, "FreshChain") {
+		if strings.Contains(u, "dialerProxy=") {
 			publishedChains++
 		}
 	}
-	if publishedChains != 1 {
-		t.Fatalf("expected exactly 1 fresh published chain in USResiNodes, got %d (%v)", publishedChains, payload.USResiNodes)
+	if publishedChains != 3 {
+		t.Fatalf("expected all 3 chains published in full-node mode, got %d (%v)", publishedChains, payload.USResiNodes)
 	}
 }

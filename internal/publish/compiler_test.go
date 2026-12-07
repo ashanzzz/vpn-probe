@@ -871,7 +871,6 @@ func TestCompileScript_GlobalGroupIncludesSelfGroupsAtEnd(t *testing.T) {
 	}
 }
 
-<<<<<<< HEAD
 func TestCompileScript_BusinessExcludesAirportAtoms(t *testing.T) {
 	groups := []model.CustomGroupDef{
 		{
@@ -897,6 +896,8 @@ func TestCompileScript_BusinessExcludesAirportAtoms(t *testing.T) {
 	if !strings.Contains(script, "JP-Self-Transit") {
 		t.Fatalf("expected self transit node in business script, got:\n%s", script)
 	}
+	if strings.Contains(script, "Airport-JP-01") {
+		t.Fatalf("expected airport node excluded from business script, got:\n%s", script)
 	}
 }
 func TestCompileScript_OfflineSBNotMatchedToSoftBankResidentialAndAutoFallback(t *testing.T) {

@@ -443,7 +443,8 @@ func (pol FiveGroupPolicy) chainRemoved(chainURL, chainName string) bool {
 }
 
 // ClassifyIntoFiveGroupsWithPolicy 带发布资格策略的五组编排。
-// 修复点：离线家宽不进可用组；链发布查实测结果与新鲜度；离线率剔除节点/链不发布。
+// 全量下发模式：不再因节点/链当前探针离线或未实测而将其从订阅隐藏，故障切换交由 Clash fallback/url-test 自动完成；
+// 仍严格执行送中隔离、CF 救活待命隐藏与显式离线率剔除策略。
 func ClassifyIntoFiveGroupsWithPolicy(transits []*model.NodeProbeResult, resis []*model.NodeProbeResult, chains []string, pol FiveGroupPolicy) model.FiveGroupPayload {
 	var payload model.FiveGroupPayload
 
@@ -481,10 +482,6 @@ func ClassifyIntoFiveGroupsWithPolicy(transits []*model.NodeProbeResult, resis [
 	uniqueResis := deduplicateNodeResults(resis)
 	for _, r := range uniqueResis {
 		if r == nil || leakURLs[r.OriginalURL] {
-			continue
-		}
-		// 离线家宽不进可用组（与线路机同口径；链式中继另行判定）
-		if !r.Online {
 			continue
 		}
 		if pol.nodeRemoved(r) {
@@ -545,39 +542,13 @@ func ClassifyIntoFiveGroupsWithPolicy(transits []*model.NodeProbeResult, resis [
 			payload.ChinaLeakNodes = append(payload.ChinaLeakNodes, ch)
 			continue
 		}
-		// 落地家宽隧道离线/机器宕机/中转宕机或前置中转已离线时链不可用，不发布（原子池仍可见，发布在此拦截；
-		// 直连受阻 DirectBlocked 的家宽链式中继保留发布）
-		if transitPart != "" && transitRes != nil && !transitRes.Online {
-			continue
-		}
-		if landingRes != nil && !landingRes.Online && landingRes.Diagnostic != nil &&
-			(landingRes.Diagnostic.FaultType == model.FaultResidentialTunnelOffline ||
-				landingRes.Diagnostic.FaultType == model.FaultMachineDown ||
-				landingRes.Diagnostic.FaultType == model.FaultTransitRelayDown) {
-			continue
-		}
-		// 三条件：整链未剔除、两端未剔除（送中已在上方隔离）
+		// 三条件：整链未剔除、两端未剔除（送中已在上方隔离）；
+		// 在线/离线与链实测状态仅用于监控面板诊断，不再从 Sub-Store 订阅剔除，交由 Clash 自动无感切换。
 		transitRemoved := transitRes != nil && pol.nodeRemoved(transitRes)
 		landingRemoved := landingRes != nil && pol.nodeRemoved(landingRes)
 		chainRemoved := pol.chainRemoved(ch, chainName)
 		if !ChainPublishable(chainRemoved, transitRemoved, landingRemoved, false, false) {
 			continue
-		}
-		// 链实测校验：有实测结果时以实测为准；结果过期或缺失（策略模式下）不发布
-		if pol.ChainResults != nil {
-			probed := pol.ChainResults[ch]
-			if probed == nil {
-				probed = pol.ChainResults[chainName]
-			}
-			if probed == nil {
-				continue
-			}
-			if pol.ChainFreshness > 0 && !pol.Now.IsZero() && (probed.TestedAt.IsZero() || pol.Now.Sub(probed.TestedAt) > pol.ChainFreshness) {
-				continue
-			}
-			if !probed.Online {
-				continue
-			}
 		}
 
 		country := model.ResolveCountry("", chainName)
